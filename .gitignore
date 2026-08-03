@@ -88,3 +88,7 @@ _build
 
 # Superpowers (Claude Code plugin artifacts)
 docs/superpowers/
+GIT_WORKFLOW.md
+source/rospug/rospug/robots/
+__pycache__
+scripts/rsl_rl/__pycache__/cli_args.cpython-312.pyc

@@ -13,7 +13,16 @@ import isaaclab.sim as sim_utils
 from isaaclab.assets import Articulation
 from isaaclab.envs import DirectRLEnv
 from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
-from isaaclab.utils.math import sample_uniform
+import warp as wp
+from rospug.robots.cpg import (
+    VectorizedCPGController, LEG_ORDER, IDX, HIP_SIGN, THIGH_SIGN, CALF_SIGN,
+    THIGH_AMP, HIP_AMP, CALF_AMP, FRONT_THIGH_OFFSET
+)
+
+def to_tensor(x):
+    if "warp" in str(type(x)):
+        return wp.to_torch(x)
+    return x
 
 from .rospug_env_cfg import RospugEnvCfg
 
@@ -23,12 +32,16 @@ class RospugEnv(DirectRLEnv):
 
     def __init__(self, cfg: RospugEnvCfg, render_mode: str | None = None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
+        
+        self.actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
+        self.previous_actions = torch.zeros_like(self.actions)
+        
+        # velocity command (x, y, yaw)
+        self.velocity_command = torch.tensor(self.cfg.velocity_command, device=self.device).repeat(self.num_envs, 1)
 
-        self._cart_dof_idx, _ = self.robot.find_joints(self.cfg.cart_dof_name)
-        self._pole_dof_idx, _ = self.robot.find_joints(self.cfg.pole_dof_name)
-
-        self.joint_pos = self.robot.data.joint_pos
-        self.joint_vel = self.robot.data.joint_vel
+        # CPG controllers
+        self.cpg_trot = VectorizedCPGController(self.num_envs, 1, self.device)
+        self.cpg_walk = VectorizedCPGController(self.num_envs, 3, self.device)
 
     def _setup_scene(self):
         self.robot = Articulation(self.cfg.robot_cfg)
@@ -46,20 +59,97 @@ class RospugEnv(DirectRLEnv):
         light_cfg.func("/World/Light", light_cfg)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        self.previous_actions = self.actions.clone()
         self.actions = actions.clone()
 
     def _apply_action(self) -> None:
-        self.robot.set_joint_effort_target(
-            self.actions * self.cfg.action_scale, joint_ids=self._cart_dof_idx
-        )
+        dt = self.cfg.sim.dt
+        
+        delta_thigh = self.actions[:, :4]
+        delta_hip = self.actions[:, 4:8]
+        alpha = (self.actions[:, 8] + 1.0) / 2.0
+        
+        omega_blend = alpha * self.cpg_trot.native_omega + (1.0 - alpha) * self.cpg_walk.native_omega
+        self.cpg_trot.omega[:] = omega_blend.unsqueeze(1)
+        self.cpg_walk.omega[:] = omega_blend.unsqueeze(1)
+        
+        theta_trot = self.cpg_trot.step(dt)
+        theta_walk = self.cpg_walk.step(dt)
+        
+        ctrl_trot = self._cpg_to_joints(theta_trot, delta_thigh, delta_hip, 1)
+        ctrl_walk = self._cpg_to_joints(theta_walk, delta_thigh, delta_hip, 3)
+        
+        target_pos = alpha.unsqueeze(1) * ctrl_trot + (1.0 - alpha.unsqueeze(1)) * ctrl_walk
+        target_pos += to_tensor(self.robot.data.default_joint_pos)
+        
+        self.robot.set_joint_position_target(target_pos)
+
+    def _cpg_to_joints(
+        self,
+        theta: torch.Tensor,
+        delta_thigh: torch.Tensor,
+        delta_hip: torch.Tensor,
+        gait_id: int,
+    ) -> torch.Tensor:
+        ctrl = torch.zeros_like(theta)
+        v = torch.abs(self.velocity_command[:, 0])
+        
+        if gait_id == 1:
+            dynamic_duty_factor = torch.clamp(0.50 - 0.25 * v, 0.40, 0.50)
+        else:
+            dynamic_duty_factor = torch.clamp(0.75 - 0.375 * v, 0.60, 0.75)
+            
+        base_calf_offset = CALF_AMP * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
+        
+        pitch = torch.asin(-torch.clamp(to_tensor(self.robot.data.projected_gravity_b)[:, 0], min=-1.0, max=1.0))
+        roll = torch.asin(torch.clamp(to_tensor(self.robot.data.projected_gravity_b)[:, 1], min=-1.0, max=1.0))
+        
+        for i, leg in enumerate(LEG_ORDER):
+            i_hip, i_thigh, i_calf = IDX[leg]
+            hs = HIP_SIGN[leg]
+            ts = THIGH_SIGN[leg]
+            cs = CALF_SIGN[leg]
+            
+            curr_thigh_amp = THIGH_AMP + delta_thigh[:, i] * 0.25
+            curr_hip_amp = delta_hip[:, i] * 0.15
+            
+            calf_offset = base_calf_offset.clone()
+            if leg in ('lf', 'rf'):
+                calf_offset += 1.5 * pitch
+            else:
+                calf_offset -= 1.5 * pitch
+                
+            hip_base = torch.zeros_like(roll)
+            if leg in ('lf', 'lb'):
+                hip_base = 0.8 * roll
+            else:
+                hip_base = -0.8 * roll
+                
+            ctrl[:, i_hip] = hs * (curr_hip_amp * theta[:, i_hip]) + hip_base
+            thigh_offset = FRONT_THIGH_OFFSET if leg in ('lf', 'rf') else 0.0
+            ctrl[:, i_thigh] = ts * (curr_thigh_amp * theta[:, i_thigh] + thigh_offset)
+            ctrl[:, i_calf] = cs * torch.clamp(CALF_AMP * theta[:, i_calf] - calf_offset, min=0.0)
+            
+        return ctrl
 
     def _get_observations(self) -> dict:
+        thighs = [1, 4, 7, 10]
+        y_state = self.cpg_trot.y[:, thighs]
+        x_state = self.cpg_trot.x[:, thighs]
+        cpg_phase_sin = torch.sin(torch.atan2(y_state, x_state))
+        cpg_phase_cos = torch.cos(torch.atan2(y_state, x_state))
+        
         obs = torch.cat(
             (
-                self.joint_pos[:, self._pole_dof_idx[0]].unsqueeze(dim=1),
-                self.joint_vel[:, self._pole_dof_idx[0]].unsqueeze(dim=1),
-                self.joint_pos[:, self._cart_dof_idx[0]].unsqueeze(dim=1),
-                self.joint_vel[:, self._cart_dof_idx[0]].unsqueeze(dim=1),
+                self.velocity_command,                                          # 3
+                to_tensor(self.robot.data.root_lin_vel_b),                      # 3
+                to_tensor(self.robot.data.root_ang_vel_b),                      # 3
+                to_tensor(self.robot.data.projected_gravity_b),                 # 3
+                to_tensor(self.robot.data.joint_pos) - to_tensor(self.robot.data.default_joint_pos),  # 12
+                to_tensor(self.robot.data.joint_vel),                           # 12
+                self.previous_actions,                                          # 9
+                cpg_phase_sin,                                                  # 4
+                cpg_phase_cos,                                                  # 4
             ),
             dim=-1,
         )
@@ -67,32 +157,42 @@ class RospugEnv(DirectRLEnv):
         return observations
 
     def _get_rewards(self) -> torch.Tensor:
+        # Calf joint indices: 2, 5, 8, 11
+        CALF_IDX = [2, 5, 8, 11]
+        KP = self.cfg.robot_cfg.actuators["leg_acts"].stiffness
+        joint_pos = to_tensor(self.robot.data.joint_pos)
+        # PD demand (unsaturated): stiffness * (target - current_pos)
+        # self.robot.data.joint_pos_target is the commanded position
+        joint_pos_target = to_tensor(self.robot.data.joint_pos_target)
+        calf_pd_demand = KP * (joint_pos_target[:, CALF_IDX] - joint_pos[:, CALF_IDX])
+
         total_reward = compute_rewards(
             self.cfg.rew_scale_alive,
             self.cfg.rew_scale_terminated,
-            self.cfg.rew_scale_pole_pos,
-            self.cfg.rew_scale_cart_vel,
-            self.cfg.rew_scale_pole_vel,
-            self.joint_pos[:, self._pole_dof_idx[0]],
-            self.joint_vel[:, self._pole_dof_idx[0]],
-            self.joint_pos[:, self._cart_dof_idx[0]],
-            self.joint_vel[:, self._cart_dof_idx[0]],
+            self.cfg.rew_scale_lin_vel_xy,
+            self.cfg.rew_scale_ang_vel_z,
+            self.cfg.rew_scale_action_rate,
+            self.cfg.rew_scale_torque,
+            self.cfg.rew_scale_calf_torque,
+            self.velocity_command,
+            to_tensor(self.robot.data.root_lin_vel_b),
+            to_tensor(self.robot.data.root_ang_vel_b),
+            to_tensor(self.robot.data.applied_torque),
+            calf_pd_demand,
+            self.actions,
+            self.previous_actions,
             self.reset_terminated,
         )
         return total_reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        self.joint_pos = self.robot.data.joint_pos
-        self.joint_vel = self.robot.data.joint_vel
-
         time_out = self.episode_length_buf >= self.max_episode_length - 1
-        out_of_bounds = torch.any(
-            torch.abs(self.joint_pos[:, self._cart_dof_idx]) > self.cfg.max_cart_pos,
-            dim=1,
-        )
-        out_of_bounds = out_of_bounds | torch.any(
-            torch.abs(self.joint_pos[:, self._pole_dof_idx]) > math.pi / 2, dim=1
-        )
+        
+        # Terminate if roll or pitch exceeds threshold (using projected gravity)
+        max_grav = math.sin(self.cfg.max_roll_pitch)
+        grav_tensor = to_tensor(self.robot.data.projected_gravity_b)
+        out_of_bounds = torch.any(torch.abs(grav_tensor[:, :2]) > max_grav, dim=1)
+        
         return out_of_bounds, time_out
 
     def _reset_idx(self, env_ids: Sequence[int] | None):
@@ -101,50 +201,70 @@ class RospugEnv(DirectRLEnv):
         super()._reset_idx(env_ids)
 
         joint_pos = self.robot.data.default_joint_pos[env_ids]
-        joint_pos[:, self._pole_dof_idx] += sample_uniform(
-            self.cfg.initial_pole_angle_range[0] * math.pi,
-            self.cfg.initial_pole_angle_range[1] * math.pi,
-            joint_pos[:, self._pole_dof_idx].shape,
-            joint_pos.device,
-        )
         joint_vel = self.robot.data.default_joint_vel[env_ids]
 
         default_root_state = self.robot.data.default_root_state[env_ids]
         default_root_state[:, :3] += self.scene.env_origins[env_ids]
 
-        self.joint_pos[env_ids] = joint_pos
-        self.joint_vel[env_ids] = joint_vel
-
         self.robot.write_root_pose_to_sim(default_root_state[:, :7], env_ids)
         self.robot.write_root_velocity_to_sim(default_root_state[:, 7:], env_ids)
         self.robot.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
+        
+        self.cpg_trot.reset_idx(env_ids, 1)
+        self.cpg_walk.reset_idx(env_ids, 3)
+
+        self.actions[env_ids] = 0.0
+        self.previous_actions[env_ids] = 0.0
 
 
-@torch.jit.script
 def compute_rewards(
     rew_scale_alive: float,
     rew_scale_terminated: float,
-    rew_scale_pole_pos: float,
-    rew_scale_cart_vel: float,
-    rew_scale_pole_vel: float,
-    pole_pos: torch.Tensor,
-    pole_vel: torch.Tensor,
-    cart_pos: torch.Tensor,
-    cart_vel: torch.Tensor,
+    rew_scale_lin_vel_xy: float,
+    rew_scale_ang_vel_z: float,
+    rew_scale_action_rate: float,
+    rew_scale_torque: float,
+    rew_scale_calf_torque: float,
+    velocity_command: torch.Tensor,
+    root_lin_vel_b: torch.Tensor,
+    root_ang_vel_b: torch.Tensor,
+    applied_torque: torch.Tensor,       # (num_envs, 12) — actual joint torques
+    calf_pd_demand: torch.Tensor,       # (num_envs, 4)  — unsaturated PD demand
+    actions: torch.Tensor,
+    previous_actions: torch.Tensor,
     reset_terminated: torch.Tensor,
 ):
-    rew_alive = rew_scale_alive * (1.0 - reset_terminated.float())
+    rew_alive       = rew_scale_alive * (1.0 - reset_terminated.float())
     rew_termination = rew_scale_terminated * reset_terminated.float()
-    rew_pole_pos = rew_scale_pole_pos * torch.sum(
-        torch.square(pole_pos).unsqueeze(dim=1), dim=-1
-    )
-    rew_cart_vel = rew_scale_cart_vel * torch.sum(
-        torch.abs(cart_vel).unsqueeze(dim=1), dim=-1
-    )
-    rew_pole_vel = rew_scale_pole_vel * torch.sum(
-        torch.abs(pole_vel).unsqueeze(dim=1), dim=-1
-    )
+
+    # Linear velocity tracking (x, y) — exponential kernel, σ²=0.25
+    lin_vel_error  = torch.sum(torch.square(velocity_command[:, :2] - root_lin_vel_b[:, :2]), dim=1)
+    rew_lin_vel_xy = rew_scale_lin_vel_xy * torch.exp(-lin_vel_error / 0.25)
+
+    # Angular velocity tracking (yaw) — exponential kernel, σ²=0.25
+    ang_vel_error  = torch.square(velocity_command[:, 2] - root_ang_vel_b[:, 2])
+    rew_ang_vel_z  = rew_scale_ang_vel_z * torch.exp(-ang_vel_error / 0.25)
+
+    # Action rate penalty (smoothness)
+    rew_action_rate = rew_scale_action_rate * torch.sum(torch.square(actions - previous_actions), dim=1)
+
+    # General torque penalty — L2 on all applied joint torques
+    # Prevents the policy from hammering all 12 actuators at max effort.
+    # Isaac Lab applied_torque = kp*(target-pos) + kd*(-vel) clamped to effort limit
+    rew_torque = rew_scale_torque * torch.sum(torch.square(applied_torque), dim=1)
+
+    # Calf-specific torque penalty — L2 on UNSATURATED PD demand: kp*(target-pos)
+    # This gives a real gradient through the unsaturated demand, not the clipped
+    # shadow, preventing stiff hyperextension on hard landings (from CPG-RL paper).
+    rew_calf_torque = rew_scale_calf_torque * torch.sum(torch.square(calf_pd_demand), dim=1)
+
     total_reward = (
-        rew_alive + rew_termination + rew_pole_pos + rew_cart_vel + rew_pole_vel
+        rew_alive
+        + rew_termination
+        + rew_lin_vel_xy
+        + rew_ang_vel_z
+        + rew_action_rate
+        + rew_torque
+        + rew_calf_torque
     )
     return total_reward
