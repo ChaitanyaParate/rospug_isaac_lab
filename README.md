@@ -55,7 +55,7 @@ Observation (53D) ──► MLP [256 → 128 → 64] ──► Action (9D)
                     joint_pos_target (12D)
                                │
                                ▼
-                    ImplicitActuator (kp=3.0, kd=0.8)
+                    ImplicitActuator (kp=2.0, kd=0.5)
                                │
                                ▼
                     ROSpug USD (pug_v5.usd)
@@ -175,6 +175,8 @@ rospug/
     │   ├── cpg.py                   # VectorizedCPGController + gait definitions
     │   └── __init__.py
     └── tasks/direct/rospug/
+        ├── agents/
+        │   └── rsl_rl_ppo_cfg.py    # PPO hyperparameters & MLP architecture (256→128→64)
         ├── rospug_env.py            # DirectRLEnv (step, rewards, observations, resets)
         ├── rospug_env_cfg.py        # All config: reward scales, DR stages, num_envs
         └── __init__.py              # Task registration (Template-Rospug-Direct-v0)
@@ -202,13 +204,13 @@ rospug/
 
 | Term | Scale | Purpose |
 |---|---|---|
-| `lin_vel_xy` | +5.0 | Track commanded XY velocity (exponential kernel σ²=0.25) |
-| `ang_vel_z` | +0.5 | Track commanded yaw rate |
-| `base_height` | +1.0 | Stay near 0.22 m standing height (exp kernel σ²=0.005) |
+| `lin_vel_xy` | +5.0 | Track commanded XY velocity (`exp(-‖err‖² / 0.25)`) |
+| `ang_vel_z` | +0.5 | Track commanded yaw rate (`exp(-err² / 0.25)`) |
+| `base_height` | +1.0 | Stay near 0.22 m standing height (`exp(-err² / 0.005)`) |
 | `alive` | +0.1 | Survive the episode |
-| `base_orientation` | −2.0 | Penalize pitch/roll tilt (XY projected gravity) |
-| `joint_deviation` | −0.5 | Stay near nominal joint configuration |
-| `action_rate` | −0.01 | Smooth actions between timesteps |
+| `base_orientation` | −2.0 | Penalize pitch/roll tilt (`‖projected_gravity_xy‖²`) |
+| `joint_deviation` | −0.5 | Stay near nominal joint configuration (`‖q - q0‖²`) |
+| `action_rate` | −0.01 | Smooth actions between timesteps (`‖a_t - a_{t-1}‖²`) |
 | `torque` | −2e-5 | Penalize total joint effort |
 | `calf_torque` | −0.01 | Penalize unsaturated calf PD demand (prevents hyperextension) |
 | `terminated` | −1.0 | Penalty on fall termination |
