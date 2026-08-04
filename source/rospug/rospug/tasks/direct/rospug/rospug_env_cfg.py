@@ -72,7 +72,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
 
     # scene
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=4096, env_spacing=4.0, replicate_physics=True)
+    scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=8192, env_spacing=4.0, replicate_physics=True)
 
     # ── Custom parameters ──────────────────────────────────────────────────────
     velocity_command = [1.0, 0.0, 0.0]   # [v_x, v_y, omega_yaw] m/s, rad/s
@@ -80,17 +80,20 @@ class RospugEnvCfg(DirectRLEnvCfg):
     max_roll_pitch = 1.0                  # reset if |roll| or |pitch| exceeds [rad]
 
     # Reward scales
-    rew_scale_lin_vel_xy  =  1.0
+    rew_scale_lin_vel_xy  =  5.0      # Increased velocity bonus
     rew_scale_ang_vel_z   =  0.5
     rew_scale_action_rate = -0.01
-    rew_scale_alive        =  1.0
-    rew_scale_terminated  = -2.0
+    rew_scale_alive        =  0.1      # Decreased alive bonus
+    rew_scale_terminated  = -1.0      # Decreased fall penalty
+    rew_scale_base_height =  1.0      # Reward for keeping the base height near 0.22m
+    rew_scale_base_orientation = -2.0  # Penalty for XY tilt (nose-down / roll) — fixes front slamming
+    rew_scale_joint_deviation  = -0.5  # Penalty for large excursions from nominal joint pos
     # Torque penalties — from CPG-RL pug_env.py
     # rew_scale_torque: L2 on all 12 applied joint torques (general effort)
     # rew_scale_calf_torque: L2 on calf PD demand (kp*(target-pos)), scaled
     #   strongly to prevent stiff calf hyperextension on hard landings.
-    rew_scale_torque      = -2e-4
-    rew_scale_calf_torque = -0.18
+    rew_scale_torque      = -2e-5     # Reduced from -2e-4
+    rew_scale_calf_torque = -0.01     # Reduced drastically from -0.18
 
     # ── Domain Randomization ───────────────────────────────────────────────────
     # All terms are defined here. The DR_STAGE gate in __post_init__ below

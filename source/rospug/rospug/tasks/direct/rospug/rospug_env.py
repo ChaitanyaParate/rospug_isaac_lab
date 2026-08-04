@@ -174,11 +174,18 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_action_rate,
             self.cfg.rew_scale_torque,
             self.cfg.rew_scale_calf_torque,
+            self.cfg.rew_scale_base_height,
+            self.cfg.rew_scale_base_orientation,
+            self.cfg.rew_scale_joint_deviation,
             self.velocity_command,
             to_tensor(self.robot.data.root_lin_vel_b),
             to_tensor(self.robot.data.root_ang_vel_b),
             to_tensor(self.robot.data.applied_torque),
             calf_pd_demand,
+            to_tensor(self.robot.data.root_pos_w),
+            to_tensor(self.robot.data.projected_gravity_b),
+            joint_pos,
+            to_tensor(self.robot.data.default_joint_pos),
             self.actions,
             self.previous_actions,
             self.reset_terminated,
@@ -225,17 +232,42 @@ def compute_rewards(
     rew_scale_action_rate: float,
     rew_scale_torque: float,
     rew_scale_calf_torque: float,
+    rew_scale_base_height: float,
+    rew_scale_base_orientation: float,
+    rew_scale_joint_deviation: float,
     velocity_command: torch.Tensor,
     root_lin_vel_b: torch.Tensor,
     root_ang_vel_b: torch.Tensor,
     applied_torque: torch.Tensor,       # (num_envs, 12) — actual joint torques
     calf_pd_demand: torch.Tensor,       # (num_envs, 4)  — unsaturated PD demand
+    root_pos_w: torch.Tensor,           # (num_envs, 3)  — root position in world frame
+    projected_gravity_b: torch.Tensor,  # (num_envs, 3)  — gravity in body frame
+    joint_pos: torch.Tensor,            # (num_envs, 12) — current joint positions
+    default_joint_pos: torch.Tensor,    # (num_envs, 12) — nominal joint positions
     actions: torch.Tensor,
     previous_actions: torch.Tensor,
     reset_terminated: torch.Tensor,
 ):
     rew_alive       = rew_scale_alive * (1.0 - reset_terminated.float())
     rew_termination = rew_scale_terminated * reset_terminated.float()
+
+    # Base height reward to encourage standing tall (target ~0.22m)
+    base_height_error = torch.square(root_pos_w[:, 2] - 0.22)
+    rew_base_height = rew_scale_base_height * torch.exp(-base_height_error / 0.005)
+
+    # Base orientation penalty — penalize XY tilt (nose-down pitching, lateral roll)
+    # Acts as a continuous gradient unlike the binary roll/pitch termination threshold.
+    # projected_gravity_b XY components are ~0 when level, grow as robot tilts.
+    rew_base_orientation = rew_scale_base_orientation * torch.sum(
+        torch.square(projected_gravity_b[:, :2]), dim=1
+    )
+
+    # Joint deviation penalty — penalize large excursions from nominal configuration
+    # Keeps idle joints near their resting pose, reducing wasted energy.
+    joint_pos_rel = joint_pos - default_joint_pos
+    rew_joint_deviation = rew_scale_joint_deviation * torch.sum(
+        torch.square(joint_pos_rel), dim=1
+    )
 
     # Linear velocity tracking (x, y) — exponential kernel, σ²=0.25
     lin_vel_error  = torch.sum(torch.square(velocity_command[:, :2] - root_lin_vel_b[:, :2]), dim=1)
@@ -249,13 +281,9 @@ def compute_rewards(
     rew_action_rate = rew_scale_action_rate * torch.sum(torch.square(actions - previous_actions), dim=1)
 
     # General torque penalty — L2 on all applied joint torques
-    # Prevents the policy from hammering all 12 actuators at max effort.
-    # Isaac Lab applied_torque = kp*(target-pos) + kd*(-vel) clamped to effort limit
     rew_torque = rew_scale_torque * torch.sum(torch.square(applied_torque), dim=1)
 
     # Calf-specific torque penalty — L2 on UNSATURATED PD demand: kp*(target-pos)
-    # This gives a real gradient through the unsaturated demand, not the clipped
-    # shadow, preventing stiff hyperextension on hard landings (from CPG-RL paper).
     rew_calf_torque = rew_scale_calf_torque * torch.sum(torch.square(calf_pd_demand), dim=1)
 
     total_reward = (
@@ -266,5 +294,8 @@ def compute_rewards(
         + rew_action_rate
         + rew_torque
         + rew_calf_torque
+        + rew_base_height
+        + rew_base_orientation
+        + rew_joint_deviation
     )
     return total_reward

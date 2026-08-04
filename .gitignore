@@ -91,4 +91,5 @@ docs/superpowers/
 GIT_WORKFLOW.md
 source/rospug/rospug/robots/
 __pycache__
-scripts/rsl_rl/__pycache__/cli_args.cpython-312.pyc
+TRAINING_PLAN.md
+2607.18135v1.pdf
