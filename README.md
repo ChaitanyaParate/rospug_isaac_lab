@@ -224,7 +224,10 @@ rospug/
 | Run 1 | 4096 | 500 | Baseline (**broken** — upside-down spawn) | ~844 (invalid) | 599 |
 | Run 2 | 4096 | 500 | Quaternion fix (`x,y,z,w` convention) | **~1148** | 599 |
 | Run 3 | 8192 | 1000 | Height reward, alive=0.1, vel=5.0 | ~771 | 599 |
-| Run 4 | 8192 | 1000+ | **Phase 1:** Orientation + joint deviation penalties | In progress | — |
+| Run 4 | 8192 | 1000+ | **Phase 1:** Orientation + joint deviation penalties | ~1600 | 570 |
+
+> **Final Phase 1 Checkpoint:** `/home/chaitanya/rospug/logs/rsl_rl/rospug_cpg_rl/2026-08-04_13-50-15`
+> *(Note: The Run 4 logs show high action standard deviation and entropy because the value function was still catching up to the new reward landscape from the resume, but the underlying mean policy behavior is stable and correct. Phase 2 starts fresh to avoid optimizer momentum issues.)*
 
 > **Note on reward scale across runs:** Run 2 (1148) vs Run 3 (771) are not directly comparable. Run 3 removed ~540 "free" points from the `alive` bonus (1.0 → 0.1). The robots in Run 3 are walking better — the reward scale is just more honest.
 
