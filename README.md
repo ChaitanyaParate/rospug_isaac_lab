@@ -63,6 +63,14 @@ Observation (53D) ──► MLP [256 → 128 → 64] ──► Action (9D)
 
 The **Hopf CPG** runs two oscillator banks in parallel (Trot `gait_id=1`, Walk `gait_id=3`). The policy blends their outputs via `α`, then applies per-leg amplitude and hip offsets. This guarantees periodic foot-lifting without requiring explicit air-time reward engineering.
 
+### How the Policy Controls Locomotion
+
+The RL policy isn't just blindly following a hardcoded CPG; it actively **modulates** the CPG based on the velocity commands it sees in its observations.
+
+1. **Trot vs. Walk (`alpha`)**: Both the Trot and Walk CPGs run continuously. The neural network outputs `alpha` as its 9th action, which is mapped from [-1, 1] to [0, 1]. The final target position is dynamically blended: `target_pos = alpha * ctrl_trot + (1.0 - alpha) * ctrl_walk`. For high forward velocities, it learns to output `alpha = 1.0` (pure Trot). For slow speeds, it learns `alpha = 0.0` (pure Walk).
+2. **Forward/Backward (`delta_thigh`)**: The CPG only knows how to rhythmically lift and drop the legs (up/down). To move forward or backward, the network uses the first 4 actions (`delta_thigh`) to adjust the thigh swing amplitude. By applying negative `delta_thigh` while the foot is on the ground, it pushes the ground forward, propelling the robot backward.
+3. **Turning (`delta_hip`)**: To turn, the policy uses the next 4 actions (`delta_hip`). When commanded to yaw, it learns to output asymmetric `delta_hip` values (e.g. abducting the right legs and adducting the left legs) to create a rotational torque against the ground.
+
 ---
 
 ## Key Differences from rospug-cpg-rl (MuJoCo)

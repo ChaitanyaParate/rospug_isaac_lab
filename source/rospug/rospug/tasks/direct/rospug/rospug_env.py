@@ -222,6 +222,13 @@ class RospugEnv(DirectRLEnv):
 
         self.actions[env_ids] = 0.0
         self.previous_actions[env_ids] = 0.0
+        
+        # Command Randomization
+        num_reset = len(env_ids)
+        vx  = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 1.5)
+        vy  = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 0.5)
+        yaw = torch.zeros(num_reset, device=self.device).uniform_(-1.0, 1.0)
+        self.velocity_command[env_ids] = torch.stack([vx, vy, yaw], dim=1)
 
 
 def compute_rewards(
