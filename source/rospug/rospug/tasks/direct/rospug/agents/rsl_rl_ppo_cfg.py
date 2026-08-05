@@ -14,7 +14,7 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     # 24 steps × 4096 envs = 98,304 transitions per iteration.
     # At ~30 Hz policy rate, 24 steps = 0.8 s of experience per env per iter.
     num_steps_per_env = 24
-    max_iterations    = 3000     # ~295M env steps total; increase for full training
+    max_iterations    = 4000     # Must match RospugEnvCfg.max_iterations (GPO β_t schedule uses T)
     save_interval     = 100
     experiment_name   = "rospug_cpg_rl"
     empirical_normalization = False  # Use obs_normalization in actor instead
@@ -62,6 +62,7 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         schedule             = "adaptive",
         gamma                = 0.99,    # Discount: horizon ~100 steps at 30 Hz = 3.3s
         lam                  = 0.95,    # GAE lambda: standard for locomotion tasks
-        desired_kl           = 0.01,
+        desired_kl           = 0.01,   # Relaxed back to default. GPO handles safety; 
+                                       # policy needs this width to maintain exploration.
         max_grad_norm        = 1.0,
     )

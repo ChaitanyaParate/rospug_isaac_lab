@@ -45,35 +45,101 @@ This paper studies the same problem (RL locomotion on Isaac Sim → zero-shot re
 ## Architecture
 
 ```
-Observation (53D) ──► MLP [256 → 128 → 64] ──► Action (9D)
-                                                      │
-                               ┌──────────────────────┘
-                               ▼
-                        Hopf CPG (12 oscillators)
-                               │
-                               ▼
-                    joint_pos_target (12D)
-                               │
-                               ▼
-                    ImplicitActuator (kp=2.5, kd=0.5)*
-                               │
-                               ▼
-                    ROSpug USD (pug_v5.usd)
+Observation o_t (53D) ──► MLP π_θ [256 → 128 → 64] ──► Latent action a_t (9D)
+                                                               │
+                           ┌───────────────────────────────────┘
+                           ▼
+                   GPO Transformation: ã_t = βt · tanh(a_t / βt)
+                           │
+                           ▼
+                   Hopf CPG (12 oscillators, Trot ⊕ Walk blend)
+                           │
+                           ▼
+                   joint_pos_target q*_t (12D)
+                           │
+                           ▼
+                   ImplicitActuator (kp=2.5, kd=0.5)*
+                           │
+                           ▼
+                   ROSpug USD (pug_v5.usd)
 ```
 
-*⚠️ **Architecture Note:** Visual CPG-RL used an LSTM(512)→FC(256)→FC(128). This repo currently uses a memoryless MLP. This is a deliberate simplification for initial integration but drops the policy's ability to modulate CPG state over time.*
+*⚠️ **Architecture Note:** Visual CPG-RL used an LSTM(512)→FC(256)→FC(128). This repo uses a memoryless MLP — a deliberate simplification that drops temporal CPG state modulation.*
 
-*⚠️ **Actuator Note:** The `kp=2.5, kd=0.5` gains are unvalidated placeholders. They are not derived from the 0.029s Bode timeconst. Validation is pending the Actuator-Net.*
+*⚠️ **Actuator Note:** `kp=2.5, kd=0.5` are unvalidated placeholders not derived from the 0.029s Bode timeconst. Validation is pending the Actuator-Net (Phase 4).*
 
-The **Hopf CPG** runs two oscillator banks in parallel (Trot `gait_id=1`, Walk `gait_id=3`). The policy blends their outputs via `α`, then applies per-leg amplitude and hip offsets. This encourages periodic foot-lifting, subject to the unmodeled four-bar linkage kinematics.
+---
+
+## CPG Dynamics
+
+The CPG controller uses the **Hopf oscillator** formulation. Each leg `i` has a 2D state `(x_i, y_i)` governed by:
+
+$$\dot{x}_i = (\mu^2 - r_i^2)x_i - \omega y_i$$
+$$\dot{y}_i = (\mu^2 - r_i^2)y_i + \omega x_i$$
+
+where $r_i = \sqrt{x_i^2 + y_i^2}$ is the oscillator amplitude, $\mu$ is the target amplitude, and $\omega$ is the angular frequency. The oscillator converges to a limit cycle of radius $\mu$ at angular frequency $\omega$.
+
+The **joint position target** is computed from the CPG phase $\theta_i = \text{atan2}(y_i, x_i)$:
+
+$$q^*_{\text{thigh},i} = \sigma_i^t \cdot (A^t_i \sin(\theta_i) + \Delta_{\text{thigh}})$$
+$$q^*_{\text{hip},i} = \sigma_i^h \cdot \Delta_{\text{hip},i} \cdot \theta_{\text{hip},i}$$
+$$q^*_{\text{calf},i} = \sigma_i^c \cdot A^c \sin(\pi(d_f - 0.5))$$
+
+where $\sigma_i^{t,h,c} \in \{-1, +1\}$ are per-leg sign conventions, $A^t_i = A^t_{\text{base}} + \delta_{\text{thigh},i} \cdot 0.25$ is the policy-modulated thigh amplitude, and $d_f \in [0.6, 0.75]$ is the duty factor computed from commanded forward velocity.
+
+**Gait blending:** Two CPG banks run in parallel (Trot `gait_id=1`, Walk `gait_id=3`). The policy blends their outputs via $\alpha$:
+
+$$q^*_t = \alpha \cdot q^*_{\text{trot}} + (1 - \alpha) \cdot q^*_{\text{walk}}, \quad \alpha = \frac{a_9 + 1}{2} \in [0, 1]$$
+
+> ⚠️ *This reintroduces discrete gait identities rather than a continuous duty-factor formulation (original design intent). See Architecture Note.*
 
 ### How the Policy Controls Locomotion
 
-The RL policy isn't just blindly following a hardcoded CPG; it actively **modulates** the CPG based on the velocity commands it sees in its observations.
+1. **Trot vs. Walk ($\alpha$):** Both CPGs run continuously. The 9th network output $a_9 \in [-1,1]$ is mapped to $\alpha \in [0,1]$ and linearly blends the two gait targets.
+2. **Forward/Backward ($\delta_{\text{thigh}}$):** Actions $a_{1:4}$ modulate per-leg thigh amplitude $A^t_i$. Negative $\delta_{\text{thigh}}$ during stance phase generates backward ground reaction force, propelling the body backward.
+3. **Turning ($\delta_{\text{hip}}$):** Actions $a_{5:8}$ apply asymmetric lateral hip offsets (e.g., abducting right legs, adducting left) to generate yaw torque about the body's vertical axis.
 
-1. **Trot vs. Walk (`alpha`)**: ⚠️ *Divergence from prior design:* Instead of staged $\Delta\omega$, $\Delta\phi$, this uses a 9-dim continuous blend weight between two separate CPG banks (`gait_id=1` trot, `gait_id=3` walk). This reintroduces discrete gait identities rather than a continuous duty-factor formulation. Both CPGs run continuously, and `target_pos = alpha * ctrl_trot + (1.0 - alpha) * ctrl_walk`.
-2. **Forward/Backward (`delta_thigh`)**: The CPG only knows how to rhythmically lift and drop the legs (up/down). To move forward or backward, the network uses the first 4 actions (`delta_thigh`) to adjust the thigh swing amplitude. By applying negative `delta_thigh` while the foot is on the ground, it pushes the ground forward, propelling the robot backward.
-3. **Turning (`delta_hip`)**: To turn, the policy uses the next 4 actions (`delta_hip`). When commanded to yaw, it learns to output asymmetric `delta_hip` values (e.g. abducting the right legs and adducting the left legs) to create a rotational torque against the ground.
+---
+
+## Policy Optimization
+
+### PPO Objective
+
+The policy is trained with Proximal Policy Optimization (PPO). The clipped surrogate objective is:
+
+$$L^{\text{CLIP}}(\theta) = \mathbb{E}_t \left[ \min\left( r_t(\theta) \hat{A}_t,\ \text{clip}(r_t(\theta), 1-\varepsilon, 1+\varepsilon) \hat{A}_t \right) \right]$$
+
+where $r_t(\theta) = \frac{\pi_\theta(a_t | s_t)}{\pi_{\theta_{\text{old}}}(a_t | s_t)}$ is the importance sampling ratio, $\hat{A}_t$ is the GAE advantage estimate, and $\varepsilon = 0.2$ is the clip threshold.
+
+Advantage estimates use Generalized Advantage Estimation (GAE):
+
+$$\hat{A}_t = \sum_{k=0}^{\infty} (\gamma \lambda)^k \delta_{t+k}, \quad \delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)$$
+
+with $\gamma = 0.99$ (discount) and $\lambda = 0.95$ (GAE parameter).
+
+The adaptive learning rate schedule targets $D_{\text{KL}}(\pi_{\theta_{\text{old}}} \| \pi_\theta) \approx d^{\text{targ}} = 0.005$ each update, scaling $\eta$ up or down to maintain the trust region.
+
+### GPO Action Space Growth
+
+To prevent Gaussian policy tail explosions (NaN crash at iter 625, `action_std = 0.99`), we implement **Growing Policy Optimization** (GPO) from [Zhang et al.].
+
+Instead of directly executing raw network output $a_t$, GPO applies a smooth, time-dependent transformation:
+
+$$\tilde{a}_t = \beta_t \cdot \tanh\!\left(\frac{a_t}{\beta_t}\right)$$
+
+where $\beta_t = a_{\text{limit}} \cdot f(t)$ is a monotonically increasing **Gompertz growth function**:
+
+$$\beta_t = \beta_{\min} + (\beta_{\max} - \beta_{\min}) \cdot e^{-e^{-k(t/T - t_0)}}$$
+
+with parameters $\beta_{\min} = 0.1$, $\beta_{\max} = 1.0$, $k = 6$, $t_0 = 0.4$, $T = 4000$ iterations.
+
+**Properties proven in the paper:**
+- **Gradient variance bound:** $\text{Var}[g_t] \leq c \beta_t^2$ — restricting $\beta_t$ early reduces gradient noise quadratically.
+- **Early convergence:** After $T_1$ steps, GPO satisfies $\mathbb{E}\|\theta_{T_1} - \theta^*\|^2 \leq \varepsilon^2 + \frac{\eta c}{\mu}\beta_{T_1}^2 < \varepsilon^2 + \frac{\eta c}{\mu}\beta_{\max}^2$ — strictly tighter than fixed-range PPO.
+- **Asymptotic dominance:** $\liminf_{t\to\infty} \mathbb{E}[J(\theta_t)] \geq \liminf_{t\to\infty} \mathbb{E}[J(\bar{\theta}_t)]$ — GPO matches or exceeds standard PPO at convergence.
+- **Structural equivalence:** The importance sampling ratio under GPO satisfies $r_t^{\text{GPO}}(\theta) = r_t^{\text{PPO}}(\theta)$ — PPO's update rule is preserved up to a change of variables.
+
+As $\beta_t \to \beta_{\max}$, the transformation recovers standard PPO. For $|a/\beta_t| \ll 1$, it operates in a near-linear regime $\tilde{a} \approx a$.
 
 ---
 
@@ -190,34 +256,52 @@ rospug/
 
 ## Observation Space (53D)
 
-| Term | Dims | Source |
-|---|---|---|
-| Velocity command `[vx, vy, ω_z]` | 3 | `cfg.velocity_command` |
-| Root linear velocity (body frame) | 3 | `root_lin_vel_b` |
-| Root angular velocity (body frame) | 3 | `root_ang_vel_b` |
-| Projected gravity (body frame) | 3 | `projected_gravity_b` |
-| Joint positions (relative to default) | 12 | `joint_pos - default_joint_pos` |
-| Joint velocities | 12 | `joint_vel` |
-| Previous actions | 9 | `self.previous_actions` |
-| CPG phase sin (4 thigh oscillators) | 4 | `sin(atan2(y, x))` |
-| CPG phase cos (4 thigh oscillators) | 4 | `cos(atan2(y, x))` |
+The observation vector $o_t \in \mathbb{R}^{53}$ is defined as:
+
+$$o_t = \left[ v^{\text{cmd}},\ v^{\text{lin}}_b,\ \omega^{\text{ang}}_b,\ g_b,\ (q - q_0),\ \dot{q},\ a_{t-1},\ \sin(\phi),\ \cos(\phi) \right]$$
+
+| Term | Symbol | Dims | Source |
+|---|---|---|---|
+| Velocity command | $v^{\text{cmd}} = [v_x, v_y, \omega_z]$ | 3 | `cfg.velocity_command` |
+| Root linear velocity (body frame) | $v^{\text{lin}}_b$ | 3 | `root_lin_vel_b` |
+| Root angular velocity (body frame) | $\omega^{\text{ang}}_b$ | 3 | `root_ang_vel_b` |
+| Projected gravity (body frame) | $g_b = R_b^\top [0, 0, -1]$ | 3 | `projected_gravity_b` |
+| Joint positions (relative to default) | $q - q_0$ | 12 | `joint_pos - default_joint_pos` |
+| Joint velocities | $\dot{q}$ | 12 | `joint_vel` |
+| Previous actions | $a_{t-1}$ | 9 | `self.previous_actions` |
+| CPG phase sin | $\sin(\phi_i)$, $i=1..4$ | 4 | `sin(atan2(y, x))` |
+| CPG phase cos | $\cos(\phi_i)$, $i=1..4$ | 4 | `cos(atan2(y, x))` |
+
+No observation normalization is applied during training (following Dowdy & Chagas Vaz, 2025). ⚠️ *Their implementation paired this with explicit observation noise injection; ours currently does not, which may reduce robustness.*
 
 ---
 
 ## Reward Function
 
-| Term | Scale | Purpose |
-|---|---|---|
-| `lin_vel_xy` | +5.0 | Track commanded XY velocity (`exp(-‖err‖² / 0.25)`) |
-| `ang_vel_z` | +0.5 | Track commanded yaw rate (`exp(-err² / 0.25)`) |
-| `base_height` | +1.0 | Stay near 0.22 m standing height (`exp(-err² / 0.005)`) |
-| `alive` | +0.1 | Survive the episode |
-| `base_orientation` | −2.0 | Penalize pitch/roll tilt (`‖projected_gravity_xy‖²`) |
-| `joint_deviation` | −0.5 | Stay near nominal joint configuration (`‖q - q0‖²`) |
-| `action_rate` | −0.01 | Smooth actions between timesteps (`‖a_t - a_{t-1}‖²`) |
-| `torque` | −0.0005 | Penalize total joint effort |
-| `calf_torque` | −0.01 | Penalize unsaturated calf PD demand (prevents hyperextension) |
-| `terminated` | −1.0 | Penalty on fall termination |
+The total reward at each timestep is:
+
+$$r_t = \sum_k w_k \cdot r_k(s_t, a_t)$$
+
+where each term $r_k$ is defined as:
+
+| Term | Weight $w_k$ | Formula $r_k$ | Purpose |
+|---|---|---|---|
+| `lin_vel_xy` | $+5.0$ | $\exp\!\left(-\frac{\|v^{\text{lin}}_{xy} - v^{\text{cmd}}_{xy}\|^2}{0.25}\right)$ | Track commanded XY velocity |
+| `ang_vel_z` | $+0.5$ | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{0.25}\right)$ | Track commanded yaw rate |
+| `base_height` | $+1.0$ | $\exp\!\left(-\frac{(h - 0.22)^2}{0.005}\right)$ | Maintain 0.22 m standing height |
+| `alive` | $+0.1$ | $1$ (per timestep survived) | Encourage episode length |
+| `base_orientation` | $-2.0$ | $\|g_{b,xy}\|^2$ | Penalize pitch/roll tilt |
+| `joint_deviation` | $-0.5$ | $\|q - q_0\|^2$ | Stay near nominal configuration |
+| `action_rate` | $-0.01$ | $\|a_t - a_{t-1}\|^2$ | Smooth actions between timesteps |
+| `torque` | $-0.0005$ | $\sum_j \tau_j^2$ | Penalize total joint effort |
+| `calf_torque` | $-0.01$ | $\sum_j (k_p (q^*_{\text{calf},j} - q_{\text{calf},j}))^2$ | Prevent calf hyperextension |
+| `terminated` | $-1.0$ | $\mathbb{1}[\text{fall}]$ | Penalty on fall termination |
+
+**Termination condition:** Episode terminates if $|\phi_{\text{roll}}| > 0.436$ rad or $|\phi_{\text{pitch}}| > 0.436$ rad (±25°), as measured by $\|g_{b,xy}\|$, OR if the episode exceeds 600 steps (20 seconds at 30 Hz).
+
+**Torque penalty calibration:** At maximum HTS-30HS stall torque (2.94 N·m) across all 12 joints:
+$$|w_{\text{torque}}| \cdot \sum_j \tau_{\max}^2 = 0.0005 \times 12 \times 2.94^2 \approx 51.8 \text{ pts}$$
+This is commensurate with the velocity tracking reward (+5.0), making it visible to the PPO gradient. The previous value of $-2\times10^{-5}$ produced a maximum penalty of only 0.002 pts — invisible to the optimizer.
 
 **Termination condition:** Roll or pitch exceeds 0.436 rad (±25°) as measured by projected gravity, OR episode length exceeds 600 steps (20 seconds).
 
@@ -233,7 +317,11 @@ rospug/
 | Run 4 | 8192 | 1000+ | **Phase 1:** Orientation + joint deviation penalties | ~1600 | 570 |
 | Run 5 | 4096 | 1127 | **Phase 2 (diverged):** vx up to 1.5 m/s + stiffness 2.0 — policy collapsed | — | — |
 | Run 6 | 8192 | ~110 | **Phase 2 (diverged again):** vx to 0.8, stiffness 2.5 — torque penalty still invisible | — | — |
-| **Run 7** | 8192 | **4000 (Active)** | **Phase 2 Fixed + Torque penalty corrected** | **~2131 @ iter 242** | **599** |
+| Run 7 | 8192 | 625  | **Phase 2 + Torque penalty `-0.0005`.** Crashed due to Gaussian tail explosion. | ~2377 | 599 |
+| Run 8 | 8192 | 2866 | **GPO + `desired_kl=0.005`.** Policy fossilized due to tight KL. | ~1461 | 599 |
+| Run 9 | 8192 | ~715 | **GPO speedup + KL relaxed + `BACK_THIGH_OFFSET`.** Still standing — pitch feedback sign was inverted. | ~846 | ~275 |
+| Run 10 | 8192 | ~715 | **Pitch correction sign fix.** Still not walking forward — `JOINT_IDX` mismatch found. | ~846 | ~275 |
+| **Run 11** | 8192 | **4000 (Active)** | **Critical: all joint indices corrected. First run with correct CPG→joint routing.** | **TBD** | **TBD** |
 
 ---
 
@@ -257,11 +345,36 @@ rospug/
 - **Root cause identified during review:** The `rew_scale_torque = -2e-5` was mathematically invisible to the gradient. At maximum HTS-30HS stall torque (2.94 N·m across 12 joints), the maximum penalty was `2.94² × 12 × 2e-5 = 0.002 points`. The velocity tracking reward was +5.0 points, meaning the PPO gradient could gain 2500× more by tracking velocity than it could ever lose from wasting energy. The robot was pinning motors to maximum torque routinely because it was essentially free.
 - **Fix:** Correct `rew_scale_torque` to `-0.0005` to match the IEEE CASE 2025 paper's actual value.
 
-**Run 7 (Current — Best Run):**
-- **What changed:** Applied the corrected torque penalty (`-0.0005`). No other changes.
-- **Why it improved:** The gradient can now *see* the torque cost. At max stall torque the penalty is now `2.94² × 12 × 0.0005 = 51.8 points` — large enough to compete with the velocity reward and force the policy to discover efficient gaits instead of maximum-effort ones.
-- **At iteration 24:** Value loss spiked to 426 (Critic re-calibrating to the new reward scale from scratch).
-- **At iteration 242:** Value loss had collapsed to **6.56**, reward climbed to **2131** (+500 above previous best), action_std tightened to **0.45**. This is the cleanest and most physically honest convergence run in the project.
+**Run 7 (Phase 2 + Corrected Torque Penalty):**
+- **What changed:** Applied the corrected torque penalty (`-0.0005`).
+- **Result:** Excellent early convergence. At iter 242, value loss collapsed to 6.56, reward climbed to 2131. However, at iteration 625, the run **crashed with a PhysX NaN**. 
+- **Root cause:** The Gaussian policy's `action_std` inflated to 0.99. A catastrophic 4–5σ tail sample requested an impossible joint position, causing PhysX to blow up. This revealed a structural fragility in unbounded Gaussian policies.
+
+**Run 8 (GPO + NaN Guard + tight KL):**
+- **What changed:** Implemented **Growing Policy Optimization (GPO)** via a smooth Gompertz `tanh` bounding schedule, added a hard clamp `[-3.0, 3.0]` as a backstop, and tightened `desired_kl` from 0.01 to 0.005 to aggressively prevent `action_std` inflation.
+- **Result:** The run was perfectly stable, but the reward plateaued at ~1461. 
+- **Root cause:** **Premature Convergence (Exploration Starvation)**. The tight `desired_kl=0.005` caused `action_std` to collapse to 0.21 while the GPO gate was still heavily restricted (early iterations). The policy essentially fossilized on a small, safe walking gait. Once the GPO gate finally opened, the policy lacked the exploration noise to realize it could move faster.
+
+**Run 9 (GPO Speedup + CPG Geometry Fix):**
+- **What changed:**
+  1. **`BACK_THIGH_OFFSET = -0.10`**: Rear knees were scraping the ground because back legs had no baseline thigh offset (unlike front legs with `FRONT_THIGH_OFFSET = 0.15`).
+  2. **Relaxed KL to 0.01**: Restored exploration bandwidth. GPO `tanh` bounds are sufficient for NaN safety.
+  3. **Faster Gompertz schedule** ($k=4, t_0=0.25$): Action space reaches ~80% capacity by iteration 1000 instead of 1600.
+- **Result:** Robot stood level, but still not walking forward. `episode_length ~275`, reward ~846.
+- **Root cause:** The CPG pitch-correction feedback had **inverted signs**, causing the robot to activate positive feedback. A nose-up tilt made the front legs *longer* and rear legs *shorter*, compounding the tilt rather than correcting it.
+
+**Run 10 (Pitch Feedback Sign Fix):**
+- **What changed:** Reversed the pitch compensation signs in `_cpg_to_joints`. Front legs now subtract pitch correction; rear legs add it. This creates the correct restoring force.
+- **Result:** Robot stood level and no longer collapsed to knees. But still not walking forward — only troting in place or moving very slowly even in `play.py`.
+- **Root cause (final):** The **CPG-to-joint index mapping** (`IDX`) was broken. Isaac Lab sorts joints by *type* across the whole robot (all hips → all thighs → all calves), but `IDX` assumed a *per-leg* ordering (lf_hip, lf_thigh, lf_calf, lb_hip…). This meant the thigh commands were going to hip joints, calf commands to thigh joints, and so on — a complete wiring mismatch.
+
+**Run 11 (Current — The First Correctly-Wired Run):**
+- **What changed:**
+  1. **`JOINT_IDX` added to `cpg.py`**: A new dictionary maps each leg's hip/thigh/calf to the correct Isaac Lab joint index: `lf=(0,4,8)`, `lb=(1,5,9)`, `rf=(2,6,10)`, `rb=(3,7,11)`.
+  2. **`_cpg_to_joints` decoupled read/write**: The function now reads from `IDX` (CPG internal state, leg-first) and writes to `JOINT_IDX` (simulation joint targets, type-grouped). These are now separate operations.
+  3. **`CALF_IDX` in rewards fixed**: The calf torque penalty was also using the old CPG-internal indices `[2, 5, 8, 11]` (which indexed hip and thigh joints), corrected to `[8, 9, 10, 11]` (the actual calf joint indices).
+  4. **`play.py` velocity command**: Default `velocity_command` changed from 1.0 m/s (out-of-distribution) to 0.6 m/s (within training range). Velocity command randomization is now bypassed in `play.py` so the robot consistently tracks one command.
+- **This is the first run in the project history where CPG outputs are routed to the correct physical joints.**
 
 ---
 
@@ -293,6 +406,10 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | Base height reward (0.22 m target) | ✅ Done |
 | **Phase 1: Orientation + joint deviation penalties** | ✅ Done |
 | **Phase 2: Command randomization (omnidirectional)** | ✅ Done |
+| **GPO action bounding (NaN prevention)** | ✅ Done |
+| **CPG→Joint index mismatch fix** (`JOINT_IDX`) | ✅ Done (Run 11) |
+| **Pitch feedback sign fix** | ✅ Done (Run 10) |
+| **Calf torque penalty index fix** | ✅ Done (Run 11) |
 | DR Stage 1: Ground friction | 🔲 Planned |
 | DR Stage 2: Actuator gain randomization | 🔲 Planned |
 | DR Stage 3: Mass + push perturbations | 🔲 Planned |

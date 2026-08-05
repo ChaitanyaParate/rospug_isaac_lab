@@ -75,9 +75,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
     scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=8192, env_spacing=4.0, replicate_physics=True)
 
     # ── Custom parameters ──────────────────────────────────────────────────────
-    velocity_command = [1.0, 0.0, 0.0]   # [v_x, v_y, omega_yaw] m/s, rad/s
+    velocity_command = [0.6, 0.0, 0.0]   # [v_x, v_y, omega_yaw] m/s, rad/s
+                                          # ⚠️  Must be within training range: vx ∈ [-0.5, 0.8]
+                                          # Used as play.py eval command (training randomizes this on reset)
     action_scale = 0.5                    # CPG delta scale [rad]
     max_roll_pitch = 0.436                # 25 deg (0.436 rad) - needs to be tight to catch ~5 deg RMS instability
+    max_iterations: int = 4000            # Must match PPORunnerCfg.max_iterations; used by GPO beta_t schedule
 
     # Reward scales
     rew_scale_lin_vel_xy  =  5.0      # Increased velocity bonus

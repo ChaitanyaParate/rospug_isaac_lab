@@ -15,8 +15,9 @@ from isaaclab.envs import DirectRLEnv
 from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
 import warp as wp
 from rospug.robots.cpg import (
-    VectorizedCPGController, LEG_ORDER, IDX, HIP_SIGN, THIGH_SIGN, CALF_SIGN,
-    THIGH_AMP, HIP_AMP, CALF_AMP, FRONT_THIGH_OFFSET
+    VectorizedCPGController, LEG_ORDER, IDX, JOINT_IDX,
+    HIP_SIGN, THIGH_SIGN, CALF_SIGN,
+    THIGH_AMP, HIP_AMP, CALF_AMP, FRONT_THIGH_OFFSET, BACK_THIGH_OFFSET
 )
 
 def to_tensor(x):
@@ -64,10 +65,44 @@ class RospugEnv(DirectRLEnv):
 
     def _apply_action(self) -> None:
         dt = self.cfg.sim.dt
+
+        # ── GPO: Growing Policy Optimization action transformation ───────────
+        # Reference: "GPO: Growing Policy Optimization for Legged Robot"
+        #
+        # Instead of executing raw Gaussian samples a_t directly, apply:
+        #   ã_t = βt · tanh(a_t / βt)
+        #
+        # where βt follows a Gompertz growth curve from β_min=0.1 to β_max=1.0.
+        # This restricts the effective action space during early training
+        # (low gradient variance, fast convergence to local optimum), then
+        # gradually expands it. Proven to match or exceed standard PPO
+        # asymptotically while being structurally equivalent (same IS ratio).
+        #
+        # Gompertz curve: βt = β_min + (β_max - β_min) * exp(-exp(-k*(t/T - t0)))
+        #   k=4, t0=0.25 => reaches ~80% of β_max around iteration 1000 (25% of 4000)
+        T    = float(self.cfg.max_iterations)          # total planned iterations
+        t    = float(self.common_step_counter) / (float(self.num_envs) * 24.0)  # approx iter
+        k, t0 = 4.0, 0.25
+        beta_min, beta_max = 0.1, 1.0
+        f_t  = math.exp(-math.exp(-k * (t / T - t0)))
         
-        delta_thigh = self.actions[:, :4]
-        delta_hip = self.actions[:, 4:8]
-        alpha = (self.actions[:, 8] + 1.0) / 2.0
+        # In play.py, step_counter starts at 0, so beta_t would be stuck at 0.1.
+        # We bypass the restriction during evaluation (num_envs is small).
+        if self.num_envs < 100:
+            beta_t = 1.0
+        else:
+            beta_t = beta_min + (beta_max - beta_min) * f_t
+
+        # Smooth bounded transformation (differentiable, saturates at ±beta_t)
+        gpo_actions = beta_t * torch.tanh(self.actions / beta_t)
+
+        # Safety backstop: hard clamp in case of any residual numerical instability
+        safe_actions = torch.clamp(gpo_actions, -3.0, 3.0)
+        # ─────────────────────────────────────────────────────────────────────
+
+        delta_thigh = safe_actions[:, :4]
+        delta_hip = safe_actions[:, 4:8]
+        alpha = (safe_actions[:, 8] + 1.0) / 2.0
         
         omega_blend = alpha * self.cpg_trot.native_omega + (1.0 - alpha) * self.cpg_walk.native_omega
         self.cpg_trot.omega[:] = omega_blend.unsqueeze(1)
@@ -91,7 +126,8 @@ class RospugEnv(DirectRLEnv):
         delta_hip: torch.Tensor,
         gait_id: int,
     ) -> torch.Tensor:
-        ctrl = torch.zeros_like(theta)
+        # ctrl is in JOINT ordering (type-grouped: all hips, all thighs, all calves)
+        ctrl = torch.zeros(theta.shape[0], 12, device=theta.device, dtype=theta.dtype)
         v = torch.abs(self.velocity_command[:, 0])
         
         if gait_id == 1:
@@ -105,7 +141,11 @@ class RospugEnv(DirectRLEnv):
         roll = torch.asin(torch.clamp(to_tensor(self.robot.data.projected_gravity_b)[:, 1], min=-1.0, max=1.0))
         
         for i, leg in enumerate(LEG_ORDER):
-            i_hip, i_thigh, i_calf = IDX[leg]
+            # READ indices: into CPG state tensor (leg-first internal ordering)
+            cpg_hip, cpg_thigh, cpg_calf = IDX[leg]
+            # WRITE indices: into joint target tensor (type-grouped Isaac Lab ordering)
+            j_hip, j_thigh, j_calf = JOINT_IDX[leg]
+
             hs = HIP_SIGN[leg]
             ts = THIGH_SIGN[leg]
             cs = CALF_SIGN[leg]
@@ -114,10 +154,11 @@ class RospugEnv(DirectRLEnv):
             curr_hip_amp = delta_hip[:, i] * 0.15
             
             calf_offset = base_calf_offset.clone()
+            # Pitch correction: if nose is UP (pitch > 0), shorten front / lengthen rear
             if leg in ('lf', 'rf'):
-                calf_offset += 1.5 * pitch
-            else:
                 calf_offset -= 1.5 * pitch
+            else:
+                calf_offset += 1.5 * pitch
                 
             hip_base = torch.zeros_like(roll)
             if leg in ('lf', 'lb'):
@@ -125,10 +166,10 @@ class RospugEnv(DirectRLEnv):
             else:
                 hip_base = -0.8 * roll
                 
-            ctrl[:, i_hip] = hs * (curr_hip_amp * theta[:, i_hip]) + hip_base
-            thigh_offset = FRONT_THIGH_OFFSET if leg in ('lf', 'rf') else 0.0
-            ctrl[:, i_thigh] = ts * (curr_thigh_amp * theta[:, i_thigh] + thigh_offset)
-            ctrl[:, i_calf] = cs * torch.clamp(CALF_AMP * theta[:, i_calf] - calf_offset, min=0.0)
+            ctrl[:, j_hip]   = hs * (curr_hip_amp * theta[:, cpg_hip]) + hip_base
+            thigh_offset = FRONT_THIGH_OFFSET if leg in ('lf', 'rf') else BACK_THIGH_OFFSET
+            ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset)
+            ctrl[:, j_calf]  = cs * torch.clamp(CALF_AMP * theta[:, cpg_calf] - calf_offset, min=0.0)
             
         return ctrl
 
@@ -157,8 +198,8 @@ class RospugEnv(DirectRLEnv):
         return observations
 
     def _get_rewards(self) -> torch.Tensor:
-        # Calf joint indices: 2, 5, 8, 11
-        CALF_IDX = [2, 5, 8, 11]
+        # Calf joint indices in Isaac Lab (type-grouped): 8, 9, 10, 11
+        CALF_IDX = [8, 9, 10, 11]
         KP = self.cfg.robot_cfg.actuators["leg_acts"].stiffness
         joint_pos = to_tensor(self.robot.data.joint_pos)
         # PD demand (unsaturated): stiffness * (target - current_pos)
@@ -224,11 +265,16 @@ class RospugEnv(DirectRLEnv):
         self.previous_actions[env_ids] = 0.0
         
         # Command Randomization
-        num_reset = len(env_ids)
-        vx  = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 0.8)
-        vy  = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 0.5)
-        yaw = torch.zeros(num_reset, device=self.device).uniform_(-1.0, 1.0)
-        self.velocity_command[env_ids] = torch.stack([vx, vy, yaw], dim=1)
+        # During training, randomize velocity commands to learn omnidirectional locomotion.
+        # During play.py evaluation (num_envs < 100), keep the configured command so the
+        # policy receives a consistent, visible velocity goal to track.
+        if self.num_envs >= 100:
+            num_reset = len(env_ids)
+            vx  = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 0.8)
+            vy  = torch.zeros(num_reset, device=self.device).uniform_(-0.3, 0.3)
+            yaw = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 0.5)
+            self.velocity_command[env_ids] = torch.stack([vx, vy, yaw], dim=1)
+        # else: keep self.velocity_command as set from cfg (default: [1.0, 0.0, 0.0])
 
 
 def compute_rewards(
