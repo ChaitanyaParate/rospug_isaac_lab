@@ -77,7 +77,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # ── Custom parameters ──────────────────────────────────────────────────────
     velocity_command = [1.0, 0.0, 0.0]   # [v_x, v_y, omega_yaw] m/s, rad/s
     action_scale = 0.5                    # CPG delta scale [rad]
-    max_roll_pitch = 1.0                  # reset if |roll| or |pitch| exceeds [rad]
+    max_roll_pitch = 0.436                # 25 deg (0.436 rad) - needs to be tight to catch ~5 deg RMS instability
 
     # Reward scales
     rew_scale_lin_vel_xy  =  5.0      # Increased velocity bonus
@@ -92,7 +92,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # rew_scale_torque: L2 on all 12 applied joint torques (general effort)
     # rew_scale_calf_torque: L2 on calf PD demand (kp*(target-pos)), scaled
     #   strongly to prevent stiff calf hyperextension on hard landings.
-    rew_scale_torque      = -2e-5     # Reduced from -2e-4
+    rew_scale_torque      = -0.0005   # Matched to CASE 2025 paper actual value (-0.0005)
     rew_scale_calf_torque = -0.01     # Reduced drastically from -0.18
 
     # ── Domain Randomization ───────────────────────────────────────────────────
@@ -112,10 +112,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 "asset_cfg": {
                     "name": "robot",
                 },
-                "static_friction_range": (0.6, 1.3),
-                "dynamic_friction_range": (0.5, 1.1),
-                "restitution_range": (0.0, 0.01),
-                "num_buckets": 250,
+                "num_buckets": 64,
+                "static_friction_range": (0.4, 1.1),
+                "dynamic_friction_range": (0.4, 1.1),
             },
         )
 
@@ -154,7 +153,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
                     "name": "robot",
                     "body_names": ["base_link"],
                 },
-                "mass_distribution_params": (0.90, 1.10),  # ±10% scale
+                "mass_distribution_params": (0.80, 1.30),  # Matches CASE 2025 paper
                 "operation": "scale",
                 "distribution": "uniform",
                 "recompute_inertia": True,

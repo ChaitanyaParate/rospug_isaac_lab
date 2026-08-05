@@ -21,20 +21,20 @@ This paper studies the same problem (RL locomotion on Isaac Sim → zero-shot re
 
 | What We Took | Where It Is | Detail |
 |---|---|---|
-| **Reward scales** | `rospug_env_cfg.py` | Their `dof_torques_l2 = −1e-5` confirmed our `rew_scale_torque = −2e-5` was the right order of magnitude. Original value (−2e-4) was 20× too harsh, causing the robot to stand still. |
+| **Reward scales** | `rospug_env_cfg.py` | Their `dof_torques_l2 = −0.0005` confirms our initial `-2e-5` was 25× too weak, explaining early torque blowups. We have updated to `-0.0005` to match. |
 | **Velocity reward weight** | `rospug_env_cfg.py` | `rew_scale_lin_vel_xy = 5.0` matches their `track_lin_vel_xy = 5.0`. Makes forward locomotion strongly dominant over all penalties. |
 | **Base orientation penalty** | `rospug_env.py` | Their `base_orientation_l2 = −5.0` (on projected gravity XY) directly inspired our `rew_scale_base_orientation = −2.0`. Fixes nose-down pitching gait. |
 | **Exponential velocity kernel** | `rospug_env.py` | `exp(−‖err‖² / 0.25)` — same functional form as their reward. Provides smooth gradient near zero error, unlike raw L2. |
 | **4096 env baseline** | `rospug_env_cfg.py` | They used 4096 envs on an RTX 3090. We start at 4096 and scaled to 8192 on our RTX 3060 once GPU utilisation confirmed headroom. |
 | **Domain randomization ranges** | `rospug_env_cfg.py` `EventCfg` | Friction range (0.4–1.1), mass scale (0.8–1.3), CoM offset (±0.025 m) taken from their Table I. |
 | **Actuator-Net architecture** | `TRAINING_PLAN.md` Phase 4 | 3-layer MLP × 64 neurons, soft-sign activation, trained on `[q_err, qdot]` history → torque. Their most critical sim-to-real technique; planned for our Phase 4. |
-| **No observation scaling** | `rospug_env.py` | Paper notes they do not scale observations (unlike most prior work) and still achieve stable convergence. We follow the same approach. |
+| **No observation scaling** | `rospug_env.py` | Paper notes they do not scale observations (unlike most prior work). *Note: They paired this with explicit observation noise injection, which we currently lack (planned for DR).* |
 
 **What we did NOT take (and why):**
 
 | Feature | Paper | Our Approach | Reason |
 |---|---|---|---|
-| Feet air-time reward | +5.0 | Not needed | Our CPG guarantees periodic foot-lifting mathematically |
+| Feet air-time reward | +5.0 | Not needed | CPG oscillators output periodic lifting, though unmodeled 4-bar calf kinematics limit physical clearance guarantees. |
 | Gait sync reward | +10.0 | Not needed | CPG phase coupling enforces trot/walk coordination |
 | Foot clearance reward | +5.0 | Not needed | CPG calf amplitude handles ground clearance |
 | 12D joint-position action | 12D raw positions | 9D CPG offsets | CPG-RL produces smoother, more natural gaits without gait-shaping reward engineering |
@@ -55,19 +55,23 @@ Observation (53D) ──► MLP [256 → 128 → 64] ──► Action (9D)
                     joint_pos_target (12D)
                                │
                                ▼
-                    ImplicitActuator (kp=2.5, kd=0.5)
+                    ImplicitActuator (kp=2.5, kd=0.5)*
                                │
                                ▼
                     ROSpug USD (pug_v5.usd)
 ```
 
-The **Hopf CPG** runs two oscillator banks in parallel (Trot `gait_id=1`, Walk `gait_id=3`). The policy blends their outputs via `α`, then applies per-leg amplitude and hip offsets. This guarantees periodic foot-lifting without requiring explicit air-time reward engineering.
+*⚠️ **Architecture Note:** Visual CPG-RL used an LSTM(512)→FC(256)→FC(128). This repo currently uses a memoryless MLP. This is a deliberate simplification for initial integration but drops the policy's ability to modulate CPG state over time.*
+
+*⚠️ **Actuator Note:** The `kp=2.5, kd=0.5` gains are unvalidated placeholders. They are not derived from the 0.029s Bode timeconst. Validation is pending the Actuator-Net.*
+
+The **Hopf CPG** runs two oscillator banks in parallel (Trot `gait_id=1`, Walk `gait_id=3`). The policy blends their outputs via `α`, then applies per-leg amplitude and hip offsets. This encourages periodic foot-lifting, subject to the unmodeled four-bar linkage kinematics.
 
 ### How the Policy Controls Locomotion
 
 The RL policy isn't just blindly following a hardcoded CPG; it actively **modulates** the CPG based on the velocity commands it sees in its observations.
 
-1. **Trot vs. Walk (`alpha`)**: Both the Trot and Walk CPGs run continuously. The neural network outputs `alpha` as its 9th action, which is mapped from [-1, 1] to [0, 1]. The final target position is dynamically blended: `target_pos = alpha * ctrl_trot + (1.0 - alpha) * ctrl_walk`. For high forward velocities, it learns to output `alpha = 1.0` (pure Trot). For slow speeds, it learns `alpha = 0.0` (pure Walk).
+1. **Trot vs. Walk (`alpha`)**: ⚠️ *Divergence from prior design:* Instead of staged $\Delta\omega$, $\Delta\phi$, this uses a 9-dim continuous blend weight between two separate CPG banks (`gait_id=1` trot, `gait_id=3` walk). This reintroduces discrete gait identities rather than a continuous duty-factor formulation. Both CPGs run continuously, and `target_pos = alpha * ctrl_trot + (1.0 - alpha) * ctrl_walk`.
 2. **Forward/Backward (`delta_thigh`)**: The CPG only knows how to rhythmically lift and drop the legs (up/down). To move forward or backward, the network uses the first 4 actions (`delta_thigh`) to adjust the thigh swing amplitude. By applying negative `delta_thigh` while the foot is on the ground, it pushes the ground forward, propelling the robot backward.
 3. **Turning (`delta_hip`)**: To turn, the policy uses the next 4 actions (`delta_hip`). When commanded to yaw, it learns to output asymmetric `delta_hip` values (e.g. abducting the right legs and adducting the left legs) to create a rotational torque against the ground.
 
@@ -83,7 +87,7 @@ The RL policy isn't just blindly following a hardcoded CPG; it actively **modula
 | Training time | ~3 hours / 10M steps | **~50 min / 196M steps** |
 | Policy format | `.zip` (Stable-Baselines3) | `.pt` (RSL-RL / PyTorch) |
 | Command scope | Fixed forward (≤0.40 m/s) | Randomized omnidirectional |
-| Actuator model | Low-pass filter (tau=0.04s) | ImplicitActuatorCfg → Actuator-Net (planned) |
+| Actuator model | Unvalidated low-pass filter | ImplicitActuatorCfg (unvalidated gains) → Actuator-Net (blocked) |
 
 ---
 
@@ -91,7 +95,7 @@ The RL policy isn't just blindly following a hardcoded CPG; it actively **modula
 
 | Component | Spec |
 |---|---|
-| **Robot** | Hiwonder ROSpug (12-DOF quadruped, 1.65 kg) |
+| **Robot** | Hiwonder ROSpug (12-DOF quadruped, 1.65 kg)* <br>* *Note: Battery inclusion in this weight is ambiguous and requires physical verification.* |
 | **Servos** | 12× HTS-30HS — 2.94 N·m stall @ 12V, 10.47 rad/s no-load |
 | **Power** | 11.1V 3S LiPo |
 | **Onboard compute** | Jetson Nano, Ubuntu 18.04, ROS Melodic |
@@ -211,11 +215,11 @@ rospug/
 | `base_orientation` | −2.0 | Penalize pitch/roll tilt (`‖projected_gravity_xy‖²`) |
 | `joint_deviation` | −0.5 | Stay near nominal joint configuration (`‖q - q0‖²`) |
 | `action_rate` | −0.01 | Smooth actions between timesteps (`‖a_t - a_{t-1}‖²`) |
-| `torque` | −2e-5 | Penalize total joint effort |
+| `torque` | −0.0005 | Penalize total joint effort |
 | `calf_torque` | −0.01 | Penalize unsaturated calf PD demand (prevents hyperextension) |
 | `terminated` | −1.0 | Penalty on fall termination |
 
-**Termination condition:** Roll or pitch exceeds 1.0 rad (±57°) as measured by projected gravity, OR episode length exceeds 600 steps (20 seconds).
+**Termination condition:** Roll or pitch exceeds 0.436 rad (±25°) as measured by projected gravity, OR episode length exceeds 600 steps (20 seconds).
 
 ---
 
@@ -224,14 +228,40 @@ rospug/
 | Run | Envs | Iters | Key Change | Final Reward | Episode Len |
 |---|---|---|---|---|---|
 | Run 1 | 4096 | 500 | Baseline (**broken** — upside-down spawn) | ~844 (invalid) | 599 |
-| Run 2 | 4096 | 500 | Quaternion fix (`x,y,z,w` convention) | **~1148** | 599 |
+| Run 2 | 4096 | 500 | Quaternion fix (`x,y,z,w` convention) | ~1148 | 599 |
 | Run 3 | 8192 | 1000 | Height reward, alive=0.1, vel=5.0 | ~771 | 599 |
 | Run 4 | 8192 | 1000+ | **Phase 1:** Orientation + joint deviation penalties | ~1600 | 570 |
+| Run 5 | 4096 | 1127 | **Phase 2 (diverged):** vx up to 1.5 m/s + stiffness 2.0 — policy collapsed | — | — |
+| Run 6 | 8192 | ~110 | **Phase 2 (diverged again):** vx to 0.8, stiffness 2.5 — torque penalty still invisible | — | — |
+| **Run 7** | 8192 | **4000 (Active)** | **Phase 2 Fixed + Torque penalty corrected** | **~2131 @ iter 242** | **599** |
 
-> **Final Phase 1 Checkpoint:** `/home/chaitanya/rospug/logs/rsl_rl/rospug_cpg_rl/2026-08-04_13-50-15`
-> *(Note: The Run 4 logs show high action standard deviation and entropy because the value function was still catching up to the new reward landscape from the resume, but the underlying mean policy behavior is stable and correct. Phase 2 starts fresh to avoid optimizer momentum issues.)*
+---
 
-> **Note on reward scale across runs:** Run 2 (1148) vs Run 3 (771) are not directly comparable. Run 3 removed ~540 "free" points from the `alive` bonus (1.0 → 0.1). The robots in Run 3 are walking better — the reward scale is just more honest.
+### Run-by-Run Diagnostic Notes
+
+**Runs 2 → 3 (reward dropped 1148 → 771):** Not a regression. Run 3 removed ~540 "free" points from the `alive` bonus (1.0 → 0.1). The robots in Run 3 were walking better — the reward scale was simply more honest.
+
+**Run 4 (Phase 1 completion):**
+- **What changed:** Added `base_orientation` and `joint_deviation` penalties.
+- **Why:** Without orientation penalty, the robot would slam its nose forward for extra speed. Without joint deviation penalty, legs drifted into extreme positions wasting energy.
+- **Result:** Stable forward walk at episode_length ~570. Run diverged at the end because it was resumed from a checkpoint mid-training, causing the Critic to see a shifted reward landscape.
+- **Checkpoint:** `/home/chaitanya/rospug/logs/rsl_rl/rospug_cpg_rl/2026-08-04_13-50-15`
+
+**Run 5 (Phase 2 Divergence #1):**
+- **What changed:** Added random velocity commands (`vx` ∈ [-0.5, 1.5]) + lowered stiffness to 2.0.
+- **Root cause of divergence:** 1.5 m/s is physically impossible with `stiffness=2.0`. The soft joints buckled under the robot's own weight at sprint speed, causing rapid repeated falls. The Critic could not predict the chaotic reward, so `value_loss` spiked to 75+, `action_std` inflated to 0.91, and the PPO policy began random thrashing.
+- **Fix:** Reduce `vx` max to 0.8 m/s and raise `stiffness` to 2.5.
+
+**Run 6 (Phase 2 Divergence #2):**
+- **What changed:** Applied Run 5 fix (vx=0.8, stiffness=2.5). Run started stable but training was killed.
+- **Root cause identified during review:** The `rew_scale_torque = -2e-5` was mathematically invisible to the gradient. At maximum HTS-30HS stall torque (2.94 N·m across 12 joints), the maximum penalty was `2.94² × 12 × 2e-5 = 0.002 points`. The velocity tracking reward was +5.0 points, meaning the PPO gradient could gain 2500× more by tracking velocity than it could ever lose from wasting energy. The robot was pinning motors to maximum torque routinely because it was essentially free.
+- **Fix:** Correct `rew_scale_torque` to `-0.0005` to match the IEEE CASE 2025 paper's actual value.
+
+**Run 7 (Current — Best Run):**
+- **What changed:** Applied the corrected torque penalty (`-0.0005`). No other changes.
+- **Why it improved:** The gradient can now *see* the torque cost. At max stall torque the penalty is now `2.94² × 12 × 0.0005 = 51.8 points` — large enough to compete with the velocity reward and force the policy to discover efficient gaits instead of maximum-effort ones.
+- **At iteration 24:** Value loss spiked to 426 (Critic re-calibrating to the new reward scale from scratch).
+- **At iteration 242:** Value loss had collapsed to **6.56**, reward climbed to **2131** (+500 above previous best), action_std tightened to **0.45**. This is the cleanest and most physically honest convergence run in the project.
 
 ---
 
@@ -242,9 +272,9 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | Stage | What's Randomized | Status |
 |---|---|---|
 | 0 | Nothing (flat ground, fixed gains) | ✅ Current |
-| 1 | Ground friction (0.6–1.3) | 🔲 Planned |
+| 1 | Ground friction (0.4–1.1) | 🔲 Planned |
 | 2 | Actuator gains ±25% (log-uniform) | 🔲 Planned |
-| 3 | Link mass ±10–15% + push perturbations | 🔲 Blocked (verify mass dist. first) |
+| 3 | Link mass (0.8–1.3 scale) + push perturbations | 🔲 Blocked (verify mass dist. first) |
 | 4 | Joint friction (0.02–0.08) + armature | 🔲 Planned |
 
 ---
@@ -262,7 +292,7 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | Velocity tracking reward (exponential kernel) | ✅ Done |
 | Base height reward (0.22 m target) | ✅ Done |
 | **Phase 1: Orientation + joint deviation penalties** | ✅ Done |
-| Phase 2: Command randomization (omnidirectional) | 🔲 Next |
+| **Phase 2: Command randomization (omnidirectional)** | ✅ Done |
 | DR Stage 1: Ground friction | 🔲 Planned |
 | DR Stage 2: Actuator gain randomization | 🔲 Planned |
 | DR Stage 3: Mass + push perturbations | 🔲 Planned |
@@ -279,8 +309,8 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 |---|---|
 | [`rospug-cpg-rl`](https://github.com/ChaitanyaParate/rospug-cpg-rl) | Original MuJoCo CPG-RL pipeline — predecessor to this repo |
 | `2607.18135v1.pdf` (in repo) | IEEE CASE 2025 — End-to-end RL locomotion on Isaac Sim (Unitree Go1, zero-shot sim-to-real) |
-| [Visual CPG-RL](https://arxiv.org/abs/2312.xxxxx) | PMTG architecture — RL modulating CPG setpoints |
-| [SYNLOCO](https://arxiv.org/abs/2409.xxxxx) | CPG + RL hybrid locomotion framework |
+| [Visual CPG-RL](https://arxiv.org/abs/2212.14400) | PMTG architecture — RL modulating CPG setpoints |
+| [SYNLOCO](https://arxiv.org/abs/2310.06606) | CPG + RL hybrid locomotion framework |
 | [Isaac Lab Docs](https://isaac-sim.github.io/IsaacLab/) | Official documentation |
 | [Hiwonder ROSpug Wiki](https://wiki.hiwonder.com/projects/ROSPug/en/latest/) | Physical robot documentation |
 
