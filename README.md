@@ -425,7 +425,9 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | Resource | Purpose |
 |---|---|
 | [`rospug-cpg-rl`](https://github.com/ChaitanyaParate/rospug-cpg-rl) | Original MuJoCo CPG-RL pipeline — predecessor to this repo |
-| `2607.18135v1.pdf` (in repo) | IEEE CASE 2025 — End-to-end RL locomotion on Isaac Sim (Unitree Go1, zero-shot sim-to-real) |
+| `Isaac Sim-to-Real: Reinforcement Learning based Locomotion forQuadrupeds.pdf` | IEEE CASE 2025 — End-to-end RL locomotion on Isaac Sim (Unitree Go1, zero-shot sim-to-real) |
+| `GPO: Growing Policy Optimization for Legged Robot.pdf` | GPO framework used to prevent action-space NaNs and stabilize early exploration |
+| `Revisiting Design Choices in Proximal Policy Optimization.pdf` | PPO implementation details (clipping, value function, normalization) |
 | [Visual CPG-RL](https://arxiv.org/abs/2212.14400) | PMTG architecture — RL modulating CPG setpoints |
 | [SYNLOCO](https://arxiv.org/abs/2310.06606) | CPG + RL hybrid locomotion framework |
 | [Isaac Lab Docs](https://isaac-sim.github.io/IsaacLab/) | Official documentation |
