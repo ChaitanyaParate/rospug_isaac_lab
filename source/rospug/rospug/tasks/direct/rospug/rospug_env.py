@@ -225,7 +225,7 @@ class RospugEnv(DirectRLEnv):
         
         # Command Randomization
         num_reset = len(env_ids)
-        vx  = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 1.5)
+        vx  = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 0.8)
         vy  = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 0.5)
         yaw = torch.zeros(num_reset, device=self.device).uniform_(-1.0, 1.0)
         self.velocity_command[env_ids] = torch.stack([vx, vy, yaw], dim=1)

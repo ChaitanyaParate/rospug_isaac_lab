@@ -55,7 +55,7 @@ Observation (53D) ──► MLP [256 → 128 → 64] ──► Action (9D)
                     joint_pos_target (12D)
                                │
                                ▼
-                    ImplicitActuator (kp=2.0, kd=0.5)
+                    ImplicitActuator (kp=2.5, kd=0.5)
                                │
                                ▼
                     ROSpug USD (pug_v5.usd)
@@ -158,7 +158,7 @@ rospug/
 ├── README.md                        # This file
 ├── TRAINING_PLAN.md                 # Detailed phase-by-phase training roadmap
 ├── GIT_WORKFLOW.md                  # Branch / push workflow reference
-├── 2607.18135v1.pdf                 # IEEE CASE 2025 paper — RL locomotion on Isaac Sim (reference)
+├── Isaac Sim-to-Real: Reinforcement Learning based Locomotion forQuadrupeds.pdf
 ├── pyproject.toml                   # Project metadata
 ├── scripts/
 │   ├── rsl_rl/
