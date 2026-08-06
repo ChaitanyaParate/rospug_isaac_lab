@@ -23,22 +23,22 @@ This paper studies the same problem (RL locomotion on Isaac Sim → zero-shot re
 |---|---|---|
 | **Reward scales** | `rospug_env_cfg.py` | Their `dof_torques_l2 = −0.0005` confirms our initial `-2e-5` was 25× too weak, explaining early torque blowups. We have updated to `-0.0005` to match. |
 | **Velocity reward weight** | `rospug_env_cfg.py` | `rew_scale_lin_vel_xy = 5.0` matches their `track_lin_vel_xy = 5.0`. Makes forward locomotion strongly dominant over all penalties. |
-| **Base orientation penalty** | `rospug_env.py` | Their `base_orientation_l2 = −5.0` (on projected gravity XY) directly inspired our `rew_scale_base_orientation = −2.0`. Fixes nose-down pitching gait. |
+| **Base orientation penalty** | `rospug_env.py` | Their `base_orientation_l2 = −5.0` (on projected gravity XY) directly inspired our `rew_scale_base_orientation = −4.0`. Fixes nose-down pitching gait. |
 | **Exponential velocity kernel** | `rospug_env.py` | `exp(−‖err‖² / 0.25)` — same functional form as their reward. Provides smooth gradient near zero error, unlike raw L2. |
 | **4096 env baseline** | `rospug_env_cfg.py` | They used 4096 envs on an RTX 3090. We start at 4096 and scaled to 8192 on our RTX 3060 once GPU utilisation confirmed headroom. |
 | **Domain randomization ranges** | `rospug_env_cfg.py` `EventCfg` | Friction range (0.4–1.1), mass scale (0.8–1.3), CoM offset (±0.025 m) taken from their Table I. |
 | **Actuator-Net architecture** | `TRAINING_PLAN.md` Phase 4 | 3-layer MLP × 64 neurons, soft-sign activation, trained on `[q_err, qdot]` history → torque. Their most critical sim-to-real technique; planned for our Phase 4. |
 | **No observation scaling** | `rospug_env.py` | Paper notes they do not scale observations (unlike most prior work). *Note: They paired this with explicit observation noise injection, which we currently lack (planned for DR).* |
 
-**What we did NOT take (and why):**
+**What we initially did NOT take (and the subsequent empirical discoveries):**
 
-| Feature | Paper | Our Approach | Reason |
+| Feature | Paper | Our Approach | Empirical Result |
 |---|---|---|---|
-| Feet air-time reward | +5.0 | Not needed | CPG oscillators output periodic lifting, though unmodeled 4-bar calf kinematics limit physical clearance guarantees. |
-| Gait sync reward | +10.0 | Not needed | CPG phase coupling enforces trot/walk coordination |
-| Foot clearance reward | +5.0 | Not needed | CPG calf amplitude handles ground clearance |
-| 12D joint-position action | 12D raw positions | 9D CPG offsets | CPG-RL produces smoother, more natural gaits without gait-shaping reward engineering |
-| Teacher-student pre-training | Used teacher network | Single policy | We avoid pre-training complexity by using the CPG as a structured prior |
+| Feet air-time reward | +5.0 | Geometric Foot Clearance (+1.0) | **Issue in Run 11:** Policy shuffled feet to save energy. **Fix in Run 12:** We bypassed buggy Isaac Lab contact sensors entirely and implemented a purely geometric clearance reward (velocity-weighted Z-height) to force foot lift during swing phases. |
+| Gait sync reward | +10.0 | Excluded | **Valid assumption.** CPG phase coupling successfully enforces trot/walk coordination without explicit RL reward shaping. |
+| Foot clearance | +5.0 | Integrated with above | Combined with swing speed for a continuous sensor-free reward. |
+| 12D joint-position | 12D raw | 9D CPG offsets | CPG-RL produces smoother, more natural gaits faster. |
+| Teacher-student | Used | Single policy | We avoid pre-training complexity by using the CPG as a structured prior. |
 
 ---
 
@@ -66,7 +66,7 @@ Observation o_t (53D) ──► MLP π_θ [256 → 128 → 64] ──► Latent 
 
 *⚠️ **Architecture Note:** Visual CPG-RL used an LSTM(512)→FC(256)→FC(128). This repo uses a memoryless MLP — a deliberate simplification that drops temporal CPG state modulation.*
 
-*⚠️ **Actuator Note:** `kp=2.5, kd=0.5` are unvalidated placeholders not derived from the 0.029s Bode timeconst. Validation is pending the Actuator-Net (Phase 4).*
+*⚠️ **Actuator Note:** `kp=2.5, kd=0.5` match the `rospug.py` configuration. These values are not derived from the 0.029s Bode time constant. Validation is pending the Actuator-Net (Phase 4).*
 
 ---
 
@@ -117,7 +117,7 @@ $$\hat{A}_t = \sum_{k=0}^{\infty} (\gamma \lambda)^k \delta_{t+k}, \quad \delta_
 
 with $\gamma = 0.99$ (discount) and $\lambda = 0.95$ (GAE parameter).
 
-The adaptive learning rate schedule targets $D_{\text{KL}}(\pi_{\theta_{\text{old}}} \| \pi_\theta) \approx d^{\text{targ}} = 0.005$ each update, scaling $\eta$ up or down to maintain the trust region.
+The adaptive learning rate schedule targets $D_{\text{KL}}(\pi_{\theta_{\text{old}}} \| \pi_\theta) \approx d^{\text{targ}} = 0.01$ each update, scaling $\eta$ up or down to maintain the trust region.
 
 ### GPO Action Space Growth
 
@@ -131,7 +131,7 @@ where $\beta_t = a_{\text{limit}} \cdot f(t)$ is a monotonically increasing **Go
 
 $$\beta_t = \beta_{\min} + (\beta_{\max} - \beta_{\min}) \cdot e^{-e^{-k(t/T - t_0)}}$$
 
-with parameters $\beta_{\min} = 0.1$, $\beta_{\max} = 1.0$, $k = 6$, $t_0 = 0.4$, $T = 4000$ iterations.
+with parameters $\beta_{\min} = 0.1$, $\beta_{\max} = 1.0$, $k = 4$, $t_0 = 0.25$, $T = 4000$ iterations.
 
 **Properties proven in the paper:**
 - **Gradient variance bound:** $\text{Var}[g_t] \leq c \beta_t^2$ — restricting $\beta_t$ early reduces gradient noise quadratically.
@@ -152,8 +152,8 @@ As $\beta_t \to \beta_{\max}$, the transformation recovers standard PPO. For $|a
 | Steps/sec | ~200k | **~65,000** |
 | Training time | ~3 hours / 10M steps | **~50 min / 196M steps** |
 | Policy format | `.zip` (Stable-Baselines3) | `.pt` (RSL-RL / PyTorch) |
-| Command scope | Fixed forward (≤0.40 m/s) | Randomized omnidirectional |
-| Actuator model | Unvalidated low-pass filter | ImplicitActuatorCfg (unvalidated gains) → Actuator-Net (blocked) |
+| Command scope | Fixed forward (≤0.40 m/s) | Randomized omnidirectional vx∈[-0.5, 0.8], vy∈[-0.3, 0.3] |
+| Actuator model | Unvalidated low-pass filter | ImplicitActuatorCfg (kp=2.5, kd=0.5) → Actuator-Net (planned) |
 
 ---
 
@@ -215,8 +215,7 @@ cd rospug
 # Watch the trained robot (4 envs, live Omniverse window)
 /home/chaitanya/isaacsim-env/bin/python scripts/rsl_rl/play.py \
     --task=Template-Rospug-Direct-v0 \
-    --num_envs=4 \
-    --viz kit
+    --num_envs=4
 ```
 
 ---
@@ -272,7 +271,7 @@ $$o_t = \left[ v^{\text{cmd}},\ v^{\text{lin}}_b,\ \omega^{\text{ang}}_b,\ g_b,\
 | CPG phase sin | $\sin(\phi_i)$, $i=1..4$ | 4 | `sin(atan2(y, x))` |
 | CPG phase cos | $\cos(\phi_i)$, $i=1..4$ | 4 | `cos(atan2(y, x))` |
 
-No observation normalization is applied during training (following Dowdy & Chagas Vaz, 2025). ⚠️ *Their implementation paired this with explicit observation noise injection; ours currently does not, which may reduce robustness.*
+**Observation noise** is injected during training only (`num_envs >= 100`): lin_vel σ=0.02, ang_vel σ=0.01, gravity σ=0.05, joint_pos σ=0.05, joint_vel σ=0.1. Play mode (4 envs) uses raw, noise-free observations. Observation normalization is handled by a running mean/std normalizer inside the RSL-RL actor network (`obs_normalization=True`).
 
 ---
 
@@ -287,23 +286,20 @@ where each term $r_k$ is defined as:
 | Term | Weight $w_k$ | Formula $r_k$ | Purpose |
 |---|---|---|---|
 | `lin_vel_xy` | $+5.0$ | $\exp\!\left(-\frac{\|v^{\text{lin}}_{xy} - v^{\text{cmd}}_{xy}\|^2}{0.25}\right)$ | Track commanded XY velocity |
-| `ang_vel_z` | $+0.5$ | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{0.25}\right)$ | Track commanded yaw rate |
+| `ang_vel_z` | $+1.5$ | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{0.25}\right)$ | Track commanded yaw rate (increased 3x to stop drift) |
 | `base_height` | $+1.0$ | $\exp\!\left(-\frac{(h - 0.22)^2}{0.005}\right)$ | Maintain 0.22 m standing height |
 | `alive` | $+0.1$ | $1$ (per timestep survived) | Encourage episode length |
-| `base_orientation` | $-2.0$ | $\|g_{b,xy}\|^2$ | Penalize pitch/roll tilt |
+| `base_orientation` | $-4.0$ | $\|g_{b,xy}\|^2$ | Penalize pitch/roll tilt (tightened from -2.0) |
 | `joint_deviation` | $-0.5$ | $\|q - q_0\|^2$ | Stay near nominal configuration |
-| `action_rate` | $-0.01$ | $\|a_t - a_{t-1}\|^2$ | Smooth actions between timesteps |
+| `action_rate` | $-0.5$ | $\|a_t - a_{t-1}\|^2$ | Smooth actions between timesteps (tightened from -0.01) |
+| `foot_clearance` | $+1.0$ | $\sum \dot{p}_{xy} \max(p_z - 0.03, 0)$ | Geometric foot clearance reward to prevent shuffling |
 | `torque` | $-0.0005$ | $\sum_j \tau_j^2$ | Penalize total joint effort |
 | `calf_torque` | $-0.01$ | $\sum_j (k_p (q^*_{\text{calf},j} - q_{\text{calf},j}))^2$ | Prevent calf hyperextension |
 | `terminated` | $-1.0$ | $\mathbb{1}[\text{fall}]$ | Penalty on fall termination |
 
 **Termination condition:** Episode terminates if $|\phi_{\text{roll}}| > 0.436$ rad or $|\phi_{\text{pitch}}| > 0.436$ rad (±25°), as measured by $\|g_{b,xy}\|$, OR if the episode exceeds 600 steps (20 seconds at 30 Hz).
 
-**Torque penalty calibration:** At maximum HTS-30HS stall torque (2.94 N·m) across all 12 joints:
-$$|w_{\text{torque}}| \cdot \sum_j \tau_{\max}^2 = 0.0005 \times 12 \times 2.94^2 \approx 51.8 \text{ pts}$$
-This is commensurate with the velocity tracking reward (+5.0), making it visible to the PPO gradient. The previous value of $-2\times10^{-5}$ produced a maximum penalty of only 0.002 pts — invisible to the optimizer.
-
-**Termination condition:** Roll or pitch exceeds 0.436 rad (±25°) as measured by projected gravity, OR episode length exceeds 600 steps (20 seconds).
+**PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Key hyperparameters: `clip_param=0.2`, `entropy_coef=0.015`, `desired_kl=0.01`, `gamma=0.99`, `lam=0.95`, `lr=3e-4`, 24 steps per env, 5 epochs, 4 mini-batches.
 
 ---
 
@@ -321,7 +317,7 @@ This is commensurate with the velocity tracking reward (+5.0), making it visible
 | Run 8 | 8192 | 2866 | **GPO + `desired_kl=0.005`.** Policy fossilized due to tight KL. | ~1461 | 599 |
 | Run 9 | 8192 | ~715 | **GPO speedup + KL relaxed + `BACK_THIGH_OFFSET`.** Still standing — pitch feedback sign was inverted. | ~846 | ~275 |
 | Run 10 | 8192 | ~715 | **Pitch correction sign fix.** Still not walking forward — `JOINT_IDX` mismatch found. | ~846 | ~275 |
-| **Run 11** | 8192 | **4000 (Active)** | **Critical: all joint indices corrected. First run with correct CPG→joint routing.** | **TBD** | **TBD** |
+| **Run 11** | 8192 | 3102 | **CPG→Joint index fixed. Entropy tuned (0.015).** | ~2334 | 599 |
 
 ---
 
@@ -368,13 +364,25 @@ This is commensurate with the velocity tracking reward (+5.0), making it visible
 - **Result:** Robot stood level and no longer collapsed to knees. But still not walking forward — only troting in place or moving very slowly even in `play.py`.
 - **Root cause (final):** The **CPG-to-joint index mapping** (`IDX`) was broken. Isaac Lab sorts joints by *type* across the whole robot (all hips → all thighs → all calves), but `IDX` assumed a *per-leg* ordering (lf_hip, lf_thigh, lf_calf, lb_hip…). This meant the thigh commands were going to hip joints, calf commands to thigh joints, and so on — a complete wiring mismatch.
 
-**Run 11 (Current — The First Correctly-Wired Run):**
-- **What changed:**
-  1. **`JOINT_IDX` added to `cpg.py`**: A new dictionary maps each leg's hip/thigh/calf to the correct Isaac Lab joint index: `lf=(0,4,8)`, `lb=(1,5,9)`, `rf=(2,6,10)`, `rb=(3,7,11)`.
-  2. **`_cpg_to_joints` decoupled read/write**: The function now reads from `IDX` (CPG internal state, leg-first) and writes to `JOINT_IDX` (simulation joint targets, type-grouped). These are now separate operations.
-  3. **`CALF_IDX` in rewards fixed**: The calf torque penalty was also using the old CPG-internal indices `[2, 5, 8, 11]` (which indexed hip and thigh joints), corrected to `[8, 9, 10, 11]` (the actual calf joint indices).
-  4. **`play.py` velocity command**: Default `velocity_command` changed from 1.0 m/s (out-of-distribution) to 0.6 m/s (within training range). Velocity command randomization is now bypassed in `play.py` so the robot consistently tracks one command.
-- **This is the first run in the project history where CPG outputs are routed to the correct physical joints.**
+**Run 11 (The First Correctly-Wired Run):**
+- **What changed:** 
+  1. Corrected `JOINT_IDX` array mapping CPG structure to Isaac Lab actuator groups. 
+  2. Tripled `ang_vel_z` penalty to 1.5 to penalize yaw drift.
+  3. Tuned `entropy_coef` dynamically (0.01 → 0.02 → 0.015) to prevent policy fossilization.
+- **Result:** First true success. Reward plateaued at ~2334 (all-time high) with perfect 599-step survival.
+- **Empirical observation:** The robot walks indefinitely without falling, but relies on a **shuffling gait** (feet dragging on the ground), which induces asymmetric friction and a left-drift.
+- **Root cause:** The reward function lacks a `feet_air_time` incentive. Without it, the policy avoids the energy cost and temporary instability of actually lifting the feet off the ground.
+
+---
+
+## Run 12 Configuration (The Sim-to-Real Refinement)
+
+Based on insights from the IEEE CASE 2025 paper and the shuffling behavior observed in Run 11, the configuration for Run 12 introduces several crucial sim-to-real improvements:
+
+1. **Foot Clearance Reward (Sensor-Free):** Instead of using Isaac Lab's buggy `ContactSensor` for air-time, we implemented a custom, purely geometric `foot_clearance` reward. It scales based on the product of the calf's XY speed and its Z-height above a 3cm target, naturally breaking the shuffling habit by rewarding foot lift during swing phases.
+2. **Observation Noise Injection:** Injected Gaussian noise into all observations (e.g. $\sigma=0.02$ for lin_vel, $\sigma=0.05$ for joint_pos) during training. Required for zero-shot sim-to-real transfer.
+3. **Stricter Action Smoothness & Base Orientation:** Increased `action_rate` penalty from `-0.01` to `-0.5` and `base_orientation` from `-2.0` to `-4.0` for greater stability.
+4. **Domain Randomization Bundle Prep:** Configured full Domain Randomization (DR) pipelines (Friction, Actuator Gains, Mass, Pushes, Joint Friction) gated by a `DR_STAGE` variable to allow progressive hardening of the policy after Stage 0 convergence.
 
 ---
 
@@ -410,6 +418,7 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | **CPG→Joint index mismatch fix** (`JOINT_IDX`) | ✅ Done (Run 11) |
 | **Pitch feedback sign fix** | ✅ Done (Run 10) |
 | **Calf torque penalty index fix** | ✅ Done (Run 11) |
+| **Run 12 Prep:** Geometric foot clearance + Obs noise | ✅ Done |
 | DR Stage 1: Ground friction | 🔲 Planned |
 | DR Stage 2: Actuator gain randomization | 🔲 Planned |
 | DR Stage 3: Mass + push perturbations | 🔲 Planned |

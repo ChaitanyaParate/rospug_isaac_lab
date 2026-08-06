@@ -84,14 +84,15 @@ class RospugEnvCfg(DirectRLEnvCfg):
 
     # Reward scales
     rew_scale_lin_vel_xy  =  5.0      # Increased velocity bonus
-    rew_scale_ang_vel_z   =  0.5
-    rew_scale_action_rate = -0.01
+    rew_scale_ang_vel_z   =  1.5      # Increased to force precise heading tracking and eliminate drift
+    rew_scale_action_rate = -0.5      # Tightened from -0.01 (CASE 2025 uses -1.5)
     rew_scale_alive        =  0.1      # Decreased alive bonus
     rew_scale_terminated  = -1.0      # Decreased fall penalty
     rew_scale_base_height =  1.0      # Reward for keeping the base height near 0.22m
-    rew_scale_base_orientation = -2.0  # Penalty for XY tilt (nose-down / roll) — fixes front slamming
+    rew_scale_base_orientation = -4.0  # Penalty for XY tilt (CASE 2025 uses -5.0)
     rew_scale_joint_deviation  = -0.5  # Penalty for large excursions from nominal joint pos
-    # Torque penalties — from CPG-RL pug_env.py
+    rew_scale_foot_clearance = 1.0    # Reward foot height during swing (sensor-free)
+    foot_clearance_target = 0.03      # Min clearance [m] above ground to earn reward (3 cm)
     # rew_scale_torque: L2 on all 12 applied joint torques (general effort)
     # rew_scale_calf_torque: L2 on calf PD demand (kp*(target-pos)), scaled
     #   strongly to prevent stiff calf hyperextension on hard landings.
@@ -142,6 +143,30 @@ class RospugEnvCfg(DirectRLEnvCfg):
             },
         )
 
+        body_velocity_reset: EventTerm = EventTerm(
+            func=mdp.reset_root_state_uniform,
+            mode="reset",
+            params={
+                "asset_cfg": {"name": "robot"},
+                "pose_range": {"x": (-0.0, 0.0), "y": (-0.0, 0.0)},
+                "velocity_range": {
+                    "x": (-0.25, 0.25),
+                    "y": (-0.25, 0.25),
+                    "z": (-0.05, 0.05),
+                },
+            },
+        )
+
+        joint_pos_init: EventTerm = EventTerm(
+            func=mdp.reset_joints_by_offset,
+            mode="reset",
+            params={
+                "asset_cfg": {"name": "robot", "joint_names": [".*_(joint|thigh|calf)"]},
+                "position_range": (-0.3, 0.3),
+                "velocity_range": (-2.5, 2.5),
+            },
+        )
+
         # ── STAGE 3a: Link mass ───────────────────────────────────────────────
         # ⚠️  BLOCKED: Do NOT enable until base_footprint mass bug is resolved.
         # The base_link currently carries the full ~1.65 kg but this needs to
@@ -180,19 +205,18 @@ class RospugEnvCfg(DirectRLEnvCfg):
 
         # ── STAGE 3b: Push perturbations ─────────────────────────────────────
         # Add only AFTER stable base locomotion is confirmed.
-        # Interval-mode: apply a random impulse every 4-8 s of episode time.
         push_robot: EventTerm = EventTerm(
             func=mdp.push_by_setting_velocity,
             mode="interval",
-            interval_range_s=(4.0, 8.0),
+            interval_range_s=(10.0, 15.0),
             params={
                 "asset_cfg": {"name": "robot"},
                 "velocity_range": {
-                    "x": (-0.4, 0.4),
-                    "y": (-0.4, 0.4),
+                    "x": (-0.5, 0.5),
+                    "y": (-0.5, 0.5),
                     "z": (0.0, 0.0),
-                    "roll": (-0.2, 0.2),
-                    "pitch": (-0.2, 0.2),
+                    "roll": (-0.15, 0.15),
+                    "pitch": (-0.15, 0.15),
                     "yaw": (-0.3, 0.3),
                 },
             },
@@ -228,9 +252,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
         """
         if DR_STAGE < 1:
             del self.events.ground_friction
+            del self.events.body_velocity_reset
 
         if DR_STAGE < 2:
             del self.events.actuator_gains
+            del self.events.joint_pos_init
 
         if DR_STAGE < 3:
             del self.events.base_mass

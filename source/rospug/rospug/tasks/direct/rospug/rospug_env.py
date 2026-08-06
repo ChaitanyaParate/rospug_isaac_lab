@@ -44,6 +44,11 @@ class RospugEnv(DirectRLEnv):
         self.cpg_trot = VectorizedCPGController(self.num_envs, 1, self.device)
         self.cpg_walk = VectorizedCPGController(self.num_envs, 3, self.device)
 
+        # Calf body indices in robot.data.body_pos_w / body_vel_w
+        # Resolved after super().__init__() which calls _setup_scene.
+        # Body ordering matches USD: lf_calf, lb_calf, rf_calf, rb_calf
+        self.calf_body_indices, _ = self.robot.find_bodies(".*calf_Link.*")
+
     def _setup_scene(self):
         self.robot = Articulation(self.cfg.robot_cfg)
         # add ground plane
@@ -180,17 +185,33 @@ class RospugEnv(DirectRLEnv):
         cpg_phase_sin = torch.sin(torch.atan2(y_state, x_state))
         cpg_phase_cos = torch.cos(torch.atan2(y_state, x_state))
         
+        # ── Observation noise injection (CASE 2025 Table II) ──────────────
+        # Applied only during training (num_envs >= 100). Zero noise in play.py.
+        # Sigma values: lin_vel=0.02, ang_vel=0.01, gravity=0.05, joint_pos=0.05, joint_vel=0.1
+        if self.num_envs >= 100:
+            lin_vel   = to_tensor(self.robot.data.root_lin_vel_b)   + 0.02 * torch.randn_like(to_tensor(self.robot.data.root_lin_vel_b))
+            ang_vel   = to_tensor(self.robot.data.root_ang_vel_b)   + 0.01 * torch.randn_like(to_tensor(self.robot.data.root_ang_vel_b))
+            gravity   = to_tensor(self.robot.data.projected_gravity_b) + 0.05 * torch.randn_like(to_tensor(self.robot.data.projected_gravity_b))
+            joint_pos = (to_tensor(self.robot.data.joint_pos) - to_tensor(self.robot.data.default_joint_pos)) + 0.05 * torch.randn(self.num_envs, 12, device=self.device)
+            joint_vel = to_tensor(self.robot.data.joint_vel)         + 0.10 * torch.randn_like(to_tensor(self.robot.data.joint_vel))
+        else:
+            lin_vel   = to_tensor(self.robot.data.root_lin_vel_b)
+            ang_vel   = to_tensor(self.robot.data.root_ang_vel_b)
+            gravity   = to_tensor(self.robot.data.projected_gravity_b)
+            joint_pos = to_tensor(self.robot.data.joint_pos) - to_tensor(self.robot.data.default_joint_pos)
+            joint_vel = to_tensor(self.robot.data.joint_vel)
+
         obs = torch.cat(
             (
-                self.velocity_command,                                          # 3
-                to_tensor(self.robot.data.root_lin_vel_b),                      # 3
-                to_tensor(self.robot.data.root_ang_vel_b),                      # 3
-                to_tensor(self.robot.data.projected_gravity_b),                 # 3
-                to_tensor(self.robot.data.joint_pos) - to_tensor(self.robot.data.default_joint_pos),  # 12
-                to_tensor(self.robot.data.joint_vel),                           # 12
-                self.previous_actions,                                          # 9
-                cpg_phase_sin,                                                  # 4
-                cpg_phase_cos,                                                  # 4
+                self.velocity_command,   # 3
+                lin_vel,                 # 3
+                ang_vel,                 # 3
+                gravity,                 # 3
+                joint_pos,               # 12
+                joint_vel,               # 12
+                self.previous_actions,   # 9
+                cpg_phase_sin,           # 4
+                cpg_phase_cos,           # 4
             ),
             dim=-1,
         )
@@ -207,6 +228,14 @@ class RospugEnv(DirectRLEnv):
         joint_pos_target = to_tensor(self.robot.data.joint_pos_target)
         calf_pd_demand = KP * (joint_pos_target[:, CALF_IDX] - joint_pos[:, CALF_IDX])
 
+        # ── Foot clearance reward (no contact sensor required) ────────────────
+        # Height of each calf body above the world ground plane (z=0).
+        calf_pos_w = to_tensor(self.robot.data.body_pos_w)[:, self.calf_body_indices, :]  # (N,4,3)
+        calf_height = calf_pos_w[:, :, 2]  # (N,4)
+        # XY speed of each calf body — high when swinging, ~0 when in stance.
+        calf_vel_w = to_tensor(self.robot.data.body_vel_w)[:, self.calf_body_indices, :2]  # (N,4,2)
+        calf_xy_speed = torch.norm(calf_vel_w, dim=-1)  # (N,4)
+
         total_reward = compute_rewards(
             self.cfg.rew_scale_alive,
             self.cfg.rew_scale_terminated,
@@ -218,6 +247,8 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_base_height,
             self.cfg.rew_scale_base_orientation,
             self.cfg.rew_scale_joint_deviation,
+            self.cfg.rew_scale_foot_clearance,
+            self.cfg.foot_clearance_target,
             self.velocity_command,
             to_tensor(self.robot.data.root_lin_vel_b),
             to_tensor(self.robot.data.root_ang_vel_b),
@@ -230,6 +261,8 @@ class RospugEnv(DirectRLEnv):
             self.actions,
             self.previous_actions,
             self.reset_terminated,
+            calf_height,
+            calf_xy_speed,
         )
         return total_reward
 
@@ -288,6 +321,8 @@ def compute_rewards(
     rew_scale_base_height: float,
     rew_scale_base_orientation: float,
     rew_scale_joint_deviation: float,
+    rew_scale_foot_clearance: float,
+    foot_clearance_target: float,
     velocity_command: torch.Tensor,
     root_lin_vel_b: torch.Tensor,
     root_ang_vel_b: torch.Tensor,
@@ -300,6 +335,8 @@ def compute_rewards(
     actions: torch.Tensor,
     previous_actions: torch.Tensor,
     reset_terminated: torch.Tensor,
+    calf_height: torch.Tensor,          # (num_envs, 4)  — z-position of calf bodies
+    calf_xy_speed: torch.Tensor,        # (num_envs, 4)  — XY speed of calf bodies
 ):
     rew_alive       = rew_scale_alive * (1.0 - reset_terminated.float())
     rew_termination = rew_scale_terminated * reset_terminated.float()
@@ -339,6 +376,14 @@ def compute_rewards(
     # Calf-specific torque penalty — L2 on UNSATURATED PD demand: kp*(target-pos)
     rew_calf_torque = rew_scale_calf_torque * torch.sum(torch.square(calf_pd_demand), dim=1)
 
+    # ── Foot clearance reward ─────────────────────────────────────────────────
+    # Encourages the policy to lift feet during swing without a contact sensor.
+    # Method: reward = scale * sum_over_feet( calf_xy_speed * clamp(foot_height - target, 0) )
+    # The calf rigid body origin is at the knee; the foot is ~0.114m below it in Z.
+    foot_height = calf_height - 0.114
+    foot_clearance_excess = torch.clamp(foot_height - foot_clearance_target, min=0.0)
+    rew_foot_clearance = rew_scale_foot_clearance * torch.sum(calf_xy_speed * foot_clearance_excess, dim=1)
+
     total_reward = (
         rew_alive
         + rew_termination
@@ -350,5 +395,6 @@ def compute_rewards(
         + rew_base_height
         + rew_base_orientation
         + rew_joint_deviation
+        + rew_foot_clearance
     )
     return total_reward

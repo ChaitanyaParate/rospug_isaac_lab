@@ -53,8 +53,9 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         value_loss_coef    = 1.0,
         use_clipped_value_loss = True,
         clip_param         = 0.2,       # Standard PPO clip; reduce to 0.1 if unstable
-        entropy_coef       = 0.01,      # Slightly higher than default to encourage
-                                        # exploration through the 9-dim action space
+        entropy_coef       = 0.015,     # Tuned: 0.01 fossilized (entropy→1.4), 0.02 too noisy
+                                        # (entropy→7.3, reward dropped 111pts). 0.015 targets
+                                        # entropy sweet spot of ~4-5 seen at peak reward 2294.
         num_learning_epochs  = 5,
         num_mini_batches     = 4,       # 98304 / 4 = 24576 samples per mini-batch
         learning_rate        = 3.0e-4,  # Lower than 1e-3 default; more stable for
