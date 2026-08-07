@@ -49,6 +49,8 @@ class RospugEnv(DirectRLEnv):
         # Resolved after super().__init__() which calls _setup_scene.
         # Body ordering matches USD: lf_calf, lb_calf, rf_calf, rb_calf
         self.calf_body_indices, _ = self.robot.find_bodies(".*calf_Link.*")
+        # Thigh body positions = physical knee joint location (where thigh meets calf)
+        self.thigh_body_indices, _ = self.robot.find_bodies(".*thigh_Link.*")
 
     def _setup_scene(self):
         self.robot = Articulation(self.cfg.robot_cfg)
@@ -178,7 +180,8 @@ class RospugEnv(DirectRLEnv):
             ctrl[:, j_hip]   = hs * (curr_hip_amp * theta[:, cpg_hip]) + hip_base
             thigh_offset = FRONT_THIGH_OFFSET if leg in ('lf', 'rf') else BACK_THIGH_OFFSET
             ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset)
-            ctrl[:, j_calf]  = cs * torch.clamp(CALF_AMP * theta[:, cpg_calf] - calf_offset, min=0.0)
+            # No clamp: allow bidirectional calf motion so foot can actively lift during swing
+            ctrl[:, j_calf]  = cs * (CALF_AMP * theta[:, cpg_calf] - calf_offset)
             
         return ctrl
 
@@ -253,6 +256,10 @@ class RospugEnv(DirectRLEnv):
         calf_vel_w = to_tensor(self.robot.data.body_vel_w)[:, self.calf_body_indices, :2]  # (N,4,2)
         calf_xy_speed = torch.norm(calf_vel_w, dim=-1)  # (N,4)
 
+        # Knee height = Z of thigh body (the joint connecting thigh→calf IS the knee)
+        thigh_pos_w = to_tensor(self.robot.data.body_pos_w)[:, self.thigh_body_indices, :]  # (N,4,3)
+        knee_height = thigh_pos_w[:, :, 2]  # (N,4) physical knee Z heights
+
         total_reward = compute_rewards(
             self.cfg.rew_scale_alive,
             self.cfg.rew_scale_terminated,
@@ -266,7 +273,9 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_joint_deviation,
             self.cfg.rew_scale_foot_clearance,
             self.cfg.rew_scale_foot_drag,
+            self.cfg.rew_scale_knee_collision,
             self.cfg.foot_clearance_target,
+            self.cfg.knee_clearance_target,
             self.velocity_command,
             to_tensor(self.robot.data.root_lin_vel_b),
             to_tensor(self.robot.data.root_ang_vel_b),
@@ -281,6 +290,7 @@ class RospugEnv(DirectRLEnv):
             self.reset_terminated,
             foot_height,
             calf_xy_speed,
+            knee_height,
         )
         return total_reward
 
@@ -291,6 +301,12 @@ class RospugEnv(DirectRLEnv):
         max_grav = math.sin(self.cfg.max_roll_pitch)
         grav_tensor = to_tensor(self.robot.data.projected_gravity_b)
         out_of_bounds = torch.any(torch.abs(grav_tensor[:, :2]) > max_grav, dim=1)
+
+        # Terminate if base collapses to ground (robot is sitting/fallen — base Z < 7 cm)
+        base_height = to_tensor(self.robot.data.root_pos_w)[:, 2]
+        collapsed = base_height < 0.07
+
+        out_of_bounds = out_of_bounds | collapsed
         
         return out_of_bounds, time_out
 
@@ -341,7 +357,9 @@ def compute_rewards(
     rew_scale_joint_deviation: float,
     rew_scale_foot_clearance: float,
     rew_scale_foot_drag: float,
+    rew_scale_knee_collision: float,
     foot_clearance_target: float,
+    knee_clearance_target: float,
     velocity_command: torch.Tensor,
     root_lin_vel_b: torch.Tensor,
     root_ang_vel_b: torch.Tensor,
@@ -356,6 +374,7 @@ def compute_rewards(
     reset_terminated: torch.Tensor,
     foot_height: torch.Tensor,          # (num_envs, 4)  — z-position of foot tips
     calf_xy_speed: torch.Tensor,        # (num_envs, 4)  — XY speed of calf bodies
+    knee_height: torch.Tensor,          # (num_envs, 4)  — Z height of knee joints
 ):
     rew_alive       = rew_scale_alive * (1.0 - reset_terminated.float())
     rew_termination = rew_scale_terminated * reset_terminated.float()
@@ -406,6 +425,11 @@ def compute_rewards(
     foot_drag_amount = torch.clamp(foot_clearance_target - foot_height, min=0.0)
     rew_foot_drag = rew_scale_foot_drag * torch.sum(calf_xy_speed * foot_drag_amount, dim=1)
 
+    # ── Knee Collision Penalty ────────────────────────────────────────────────
+    # Massive penalty if the knee drops below target (e.g. 5cm), preventing "resting on knees"
+    knee_scraping_amount = torch.clamp(knee_clearance_target - knee_height, min=0.0)
+    rew_knee_collision = rew_scale_knee_collision * torch.sum(knee_scraping_amount, dim=1)
+
     total_reward = (
         rew_alive
         + rew_termination
@@ -419,5 +443,6 @@ def compute_rewards(
         + rew_joint_deviation
         + rew_foot_clearance
         + rew_foot_drag
+        + rew_knee_collision
     )
     return total_reward

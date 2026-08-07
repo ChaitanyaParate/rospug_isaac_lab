@@ -93,7 +93,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     rew_scale_joint_deviation  = -0.5  # Penalty for large excursions from nominal joint pos
     rew_scale_foot_clearance = 1.0    # Reward foot height during swing (sensor-free)
     rew_scale_foot_drag = -2.0        # Penalty for moving feet quickly while on the ground
+    rew_scale_knee_collision = -20.0  # Strong penalty if knee drops below 5cm above ground
     foot_clearance_target = 0.02      # Min clearance [m] above ground to earn reward (2 cm)
+    knee_clearance_target = 0.05      # Min clearance [m] for knees to prevent scraping (5 cm)
     # rew_scale_torque: L2 on all 12 applied joint torques (general effort)
     # rew_scale_calf_torque: L2 on calf PD demand (kp*(target-pos)), scaled
     #   strongly to prevent stiff calf hyperextension on hard landings.
