@@ -17,13 +17,20 @@ ROSPUG_CONFIG = ArticulationCfg(
         ),
     ),
     init_state=ArticulationCfg.InitialStateCfg(
-        pos=(0.0, 0.0, 0.3),
+        pos=(0.0, 0.0, 0.18),
+        joint_pos={
+            "l.*_calf": 0.0,
+            "r.*_calf": 0.0,
+            "l.*_thigh": -0.15,
+            "r.*_thigh": 0.15,
+            ".*_joint": 0.0,
+        }
     ),
     actuators={
         "leg_acts": ImplicitActuatorCfg(
             joint_names_expr=[".*_(joint|thigh|calf)"],
-            damping=0.5,
-            stiffness=2.5,
+            damping=0.8,
+            stiffness=9.0,
             armature=0.01,  # Rotor inertia (kg*m^2)
             friction=0.05,  # Joint friction
         )

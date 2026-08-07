@@ -35,11 +35,16 @@ THIGH_SIGN = {'lf': -1, 'lb': -1, 'rf': +1, 'rb': +1}
 CALF_SIGN  = {'lf': -1, 'lb': -1, 'rf': +1, 'rb': +1}
 
 # Physical output scaling (applied to the unit CPG output)
-HIP_AMP    = 0.00   # rad lateral hip CoM shift (disabled)
-THIGH_AMP  = 0.35   # rad fore-aft swing (increased for more step height)
-CALF_AMP   = 1.0    # rad calf fold amplitude (increased from 0.65 to lift foot tip off ground)
+# ⚠️ HIP_AMP is DEAD CODE — it is not referenced in rospug_env.py._cpg_to_joints().
+# Hip motion is 100% RL-driven via: curr_hip_amp = delta_hip * HIP_DELTA_SCALE
+# Do NOT wire HIP_AMP into the formula without first resolving the sign convention
+# for the hip joint axes in the URDF.
+HIP_AMP        = 0.00   # DEAD CODE — not used in _cpg_to_joints()
+HIP_DELTA_SCALE = 0.35  # actual hip gain: scales RL delta_hip action → radians
+THIGH_AMP  = 0.25   # rad fore-aft swing (matches hardware visualize_gaits.py default)
+CALF_AMP   = 0.50   # rad calf fold amplitude (matches hardware — rectified so only folds during swing)
 FRONT_THIGH_OFFSET = 0.15    # rad (+8.6°) forward shift for front legs to correct contact point
-BACK_THIGH_OFFSET  = -0.175  # rad (-10°) backward tilt for rear legs
+BACK_THIGH_OFFSET  = 0.00    # rad (0°) neutral tilt for rear legs
 
 # ── Gait definitions ──────────────────────────────────────────────────────────
 GAITS = [

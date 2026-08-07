@@ -11,9 +11,9 @@ from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPp
 @configclass
 class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     # ── Runner ────────────────────────────────────────────────────────────────
-    # 24 steps × 4096 envs = 98,304 transitions per iteration.
-    # At ~30 Hz policy rate, 24 steps = 0.8 s of experience per env per iter.
-    num_steps_per_env = 24
+    # 48 steps × 4096 envs = 196,608 transitions per iteration.
+    # At ~30 Hz policy rate, 48 steps = 1.6 s of experience per env per iter.
+    num_steps_per_env = 48
     max_iterations    = 4000     # Must match RospugEnvCfg.max_iterations (GPO β_t schedule uses T)
     save_interval     = 100
     experiment_name   = "rospug_cpg_rl"

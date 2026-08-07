@@ -72,35 +72,52 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
 
     # scene
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=8192, env_spacing=4.0, replicate_physics=True)
+    scene: InteractiveSceneCfg = InteractiveSceneCfg(
+        num_envs=8192, env_spacing=4.0, replicate_physics=True
+    )
 
     # ── Custom parameters ──────────────────────────────────────────────────────
-    velocity_command = [0.6, 0.0, 0.0]   # [v_x, v_y, omega_yaw] m/s, rad/s
-                                          # ⚠️  Must be within training range: vx ∈ [-0.5, 0.8]
-                                          # Used as play.py eval command (training randomizes this on reset)
-    action_scale = 0.5                    # CPG delta scale [rad]
-    max_roll_pitch = 0.436                # 25 deg (0.436 rad) - needs to be tight to catch ~5 deg RMS instability
-    max_iterations: int = 4000            # Must match PPORunnerCfg.max_iterations; used by GPO beta_t schedule
+    velocity_command = [0.6, 0.0, 0.0]  # [v_x, v_y, omega_yaw] m/s, rad/s
+    # ⚠️  Must be within training range: vx ∈ [-0.5, 0.8]
+    # Used as play.py eval command (training randomizes this on reset)
+    action_scale = 0.5  # CPG delta scale [rad]
+    max_roll_pitch = 0.349  # 20 deg (0.349 rad) - strict threshold to prevent wobbling
+    max_iterations: int = (
+        4000  # Must match PPORunnerCfg.max_iterations; used by GPO beta_t schedule
+    )
 
     # Reward scales
-    rew_scale_lin_vel_xy  =  5.0      # Increased velocity bonus
-    rew_scale_ang_vel_z   =  1.5      # Increased to force precise heading tracking and eliminate drift
-    rew_scale_action_rate = -0.5      # Tightened from -0.01 (CASE 2025 uses -1.5)
-    rew_scale_alive        =  0.1      # Decreased alive bonus
-    rew_scale_terminated  = -1.0      # Decreased fall penalty
-    rew_scale_base_height =  1.0      # Reward for keeping the base height near 0.22m
+    rew_scale_lin_vel_xy = 5.0  # Increased velocity bonus
+    rew_scale_ang_vel_z = (
+        1.5  # Increased to force precise heading tracking and eliminate drift
+    )
+    rew_scale_yaw_drift = (
+        -3.0
+    )  # Penalty for angular velocity when commanded to go straight
+    rew_scale_action_rate = -0.5  # Tightened from -0.01 (CASE 2025 uses -1.5)
+    rew_scale_alive = 0.1  # Decreased alive bonus
+    rew_scale_terminated = -200.0  # Massive penalty for falling or collapsing
+    rew_scale_base_height = 1.0  # Reward for keeping the base height near 0.22m
     rew_scale_base_orientation = -4.0  # Penalty for XY tilt (CASE 2025 uses -5.0)
-    rew_scale_joint_deviation  = -0.5  # Penalty for large excursions from nominal joint pos
-    rew_scale_foot_clearance = 1.0    # Reward foot height during swing (sensor-free)
-    rew_scale_foot_drag = -2.0        # Penalty for moving feet quickly while on the ground
-    rew_scale_knee_collision = -20.0  # Strong penalty if knee drops below 5cm above ground
-    foot_clearance_target = 0.02      # Min clearance [m] above ground to earn reward (2 cm)
-    knee_clearance_target = 0.05      # Min clearance [m] for knees to prevent scraping (5 cm)
+    rew_scale_joint_deviation = (
+        -0.5
+    )  # Penalty for large excursions from nominal joint pos
+    rew_scale_foot_clearance = 1.0  # Reward foot height during swing (sensor-free)
+    rew_scale_foot_drag = -2.0  # Penalty for moving feet quickly while on the ground
+    rew_scale_knee_collision = (
+        -20.0
+    )  # Strong penalty if knee drops below 3cm above ground
+    foot_clearance_target = (
+        0.015  # Min clearance [m] above ground to earn reward (1.5 cm)
+    )
+    knee_clearance_target = (
+        0.03  # Min clearance [m] for knees to prevent scraping (3 cm)
+    )
     # rew_scale_torque: L2 on all 12 applied joint torques (general effort)
     # rew_scale_calf_torque: L2 on calf PD demand (kp*(target-pos)), scaled
     #   strongly to prevent stiff calf hyperextension on hard landings.
-    rew_scale_torque      = -0.0005   # Matched to CASE 2025 paper actual value (-0.0005)
-    rew_scale_calf_torque = -0.01     # Reduced drastically from -0.18
+    rew_scale_torque = -0.0005  # Matched to CASE 2025 paper actual value (-0.0005)
+    rew_scale_calf_torque = -0.01  # Reduced drastically from -0.18
 
     # ── Domain Randomization ───────────────────────────────────────────────────
     # All terms are defined here. The DR_STAGE gate in __post_init__ below
@@ -164,7 +181,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
             func=mdp.reset_joints_by_offset,
             mode="reset",
             params={
-                "asset_cfg": {"name": "robot", "joint_names": [".*_(joint|thigh|calf)"]},
+                "asset_cfg": {
+                    "name": "robot",
+                    "joint_names": [".*_(joint|thigh|calf)"],
+                },
                 "position_range": (-0.3, 0.3),
                 "velocity_range": (-2.5, 2.5),
             },
