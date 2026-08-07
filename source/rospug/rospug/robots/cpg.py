@@ -37,7 +37,7 @@ CALF_SIGN  = {'lf': -1, 'lb': -1, 'rf': +1, 'rb': +1}
 # Physical output scaling (applied to the unit CPG output)
 HIP_AMP    = 0.00   # rad lateral hip CoM shift (disabled)
 THIGH_AMP  = 0.25   # rad fore-aft swing
-CALF_AMP   = 0.50   # rad raw sine amplitude
+CALF_AMP   = 0.65   # rad raw sine amplitude
 FRONT_THIGH_OFFSET = 0.15   # rad forward shift for front legs to correct contact point
 BACK_THIGH_OFFSET  = -0.10  # rad backward shift for rear legs to correct contact point
                              # (rear legs have different CoM geometry; without this,

@@ -10,6 +10,7 @@ import torch
 from collections.abc import Sequence
 
 import isaaclab.sim as sim_utils
+import isaaclab.utils.math as math_utils
 from isaaclab.assets import Articulation
 from isaaclab.envs import DirectRLEnv
 from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
@@ -51,8 +52,14 @@ class RospugEnv(DirectRLEnv):
 
     def _setup_scene(self):
         self.robot = Articulation(self.cfg.robot_cfg)
-        # add ground plane
-        spawn_ground_plane(prim_path="/World/ground", cfg=GroundPlaneCfg())
+        # add ground plane with high friction (rubber tips on hard surface)
+        ground_cfg = GroundPlaneCfg(
+            physics_material=sim_utils.RigidBodyMaterialCfg(
+                static_friction=1.0,
+                dynamic_friction=1.0,
+            )
+        )
+        spawn_ground_plane(prim_path="/World/ground", cfg=ground_cfg)
         # clone and replicate
         self.scene.clone_environments(copy_from_source=False)
         # we need to explicitly filter collisions for CPU simulation
@@ -84,10 +91,10 @@ class RospugEnv(DirectRLEnv):
         # asymptotically while being structurally equivalent (same IS ratio).
         #
         # Gompertz curve: βt = β_min + (β_max - β_min) * exp(-exp(-k*(t/T - t0)))
-        #   k=4, t0=0.25 => reaches ~80% of β_max around iteration 1000 (25% of 4000)
+        #   k=45.0, t0=0.034 => Reaches 30% authority at iteration 100, and ~98% by iter 500.
         T    = float(self.cfg.max_iterations)          # total planned iterations
         t    = float(self.common_step_counter) / (float(self.num_envs) * 24.0)  # approx iter
-        k, t0 = 4.0, 0.25
+        k, t0 = 45.0, 0.034
         beta_min, beta_max = 0.1, 1.0
         f_t  = math.exp(-math.exp(-k * (t / T - t0)))
         
@@ -159,11 +166,8 @@ class RospugEnv(DirectRLEnv):
             curr_hip_amp = delta_hip[:, i] * 0.15
             
             calf_offset = base_calf_offset.clone()
-            # Pitch correction: if nose is UP (pitch > 0), shorten front / lengthen rear
-            if leg in ('lf', 'rf'):
-                calf_offset -= 1.5 * pitch
-            else:
-                calf_offset += 1.5 * pitch
+            # Note: Hardcoded pitch correction was removed here because it interfered with swing clearance
+            # and failed to alter stance length (due to the 0.0 clamp). The RL policy handles pitch via delta_thigh.
                 
             hip_base = torch.zeros_like(roll)
             if leg in ('lf', 'lb'):
@@ -229,9 +233,22 @@ class RospugEnv(DirectRLEnv):
         calf_pd_demand = KP * (joint_pos_target[:, CALF_IDX] - joint_pos[:, CALF_IDX])
 
         # ── Foot clearance reward (no contact sensor required) ────────────────
-        # Height of each calf body above the world ground plane (z=0).
+        # Exact foot position computation using 3D rotation
         calf_pos_w = to_tensor(self.robot.data.body_pos_w)[:, self.calf_body_indices, :]  # (N,4,3)
-        calf_height = calf_pos_w[:, :, 2]  # (N,4)
+        calf_quat_w = to_tensor(self.robot.data.body_quat_w)[:, self.calf_body_indices, :] # (N,4,4)
+        
+        # Local foot tip position relative to calf link origin
+        local_foot = torch.zeros_like(calf_pos_w)
+        local_foot[:, :, 2] = -0.114
+        
+        # Rotate local foot pos to world frame
+        world_foot_offset_flat = math_utils.quat_apply(calf_quat_w.reshape(-1, 4), local_foot.reshape(-1, 3))
+        world_foot_offset = world_foot_offset_flat.reshape(-1, 4, 3)
+        
+        # Add to calf origin to get exact foot tip world position
+        foot_pos_w = calf_pos_w + world_foot_offset
+        foot_height = foot_pos_w[:, :, 2]  # (N,4) exact individual foot Z heights
+        
         # XY speed of each calf body — high when swinging, ~0 when in stance.
         calf_vel_w = to_tensor(self.robot.data.body_vel_w)[:, self.calf_body_indices, :2]  # (N,4,2)
         calf_xy_speed = torch.norm(calf_vel_w, dim=-1)  # (N,4)
@@ -248,6 +265,7 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_base_orientation,
             self.cfg.rew_scale_joint_deviation,
             self.cfg.rew_scale_foot_clearance,
+            self.cfg.rew_scale_foot_drag,
             self.cfg.foot_clearance_target,
             self.velocity_command,
             to_tensor(self.robot.data.root_lin_vel_b),
@@ -261,7 +279,7 @@ class RospugEnv(DirectRLEnv):
             self.actions,
             self.previous_actions,
             self.reset_terminated,
-            calf_height,
+            foot_height,
             calf_xy_speed,
         )
         return total_reward
@@ -322,6 +340,7 @@ def compute_rewards(
     rew_scale_base_orientation: float,
     rew_scale_joint_deviation: float,
     rew_scale_foot_clearance: float,
+    rew_scale_foot_drag: float,
     foot_clearance_target: float,
     velocity_command: torch.Tensor,
     root_lin_vel_b: torch.Tensor,
@@ -335,14 +354,14 @@ def compute_rewards(
     actions: torch.Tensor,
     previous_actions: torch.Tensor,
     reset_terminated: torch.Tensor,
-    calf_height: torch.Tensor,          # (num_envs, 4)  — z-position of calf bodies
+    foot_height: torch.Tensor,          # (num_envs, 4)  — z-position of foot tips
     calf_xy_speed: torch.Tensor,        # (num_envs, 4)  — XY speed of calf bodies
 ):
     rew_alive       = rew_scale_alive * (1.0 - reset_terminated.float())
     rew_termination = rew_scale_terminated * reset_terminated.float()
 
-    # Base height reward to encourage standing tall (target ~0.22m)
-    base_height_error = torch.square(root_pos_w[:, 2] - 0.22)
+    # Base height reward to encourage standing at a natural bent-knee stance (target ~0.15m)
+    base_height_error = torch.square(root_pos_w[:, 2] - 0.15)
     rew_base_height = rew_scale_base_height * torch.exp(-base_height_error / 0.005)
 
     # Base orientation penalty — penalize XY tilt (nose-down pitching, lateral roll)
@@ -379,10 +398,13 @@ def compute_rewards(
     # ── Foot clearance reward ─────────────────────────────────────────────────
     # Encourages the policy to lift feet during swing without a contact sensor.
     # Method: reward = scale * sum_over_feet( calf_xy_speed * clamp(foot_height - target, 0) )
-    # The calf rigid body origin is at the knee; the foot is ~0.114m below it in Z.
-    foot_height = calf_height - 0.114
     foot_clearance_excess = torch.clamp(foot_height - foot_clearance_target, min=0.0)
     rew_foot_clearance = rew_scale_foot_clearance * torch.sum(calf_xy_speed * foot_clearance_excess, dim=1)
+
+    # ── Foot dragging penalty ─────────────────────────────────────────────────
+    # Penalizes the policy if the feet are moving fast (swing phase) BUT are near the ground.
+    foot_drag_amount = torch.clamp(foot_clearance_target - foot_height, min=0.0)
+    rew_foot_drag = rew_scale_foot_drag * torch.sum(calf_xy_speed * foot_drag_amount, dim=1)
 
     total_reward = (
         rew_alive
@@ -396,5 +418,6 @@ def compute_rewards(
         + rew_base_orientation
         + rew_joint_deviation
         + rew_foot_clearance
+        + rew_foot_drag
     )
     return total_reward

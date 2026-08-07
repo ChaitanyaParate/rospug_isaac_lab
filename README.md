@@ -11,34 +11,56 @@ The policy uses the same **9-dim action space** from the original project:
 
 ---
 
-## Influences from IEEE CASE 2025 Paper (2607.18135)
+## Academic References & Design Justification
 
-> **"End-to-End Reinforcement Learning for Quadruped Locomotion with Zero-Shot Sim-to-Real Transfer"**  
-> Dowdy & Chagas Vaz, University of Louisville — published at IEEE CASE 2025.  
-> Full PDF: `2607.18135v1.pdf` (in repo root)
+This project is a synthesized implementation combining the critical insights from three foundational RL papers (PDFs provided in the repository).
 
-This paper studies the same problem (RL locomotion on Isaac Sim → zero-shot real robot) applied to the Unitree Go1. The following design decisions in this repo were directly informed by its findings:
+### 1. "Isaac Sim-to-Real: Reinforcement Learning based Locomotion for Quadrupeds"
+> Dowdy & Chagas Vaz, University of Louisville — published at IEEE CASE 2025 (`2607.18135v1.pdf`)
+
+This paper studies the same problem (RL locomotion on Isaac Sim → zero-shot real robot) applied to the Unitree Go1.
 
 | What We Took | Where It Is | Detail |
 |---|---|---|
-| **Reward scales** | `rospug_env_cfg.py` | Their `dof_torques_l2 = −0.0005` confirms our initial `-2e-5` was 25× too weak, explaining early torque blowups. We have updated to `-0.0005` to match. |
-| **Velocity reward weight** | `rospug_env_cfg.py` | `rew_scale_lin_vel_xy = 5.0` matches their `track_lin_vel_xy = 5.0`. Makes forward locomotion strongly dominant over all penalties. |
-| **Base orientation penalty** | `rospug_env.py` | Their `base_orientation_l2 = −5.0` (on projected gravity XY) directly inspired our `rew_scale_base_orientation = −4.0`. Fixes nose-down pitching gait. |
-| **Exponential velocity kernel** | `rospug_env.py` | `exp(−‖err‖² / 0.25)` — same functional form as their reward. Provides smooth gradient near zero error, unlike raw L2. |
-| **4096 env baseline** | `rospug_env_cfg.py` | They used 4096 envs on an RTX 3090. We start at 4096 and scaled to 8192 on our RTX 3060 once GPU utilisation confirmed headroom. |
-| **Domain randomization ranges** | `rospug_env_cfg.py` `EventCfg` | Friction range (0.4–1.1), mass scale (0.8–1.3), CoM offset (±0.025 m) taken from their Table I. |
-| **Actuator-Net architecture** | `TRAINING_PLAN.md` Phase 4 | 3-layer MLP × 64 neurons, soft-sign activation, trained on `[q_err, qdot]` history → torque. Their most critical sim-to-real technique; planned for our Phase 4. |
-| **No observation scaling** | `rospug_env.py` | Paper notes they do not scale observations (unlike most prior work). *Note: They paired this with explicit observation noise injection, which we currently lack (planned for DR).* |
+| **Reward scales** | `rospug_env_cfg.py` | Their `dof_torques_l2 = −0.0005` confirms our initial `-2e-5` was 25× too weak. We updated to `-0.0005` to match. |
+| **Velocity reward weight** | `rospug_env_cfg.py` | `rew_scale_lin_vel_xy = 5.0` matches their `track_lin_vel_xy = 5.0`. Makes forward locomotion strongly dominant. |
+| **Base orientation penalty** | `rospug_env.py` | Their `base_orientation_l2 = −5.0` directly inspired our `rew_scale_base_orientation = −4.0`. |
+| **Exponential velocity kernel** | `rospug_env.py` | `exp(−‖err‖² / 0.25)` — same functional form as their reward, providing a smooth gradient near zero error. |
+| **Domain randomization ranges** | `rospug_env_cfg.py` | Friction range (0.4–1.1), mass scale (0.8–1.3), CoM offset (±0.025 m) taken from their Table I. |
+| **Actuator-Net architecture** | Phase 4 | 3-layer MLP × 64 neurons, soft-sign activation, trained on `[q_err, qdot]` history → torque. |
 
-**What we initially did NOT take (and the subsequent empirical discoveries):**
+### 2. "GPO: Growing Policy Optimization for Legged Robot"
+> `GPO: Growing Policy Optimization for Legged Robot.pdf`
 
-| Feature | Paper | Our Approach | Empirical Result |
-|---|---|---|---|
-| Feet air-time reward | +5.0 | Geometric Foot Clearance (+1.0) | **Issue in Run 11:** Policy shuffled feet to save energy. **Fix in Run 12:** We bypassed buggy Isaac Lab contact sensors entirely and implemented a purely geometric clearance reward (velocity-weighted Z-height) to force foot lift during swing phases. |
-| Gait sync reward | +10.0 | Excluded | **Valid assumption.** CPG phase coupling successfully enforces trot/walk coordination without explicit RL reward shaping. |
-| Foot clearance | +5.0 | Integrated with above | Combined with swing speed for a continuous sensor-free reward. |
-| 12D joint-position | 12D raw | 9D CPG offsets | CPG-RL produces smoother, more natural gaits faster. |
-| Teacher-student | Used | Single policy | We avoid pre-training complexity by using the CPG as a structured prior. |
+This paper focuses on stabilizing early-stage RL training by bounding the action space and slowly growing it.
+
+| What We Took | Where It Is | Detail |
+|---|---|---|
+| **Action Transformation (GPO)** | `rospug_env.py` | We implemented their action scaling $\tilde{a}_t = \beta_t \cdot \tanh(a_t / \beta_t)$. |
+| **Fast Gompertz Schedule** | `rospug_env.py` | $\beta_t$ grows from $0.1$ to $1.0$. We use an aggressive schedule ($k=45.0, t_0=0.034$) unlocking 30% authority by iter 100 and full authority by iter 500, balancing safety with fast learning. |
+| **Safe Early Exploration** | CPG Integration | By bounding the network's output early in training, the policy relies heavily on the nominal CPG trajectory, preventing catastrophic falls while it learns the value landscape. |
+
+### 3. "Revisiting Design Choices in Proximal Policy Optimization"
+> `Revisiting Design Choices in Proximal Policy Optimization.pdf`
+
+This paper challenges the default use of Gaussian policies in continuous control PPO, demonstrating how Gaussians can struggle when optimal actions lie at the boundaries of a physical system.
+
+| What We Took | Where It Is | Detail |
+|---|---|---|
+| **Action Bounding Justification** | `rospug_env.py` | The paper highlights the danger of unbounded Gaussians. While we have not switched backend RL libraries to Beta policies, our GPO `tanh` integration serves exactly this purpose—squashing the Gaussian output to a strictly safe physical boundary. |
+| **Preventing Fossilization** | `rsl_rl_ppo_cfg.py` | Because GPO strictly bounds early outputs, the policy's Gaussian `std` tends to collapse early. To fix this, we set `init_std=1.0` and `entropy_coef=0.02` so that variance remains high enough by iteration 500 when the GPO bounds are finally lifted. |
+
+---
+
+## Sim-to-Real Empirical Discoveries (Iterative Improvements)
+
+During training runs, several issues emerged that required departing from standard Isaac Lab defaults to achieve physically accurate gaits:
+
+| Feature | Issue Discovered | Our Custom Fix |
+|---|---|---|
+| **Base Height Target** | Legs were fully extending and dragging feet because a 0.22m target was physically impossible for our CAD geometry. | Reduced `base_height` target to `0.15m`, allowing a natural "bent-knee" stance with enough physical slack to actually lift the feet. |
+| **Foot Clearance Reward** | Standard Isaac Lab `ContactSensor` was unreliable and policies learned to shuffle/slide feet to save energy. | **Geometric Foot Clearance:** Completely removed sensors. We calculate true 3D foot tip height using `quat_apply` on the calf link and reward the exact Z-height during swing phases. |
+| **Foot Drag Penalty** | Policy would swing the leg forward without lifting (dragging the toe), exploiting the positive clearance reward by just moving fast. | Added a strict `-2.0` penalty if `calf_xy_speed` is high while `foot_height < 0.02m`. Forces the policy to pick the foot up *before* swinging forward. |
 
 ---
 

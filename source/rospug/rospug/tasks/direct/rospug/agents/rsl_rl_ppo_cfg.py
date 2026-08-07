@@ -29,14 +29,14 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     #   - obs_normalization=True: running mean/std normalization per obs dim.
     #     CRITICAL: VecNormalize stats must be saved and loaded at deployment.
     #     The hardware node (pug_rl_node.py) must apply the same normalization.
-    #   - init_std=0.5: narrower initial distribution than default (1.0).
-    #     CPG actions are modulations around a stable baseline gait; wide init
-    #     produces destructive perturbations before the policy has a gradient.
+    #   - init_std=1.0: We need high initial variance. Because GPO bounds the physical
+    #     actions early on, if std decays too fast, the policy will fossilize
+    #     before it fully unlocks at iteration 500. We must keep std high enough!
     actor = RslRlMLPModelCfg(
         hidden_dims=[256, 128, 64],
         activation="elu",
         obs_normalization=True,
-        distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=0.5),
+        distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=1.0),
     )
 
     # ── Critic (value) network ────────────────────────────────────────────────
@@ -53,8 +53,8 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         value_loss_coef    = 1.0,
         use_clipped_value_loss = True,
         clip_param         = 0.2,       # Standard PPO clip; reduce to 0.1 if unstable
-        entropy_coef       = 0.015,     # Tuned: 0.01 fossilized (entropy→1.4), 0.02 too noisy
-                                        # (entropy→7.3, reward dropped 111pts). 0.015 targets
+        entropy_coef       = 0.02,      # Tuned: 0.01 fossilized (entropy→1.4), 0.02 too noisy
+                                        # (entropy→7.3, reward dropped 111pts). 0.0175 targets
                                         # entropy sweet spot of ~4-5 seen at peak reward 2294.
         num_learning_epochs  = 5,
         num_mini_batches     = 4,       # 98304 / 4 = 24576 samples per mini-batch
