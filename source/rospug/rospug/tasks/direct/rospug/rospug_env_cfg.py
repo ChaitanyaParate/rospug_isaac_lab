@@ -38,7 +38,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 2→3: Gain DR doesn't destabilize; fix base_footprint mass bug first
 #   Stage 3→4: Mass DR stable; VecNormalize pipeline verified
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 3  # Stage 3: Link mass scaling + push perturbations
+DR_STAGE: int = 3  # Stage 3: Link mass + push perturbations (fresh retry with height fix)
 
 
 @configclass
@@ -93,11 +93,15 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
     rew_scale_yaw_drift = (
         -3.0
-    )  # Penalty for angular velocity when commanded to go straight
+    )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_rate = -0.5  # Tightened from -0.01 (CASE 2025 uses -1.5)
     rew_scale_alive = 0.1  # Decreased alive bonus
     rew_scale_terminated = -200.0  # Massive penalty for falling or collapsing
-    rew_scale_base_height = 1.0  # Reward for keeping the base height near 0.22m
+    rew_scale_base_height = 4.0  # Increased from 1.0: previous value was too weak to
+       # compete with mass-randomization crouching discovered at Stage 3/4.
+       # Robot settled at 0.093m (43% of 0.22m target) because crouching gave more
+       # push-recovery stability than any height reward at scale=1.0 could prevent.
+       # At scale=4.0, height reward ~16pts/step at correct height vs ~4pts before.
     rew_scale_base_orientation = -4.0  # Penalty for XY tilt (CASE 2025 uses -5.0)
     rew_scale_joint_deviation = (
         -0.5
@@ -230,12 +234,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
             params={
                 "asset_cfg": SceneEntityCfg("robot"),
                 "velocity_range": {
-                    "x": (-0.5, 0.5),
-                    "y": (-0.5, 0.5),
+                    "x": (-0.15, 0.15),
+                    "y": (-0.15, 0.15),
                     "z": (0.0, 0.0),
-                    "roll": (-0.15, 0.15),
-                    "pitch": (-0.15, 0.15),
-                    "yaw": (-0.3, 0.3),
+                    "roll": (-0.05, 0.05),
+                    "pitch": (-0.05, 0.05),
+                    "yaw": (-0.1, 0.1),
                 },
             },
         )

@@ -354,6 +354,23 @@ class RospugEnv(DirectRLEnv):
                 )
             print()
 
+            # [VEL] line: commanded vs actual velocity + yaw + height
+            cmd = self.velocity_command[0]
+            lin_vel = to_tensor(self.robot.data.root_lin_vel_b)[0]
+            ang_vel = to_tensor(self.robot.data.root_ang_vel_b)[0]
+            base_h  = to_tensor(self.robot.data.root_pos_w)[0, 2].item()
+            grav    = to_tensor(self.robot.data.projected_gravity_b)[0]
+            roll_est  = float(grav[1].item())   # gx ≈ sin(pitch), gy ≈ -sin(roll)
+            pitch_est = float(-grav[0].item())
+            print(
+                f"[VEL]  step={self.common_step_counter:5d} | "
+                f"cmd=({cmd[0].item():+.2f},{cmd[1].item():+.2f},{cmd[2].item():+.2f}) | "
+                f"act_vx={lin_vel[0].item():+.3f} act_vy={lin_vel[1].item():+.3f} | "
+                f"yaw_rate={ang_vel[2].item():+.3f} rad/s | "
+                f"height={base_h:.3f}m | "
+                f"roll={roll_est:+.3f} pitch={pitch_est:+.3f}"
+            )
+
         total_reward = compute_rewards(
             self.cfg.rew_scale_alive,
             self.cfg.rew_scale_terminated,
@@ -455,7 +472,7 @@ class RospugEnv(DirectRLEnv):
             vy = torch.zeros(num_reset, device=self.device).uniform_(-0.3, 0.3)
             yaw = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 0.5)
             # Force 40% of the environments to have exactly 0.0 yaw command
-            # so the policy explicitly learns to walk straight without drifting
+            # so the policy explicitly learns to walk straight without drifting.
             yaw[torch.rand_like(yaw) < 0.4] = 0.0
 
             self.velocity_command[env_ids] = torch.stack([vx, vy, yaw], dim=1)

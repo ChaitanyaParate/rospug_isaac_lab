@@ -53,9 +53,11 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         value_loss_coef    = 1.0,
         use_clipped_value_loss = True,
         clip_param         = 0.2,       # Standard PPO clip; reduce to 0.1 if unstable
-        entropy_coef       = 0.02,      # Tuned: 0.01 fossilized (entropy→1.4), 0.02 too noisy
-                                        # (entropy→7.3, reward dropped 111pts). 0.0175 targets
-                                        # entropy sweet spot of ~4-5 seen at peak reward 2294.
+        entropy_coef       = 0.005,     # Stage 3 fix: reduced from 0.02 to stop the policy
+                                        # from exploiting high action_std for survival.
+                                        # 0.02 was creating perverse incentive to keep σ high
+                                        # so random kicks accidentally recover balance (exploration drift).
+                                        # 0.005 matches ETH ANYmal Stage 3+ DR training.
         num_learning_epochs  = 5,
         num_mini_batches     = 4,       # 98304 / 4 = 24576 samples per mini-batch
         learning_rate        = 3.0e-4,  # Lower than 1e-3 default; more stable for
@@ -63,7 +65,9 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         schedule             = "adaptive",
         gamma                = 0.99,    # Discount: horizon ~100 steps at 30 Hz = 3.3s
         lam                  = 0.95,    # GAE lambda: standard for locomotion tasks
-        desired_kl           = 0.01,   # Relaxed back to default. GPO handles safety; 
-                                       # policy needs this width to maintain exploration.
+        desired_kl           = 0.005,  # Stage 3 fix: tightened from 0.01. The adaptive LR
+                                       # scheduler halves LR whenever KL > 2×desired_kl, which
+                                       # directly clamps the large entropy-increasing updates
+                                       # that caused action_std to grow 0.24→0.33 in prev run.
         max_grad_norm        = 1.0,
     )

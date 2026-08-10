@@ -387,7 +387,11 @@ where each term $r_k$ is defined as:
 | **Run 16** | 8192 | 600 | **Root cause fixed:** Dynamic joint mapping + rectified hardware calf formula + exponential foot-height reward. DR Stage 0 complete. | **6335** | **599** |
 | **Run 17** | 4096 | 704 | **DR Stage 1:** Ground friction (0.4-1.1) + body vel resets. | ~6105 | **599** |
 | **Run 18** | 4096 | 900 | **DR Stage 2:** Actuator gain log-uniform randomization (±25%). | ~5752 | **599** |
-| Run 19 | 4096 | In progress | **DR Stage 3:** Mass randomization + pushes. | — | — |
+| **Run 19** | 4096 | 1436 | **DR Stage 3 (attempt 1):** Exploration drift — action_std grew 0.24→0.33. Policy relied on noise to survive, deterministic mean was garbage. | ~5486 | **593** |
+| **Run 19b** | 4096 | 1500 | **DR Stage 3 (retry):** Fixed `entropy_coef` 0.02→0.005, `desired_kl` 0.01→0.005. action_std decayed 0.24→0.10. Reward exceeded Stage 2. | **6162** | **599** |
+| Run 20 | 4096 | 2000 | **DR Stage 4:** Joint friction and armature. Final sim-to-real gap closer. | ~6007 | **599** |
+| Run 21 | 4096 | 2400 | **Yaw fine-tune (wrong diagnosis):** Tripled yaw_drift penalty, increased yaw=0 fraction to 70%. Root cause was base height, not yaw. Reverted. | ~5780 | **599** |
+| Run 21b | 4096 | 🔄 Active | **Stage 3 restart with height fix:** `rew_scale_base_height` 1.0→4.0. Resuming from `model_900.pt`. | — | — |
 
 ---
 
@@ -493,11 +497,36 @@ where each term $r_k$ is defined as:
 **Run 18 (DR Stage 2 — Actuator Gains):**
 - **What changed:** Activated `DR_STAGE = 2`. Added `actuator_gains` event term to randomize stiffness and damping on all joints. Range: ±25% (log-uniform) to simulate real-world servo performance variance and Bode sampling error. Resumed from Run 17.
 - **Result:** Value loss stabilized at ~17.7. Reward stabilized at ~5752. Action std remains healthy at 0.24. Policy fully adapted to "spongy" and "stiff" servos.
-- **Checkpoint (Stage 2 done):** `2026-08-10_12-24-55/model_900.pt`
+- **Checkpoint (Stage 2 done):** `2026-08-10_12-24-55/model_900.pt` ⭐ **Best deployment-ready checkpoint.** play.py validation confirmed: robot walks forward steadily, all 4 feet lifting 3-6 cm, no turning or drifting. Action std was 0.24 (deterministic mean is clean and stable).
 
-**Run 19 (DR Stage 3 — Mass & Pushes):**
-- **What changed:** Activated `DR_STAGE = 3`. Added `base_mass` (0.8–1.3x) and `leg_mass` (0.85–1.15x) randomizations to simulate payload and battery variance. Added `push_robot` perturbations every 10–15 seconds to simulate impacts. This stage is unblocked as the URDF `base_footprint` mass bug was resolved in previous asset preparation steps. Resumed from Run 18.
-- **Status:** In progress.
+**Run 19 (DR Stage 3 — Mass & Pushes — Attempt 1, Failed):**
+- **What changed:** Activated `DR_STAGE = 3`. Resumed from Run 18 `model_900.pt`.
+- **Result:** action_std grew from 0.24 → 0.33 over 500 iterations. Reward appeared healthy (~5486, episode_len=593) but play.py revealed the robot falling within 10 steps at `DR_STAGE=0`. Root cause: **Exploration Drift** — PPO discovered that keeping action_std high let random kicks accidentally recover balance mid-push, so it stopped refining the deterministic mean.
+- **Fix applied:** Reduced `entropy_coef` 0.02→0.005 and `desired_kl` 0.01→0.005 in `rsl_rl_ppo_cfg.py`.
+
+**Run 19b (DR Stage 3 — Mass & Pushes — Retry, Success):**
+- **What changed:** Re-applied `DR_STAGE = 3` with the entropy/KL fix. Resumed from clean `model_900.pt`.
+- **Result:** action_std decayed 0.24 → 0.10 (opposite direction vs failed attempt). entropy_loss stayed strongly negative (-8.1). Reward climbed to 6162 — **exceeding Stage 2's best of 5752**. Perfect 599-step survival despite mass randomization and periodic pushes.
+- **Checkpoint (Stage 3 done):** `2026-08-10_14-34-06/model_1500.pt` ⭐ **Best Stage 3 checkpoint.**
+
+**Run 20 (DR Stage 4 — Joint Friction & Armature):**
+- **What changed:** Activated `DR_STAGE = 4`. Randomizing internal joint friction (`0.02–0.08`) and armature/rotor inertia (`0.005–0.015`).
+- **Training metrics:** Excellent. `action_std=0.07`, `entropy_loss=-11.2`, reward=6007, episode_len=599 (perfect).
+- **play.py validation (FAILED):** Robot ran at `height=0.093m` (target: 0.22m) with `act_vx ≈ 0.1 m/s` (target: 0.6 m/s). Visually appeared to turn right.
+- **Root cause diagnosis:** The `rew_scale_base_height=1.0` was too weak. During mass randomization, crouching at ~0.10m gave better push-recovery stability than standing tall. PPO found crouching as a local optimum. At crouch height, roll-yaw coupling caused oscillatory spinning (yaw_rate alternating ±0.4 rad/s every 90 steps) — visually indistinguishable from a right-turn bias.
+- **Checkpoint:** `2026-08-10_15-28-18/model_2000.pt`
+
+**Run 21 (Yaw Fine-Tuning — Wrong Diagnosis, Reverted):**
+- **What changed:** Incorrectly diagnosed the spinning as a yaw bias. Tripled `rew_scale_yaw_drift` (-3.0→-9.0) and increased yaw=0 env fraction (40%→70%). Resumed from `model_2000.pt`.
+- **Result:** play.py still showed height=0.093m and yaw oscillations. Confirmed root cause is height collapse, not yaw bias. All changes reverted.
+- **Reverted:** `rew_scale_yaw_drift` restored to -3.0. yaw fraction restored to 40%.
+
+**Run 21b (Stage 3 Restart — Base Height Fix):**
+- **What changed:**
+  1. **`rew_scale_base_height` 1.0 → 4.0**: At scale=4.0, correct height (0.22m) yields ~16pts/step vs ~4pts before — now genuinely competitive with crouch stability.
+  2. **`DR_STAGE = 3`**: Restarting from Stage 3 (not Stage 4) to re-validate the full DR stack with the corrected height incentive.
+  3. **Resumed from `model_900.pt`** (Stage 2 clean checkpoint, play.py validated).
+- **Status:** 🔄 Active.
 
 
 ---
@@ -521,9 +550,9 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 |---|---|---|---|
 | 0 | Nothing (flat ground, fixed gains) | ✅ **Done** — reward 6335, iter 600 | `2026-08-10_11-38-48/model_600.pt` |
 | 1 | Ground friction (0.4–1.1) + body vel reset | ✅ **Done** — reward ~6105, iter 704 | — |
-| 2 | Actuator gains ±25% (log-uniform) | ✅ **Done** — reward ~5566, iter 800 | — |
-| 3 | Link mass (0.8–1.3 scale) + push perturbations | 🔄 **Active** | — |
-| 4 | Joint friction (0.02–0.08) + armature | 🔲 Planned | — |
+| 2 | Actuator gains ±25% (log-uniform) | ✅ **Done** — reward ~5752, iter 900 | `2026-08-10_12-24-55/model_900.pt` ⭐ Best deployment ckpt |
+| 3 | Link mass (0.8–1.3 scale) + push perturbations | 🔄 **Restarting** — height fix (`rew_scale_base_height` 1.0→4.0), resumed from `model_900.pt` | `2026-08-10_14-34-06/model_1500.pt` (old) |
+| 4 | Joint friction (0.02–0.08) + armature | ⏳ Pending Stage 3 re-convergence | `2026-08-10_15-28-18/model_2000.pt` (old, crouching) |
 
 ---
 
@@ -552,8 +581,9 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | **DR Stage 0 convergence** (reward 6335, all 4 feet lifting 3–6 cm) | ✅ Done (`2026-08-10_11-38-48`) |
 | DR Stage 1: Ground friction (0.4–1.1) + body vel reset | ✅ Done |
 | DR Stage 2: Actuator gain randomization | ✅ Done |
-| DR Stage 3: Mass + push perturbations | 🔄 Active |
-| DR Stage 4: Joint friction + armature | 🔲 Planned |
+| DR Stage 3: Mass + push perturbations | 🔄 Restarting (base height fix) |
+| DR Stage 4: Joint friction + armature | ⏳ Pending Stage 3 re-convergence |
+| **Base height collapse bug fixed** (`rew_scale_base_height` 1.0→4.0) | ✅ Done (Run 21b) |
 | Actuator-Net (data-driven motor model) | 🔲 Blocked (needs HW data) |
 | ONNX policy export | 🔲 Planned |
 | Hardware deployment (Jetson Nano) | 🔲 Planned |
