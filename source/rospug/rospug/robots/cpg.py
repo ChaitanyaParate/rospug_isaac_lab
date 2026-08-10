@@ -44,7 +44,7 @@ HIP_DELTA_SCALE = 0.35  # actual hip gain: scales RL delta_hip action → radian
 THIGH_AMP  = 0.25   # rad fore-aft swing (matches hardware visualize_gaits.py default)
 CALF_AMP   = 0.50   # rad calf fold amplitude (matches hardware — rectified so only folds during swing)
 FRONT_THIGH_OFFSET = 0.15    # rad (+8.6°) forward shift for front legs to correct contact point
-BACK_THIGH_OFFSET  = 0.00    # rad (0°) neutral tilt for rear legs
+BACK_THIGH_OFFSET  = 0.00    # rad — keep neutral; non-zero values pull back knee geometry toward ground
 
 # ── Gait definitions ──────────────────────────────────────────────────────────
 GAITS = [

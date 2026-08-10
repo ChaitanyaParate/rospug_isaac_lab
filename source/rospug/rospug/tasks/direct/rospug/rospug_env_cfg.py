@@ -7,7 +7,7 @@ from rospug.robots.rospug import ROSPUG_CONFIG
 
 from isaaclab.assets import ArticulationCfg
 from isaaclab.envs import DirectRLEnvCfg
-from isaaclab.managers import EventTermCfg as EventTerm
+from isaaclab.managers import EventTermCfg as EventTerm, SceneEntityCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
 from isaaclab.sim.schemas.schemas_cfg import RigidBodyPropertiesCfg
@@ -38,7 +38,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 2→3: Gain DR doesn't destabilize; fix base_footprint mass bug first
 #   Stage 3→4: Mass DR stable; VecNormalize pipeline verified
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 0
+DR_STAGE: int = 3  # Stage 3: Link mass scaling + push perturbations
 
 
 @configclass
@@ -73,7 +73,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
 
     # scene
     scene: InteractiveSceneCfg = InteractiveSceneCfg(
-        num_envs=8192, env_spacing=4.0, replicate_physics=True
+        num_envs=4096, env_spacing=4.0, replicate_physics=True
     )
 
     # ── Custom parameters ──────────────────────────────────────────────────────
@@ -102,13 +102,18 @@ class RospugEnvCfg(DirectRLEnvCfg):
     rew_scale_joint_deviation = (
         -0.5
     )  # Penalty for large excursions from nominal joint pos
-    rew_scale_foot_clearance = 1.0  # Reward foot height during swing (sensor-free)
-    rew_scale_foot_drag = -2.0  # Penalty for moving feet quickly while on the ground
+    rew_scale_foot_clearance = (
+        2.0  # Reward proportional to foot height × swing speed (sensor-free)
+    )
+    rew_scale_foot_drag = -3.0  # Weak backstop penalty for sliding feet
+    rew_scale_foot_height = (
+        3.0  # Exponential reward on foot height during swing — must rival vel reward
+    )
     rew_scale_knee_collision = (
         -20.0
     )  # Strong penalty if knee drops below 3cm above ground
     foot_clearance_target = (
-        0.015  # Min clearance [m] above ground to earn reward (1.5 cm)
+        0.025  # Min clearance [m] above ground to earn reward (2.5 cm)
     )
     knee_clearance_target = (
         0.03  # Min clearance [m] for knees to prevent scraping (3 cm)
@@ -133,12 +138,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
             func=mdp.randomize_rigid_body_material,
             mode="reset",
             params={
-                "asset_cfg": {
-                    "name": "robot",
-                },
+                "asset_cfg": SceneEntityCfg("robot"),
                 "num_buckets": 64,
                 "static_friction_range": (0.4, 1.1),
                 "dynamic_friction_range": (0.4, 1.1),
+                "restitution_range": (0.0, 0.0),
             },
         )
 
@@ -152,10 +156,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
             func=mdp.randomize_actuator_gains,
             mode="reset",
             params={
-                "asset_cfg": {
-                    "name": "robot",
-                    "joint_names": [".*_(joint|thigh|calf)"],
-                },
+                "asset_cfg": SceneEntityCfg(
+                    "robot", joint_names=[".*_(joint|thigh|calf)"]
+                ),
                 "stiffness_distribution_params": (0.75, 1.25),  # scale factor range
                 "damping_distribution_params": (0.75, 1.25),
                 "operation": "scale",
@@ -167,7 +170,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
             func=mdp.reset_root_state_uniform,
             mode="reset",
             params={
-                "asset_cfg": {"name": "robot"},
+                "asset_cfg": SceneEntityCfg("robot"),
                 "pose_range": {"x": (-0.0, 0.0), "y": (-0.0, 0.0)},
                 "velocity_range": {
                     "x": (-0.25, 0.25),
@@ -181,29 +184,22 @@ class RospugEnvCfg(DirectRLEnvCfg):
             func=mdp.reset_joints_by_offset,
             mode="reset",
             params={
-                "asset_cfg": {
-                    "name": "robot",
-                    "joint_names": [".*_(joint|thigh|calf)"],
-                },
+                "asset_cfg": SceneEntityCfg(
+                    "robot", joint_names=[".*_(joint|thigh|calf)"]
+                ),
                 "position_range": (-0.3, 0.3),
                 "velocity_range": (-2.5, 2.5),
             },
         )
 
         # ── STAGE 3a: Link mass ───────────────────────────────────────────────
-        # ⚠️  BLOCKED: Do NOT enable until base_footprint mass bug is resolved.
-        # The base_link currently carries the full ~1.65 kg but this needs to
-        # be distributed across all links with correct inertia tensors.
-        # Randomizing a broken mass distribution teaches negative transfer.
-        # Once fixed and verified against physical 1.65 kg total: ±10%
+        # base_link mass distributed appropriately (fixed during URDF refinement).
+        # base_mass range: 0.8 to 1.3 (Matches CASE 2025 paper)
         base_mass: EventTerm = EventTerm(
             func=mdp.randomize_rigid_body_mass,
             mode="reset",
             params={
-                "asset_cfg": {
-                    "name": "robot",
-                    "body_names": ["base_link"],
-                },
+                "asset_cfg": SceneEntityCfg("robot", body_names=["base_link"]),
                 "mass_distribution_params": (0.80, 1.30),  # Matches CASE 2025 paper
                 "operation": "scale",
                 "distribution": "uniform",
@@ -215,10 +211,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
             func=mdp.randomize_rigid_body_mass,
             mode="reset",
             params={
-                "asset_cfg": {
-                    "name": "robot",
-                    "body_names": [".*_(hip|thigh|calf)"],
-                },
+                "asset_cfg": SceneEntityCfg(
+                    "robot", body_names=[".*(joint|thigh|calf)_Link.*"]
+                ),
                 "mass_distribution_params": (0.85, 1.15),  # ±15% scale
                 "operation": "scale",
                 "distribution": "uniform",
@@ -233,7 +228,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
             mode="interval",
             interval_range_s=(10.0, 15.0),
             params={
-                "asset_cfg": {"name": "robot"},
+                "asset_cfg": SceneEntityCfg("robot"),
                 "velocity_range": {
                     "x": (-0.5, 0.5),
                     "y": (-0.5, 0.5),
@@ -252,10 +247,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
             func=mdp.randomize_joint_parameters,
             mode="reset",
             params={
-                "asset_cfg": {
-                    "name": "robot",
-                    "joint_names": [".*_(joint|thigh|calf)"],
-                },
+                "asset_cfg": SceneEntityCfg(
+                    "robot", joint_names=[".*_(joint|thigh|calf)"]
+                ),
                 # friction: nominal 0.05, randomize ±60% (0.02–0.08)
                 "friction_distribution_params": (0.02, 0.08),
                 # armature: nominal 0.01, randomize ±50% (0.005–0.015)

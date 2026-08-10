@@ -384,7 +384,10 @@ where each term $r_k$ is defined as:
 | **Run 13** | 8192 | 600 | **CPG calf clamp removed. CALF_AMP=1.0. BACK_THIGH_OFFSET=0. 20° tilt limit. 48-step horizon.** | ~1500 | 599 |
 | Run 14 | 8192 | 1156 | **Yaw drift penalty (-3.0). Stiffness=9.0.** Policy exploited broken calf formula to walk on kneecaps. | ~954 | 599 |
 | Run 15 | 8192 | ~30 | **Calf constant-offset fix attempt (flamingo→giraffe).** All constant-offset formulas failed. | -2970 | ~20 |
-| **Run 16** | 8192 | In progress | **Root cause fixed.** Dynamic joint mapping + restored hardware rectified calf formula. CALF_AMP=0.5. | — | — |
+| **Run 16** | 8192 | 600 | **Root cause fixed:** Dynamic joint mapping + rectified hardware calf formula + exponential foot-height reward. DR Stage 0 complete. | **6335** | **599** |
+| **Run 17** | 4096 | 704 | **DR Stage 1:** Ground friction (0.4-1.1) + body vel resets. | ~6105 | **599** |
+| **Run 18** | 4096 | 900 | **DR Stage 2:** Actuator gain log-uniform randomization (±25%). | ~5752 | **599** |
+| Run 19 | 4096 | In progress | **DR Stage 3:** Mass randomization + pushes. | — | — |
 
 ---
 
@@ -464,14 +467,38 @@ where each term $r_k$ is defined as:
   1. The constant-offset formula was architecturally wrong vs. the real robot's design.
   2. Isaac Lab's alphabetical joint sorting meant commands were going to completely wrong joints regardless.
 
-**Run 16 (Current — Root Cause Fixed):**
-- **What changed:**
-  1. **Isaac Lab Alphabetical Joint Mapping Bug:** Isaac Lab sorts joints alphabetically (`lb_calf=0, lb_joint=1, lb_thigh=2, lf_calf=3...`) when resolving `[".*_(joint|thigh|calf)"]`. The hardcoded `JOINT_IDX` assumed per-leg grouping, so `lf` CPG commands went to `lb` joints, calf commands went to thigh joints. Fixed by replacing static lookup with `self.robot.data.joint_names.index()` at startup.
+**Run 16 (DR Stage 0 Complete — Checkpoint: `2026-08-10_11-38-48`):**
+- **What changed (Phase A — Structural fixes):**
+  1. **Isaac Lab Alphabetical Joint Mapping Bug:** Isaac Lab sorts joints alphabetically (`lb_calf, lb_joint, lb_thigh, lf_calf...`) when resolving `[".*_(joint|thigh|calf)"]`. The hardcoded `JOINT_IDX` assumed per-leg grouping, so `lf` CPG commands went to `lb` joints, calf commands went to thigh joints. Fixed by replacing static lookup with `self.robot.data.joint_names.index()` at startup.
   2. **Restored hardware-validated rectified calf formula:** `cs * clamp(CALF_AMP * theta - calf_offset, min=0.0)`. Sourced directly from `visualize_gaits.py` (the real robot's reference implementation). Legs are now **straight during stance** and only fold during swing — correct for this robot's geometry.
   3. **Restored hardware CPG parameters:** `CALF_AMP=0.50`, `THIGH_AMP=0.25` — matching the real robot defaults.
   4. **Spawn Snap Fix:** `default_joint_pos` reset to `0.0` for calves (straight legs on spawn, consistent with the rectified formula). Stiffness=9.0, Damping=0.8.
   5. **Knee Collision Termination:** `knee_height < 0.02m` terminates episode to permanently ban kneeling gaits.
+- **Result (Phase A):** Reward reached 2499 by iteration 300 with perfect 599-step survival. Back legs appeared to be sliding visually.
+- **Root cause of apparent back-leg drag (Phase B diagnosis):**
+  - Foot height telemetry (`[FOOT]` debug print) confirmed all 4 feet were lifting **3–6 cm** symmetrically. No actual dragging occurred.
+  - The **visual impression of dragging** arose because `foot_drag = -3.0` and `foot_clearance = 2.0` together contributed only **0.5% of the velocity reward per episode** — mathematically invisible to the gradient, leaving the policy with no incentive to lift feet higher.
+  - Root cause: Reward magnitude mismatch: foot drag penalty ≈ −16 per episode vs velocity reward ≈ +2995 per episode (ratio 185:1).
+- **What changed (Phase B — Reward fix):**
+  6. **Exponential foot-height reward:** `rew_scale_foot_height = 3.0`. Formula: `scale × Σ tanh(calf_speed/0.1) × (1 − exp(−foot_height/0.03))`. Reaches 63% of max at 3 cm clearance, saturates at ~8 cm. Max contribution ~12/step vs velocity max 5/step — now genuinely competitive.
+- **Result (Phase B):** Reward jumped from 2499 → **6335** by iteration 600. All feet confirmed lifting 3–6 cm by telemetry. Value loss stabilized at 3.6. Action std = 0.11 (converged). Perfect 599-step survival across all episodes.
+- **Checkpoint (Stage 0 done):** `/home/chaitanya/rospug/logs/rsl_rl/rospug_cpg_rl/2026-08-10_11-38-48/model_600.pt`
+- **Next:** DR Stage 1 active (ground friction 0.4–1.1 + body velocity reset on spawn).
+
+**Run 17 (DR Stage 1 — Friction & Vel Resets):**
+- **What changed:** Activated `DR_STAGE = 1`. `ground_friction` static/dynamic range set to `[0.4, 1.1]`. `body_velocity_reset` added to spawn robot with random linear and angular velocities. Added `restitution_range=(0.0, 0.0)` to fix Isaac Lab API requirement. Changed `num_envs` from 8192 to 4096. Resumed from Run 16.
+- **Result:** Reward dipped initially but stabilized nicely at ~6105 with perfect 599-step survival. The robot generalizes to low/high friction surfaces and starts moving correctly from random velocity initializations.
+- **Checkpoint (Stage 1 done):** `2026-08-10_12-15-15/model_700.pt`
+
+**Run 18 (DR Stage 2 — Actuator Gains):**
+- **What changed:** Activated `DR_STAGE = 2`. Added `actuator_gains` event term to randomize stiffness and damping on all joints. Range: ±25% (log-uniform) to simulate real-world servo performance variance and Bode sampling error. Resumed from Run 17.
+- **Result:** Value loss stabilized at ~17.7. Reward stabilized at ~5752. Action std remains healthy at 0.24. Policy fully adapted to "spongy" and "stiff" servos.
+- **Checkpoint (Stage 2 done):** `2026-08-10_12-24-55/model_900.pt`
+
+**Run 19 (DR Stage 3 — Mass & Pushes):**
+- **What changed:** Activated `DR_STAGE = 3`. Added `base_mass` (0.8–1.3x) and `leg_mass` (0.85–1.15x) randomizations to simulate payload and battery variance. Added `push_robot` perturbations every 10–15 seconds to simulate impacts. This stage is unblocked as the URDF `base_footprint` mass bug was resolved in previous asset preparation steps. Resumed from Run 18.
 - **Status:** In progress.
+
 
 ---
 
@@ -490,13 +517,13 @@ Based on insights from the IEEE CASE 2025 paper and the shuffling behavior obser
 
 Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance only after the policy demonstrates stable locomotion at the current stage.
 
-| Stage | What's Randomized | Status |
-|---|---|---|
-| 0 | Nothing (flat ground, fixed gains) | ✅ Current |
-| 1 | Ground friction (0.4–1.1) | 🔲 Planned |
-| 2 | Actuator gains ±25% (log-uniform) | 🔲 Planned |
-| 3 | Link mass (0.8–1.3 scale) + push perturbations | 🔲 Blocked (verify mass dist. first) |
-| 4 | Joint friction (0.02–0.08) + armature | 🔲 Planned |
+| Stage | What's Randomized | Status | Checkpoint |
+|---|---|---|---|
+| 0 | Nothing (flat ground, fixed gains) | ✅ **Done** — reward 6335, iter 600 | `2026-08-10_11-38-48/model_600.pt` |
+| 1 | Ground friction (0.4–1.1) + body vel reset | ✅ **Done** — reward ~6105, iter 704 | — |
+| 2 | Actuator gains ±25% (log-uniform) | ✅ **Done** — reward ~5566, iter 800 | — |
+| 3 | Link mass (0.8–1.3 scale) + push perturbations | 🔄 **Active** | — |
+| 4 | Joint friction (0.02–0.08) + armature | 🔲 Planned | — |
 
 ---
 
@@ -519,9 +546,13 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | **Pitch feedback sign fix** | ✅ Done (Run 10) |
 | **Calf torque penalty index fix** | ✅ Done (Run 11) |
 | **Run 12 Prep:** Geometric foot clearance + Obs noise | ✅ Done |
-| DR Stage 1: Ground friction | 🔲 Planned |
-| DR Stage 2: Actuator gain randomization | 🔲 Planned |
-| DR Stage 3: Mass + push perturbations | 🔲 Planned |
+| **Isaac Lab alphabetical joint mapping bug fix** | ✅ Done (Run 16) |
+| **Rectified CPG calf formula (hardware-validated)** | ✅ Done (Run 16) |
+| **Exponential foot-height reward (3–6 cm telemetry confirmed)** | ✅ Done (Run 16) |
+| **DR Stage 0 convergence** (reward 6335, all 4 feet lifting 3–6 cm) | ✅ Done (`2026-08-10_11-38-48`) |
+| DR Stage 1: Ground friction (0.4–1.1) + body vel reset | ✅ Done |
+| DR Stage 2: Actuator gain randomization | ✅ Done |
+| DR Stage 3: Mass + push perturbations | 🔄 Active |
 | DR Stage 4: Joint friction + armature | 🔲 Planned |
 | Actuator-Net (data-driven motor model) | 🔲 Blocked (needs HW data) |
 | ONNX policy export | 🔲 Planned |
