@@ -92,8 +92,8 @@ During training runs, several issues emerged that required departing from standa
 | **Roll/Pitch Termination Threshold** | A 25° termination limit was too lenient — the robot could develop a permanently tilted gait that technically never exceeded 25° but was visually and mechanically unstable. | Tightened `max_roll_pitch` to `0.349 rad (20°)` in `rospug_env_cfg.py`. The condition is checked via projected gravity `sin(20°) ≈ 0.342` threshold on body-frame gravity X/Y components. |
 | **Fall Penalty Too Weak** | `rew_scale_terminated = -1.0` was essentially invisible: a single forward-velocity step earned `+5.0`, making fall recovery more valuable than fall prevention. | Increased to `rew_scale_terminated = -200.0`. Now a single fall is catastrophically expensive, making upright stability the policy's top priority. |
 | **Yaw Drift During Straight Walking** | The robot learned to turn slightly (drifting left/right) even when the velocity command for yaw was perfectly zero, as it exploited the CPG asymmetry. | Added a strict `rew_scale_yaw_drift = -3.0` penalty on angular velocity Z, but only applied when `abs(cmd_yaw) < 0.01`. Also modified `_reset_idx()` to force `cmd_yaw = 0.0` in 40% of environments during training to guarantee the policy learns explicit straight-walking feedback. |
-| **GPO Iteration Estimate (Batch Size Bug)** | The GPO Gompertz schedule estimated the current iteration using `step_counter / (num_envs * 24)`. After increasing `num_steps_per_env` to 48, this denominator was wrong — the schedule thought training was progressing twice as fast, causing GPO to fully unlock at iter 250 instead of 500. | Updated denominator to `num_envs * 48` in `rospug_env.py` so the GPO curve still reaches 98% authority at exactly iteration 500. |
-| **Horizon Length (48 steps)** | A 24-step rollout window gave the GAE advantage estimator only 0.8 seconds of contiguous future to work with — too short to model the consequence of foot contact decisions. | Increased `num_steps_per_env` to 48 in `rsl_rl_ppo_cfg.py`. Batch size doubles to 196,608 transitions/iteration. GAE now estimates advantages over 1.6 seconds, giving the Critic a much sharper signal for posture and gait stability. |
+| **GPO Iteration Estimate (Hardcoding Bug)** | The GPO Gompertz schedule estimated the current iteration using a hardcoded `step_counter / (num_envs * 48)`. When changing `num_steps_per_env`, this would break the schedule timing. | Added `num_steps_per_env` to `RospugEnvCfg` and updated `rospug_env.py` to use `self.cfg.num_steps_per_env` dynamically. The GPO curve now automatically adapts to any horizon length. |
+| **Horizon Length (24 vs 48 steps)** | Previously increased to 48 steps to lengthen GAE advantage window. However, this slowed down iteration times and wasn't strictly necessary for the CPG action space which already handles temporal abstraction. | Reverted `num_steps_per_env` to 24 in `rsl_rl_ppo_cfg.py` (and env config). Returns to 98,304 transitions/iteration, enabling faster training cycles. |
 | **Isaac Lab Alphabetical Joint Sort Bug** | Isaac Lab resolves the regex `[".*_(joint\|thigh\|calf)"]` by sorting all matches alphabetically: `lb_calf=0, lb_joint=1, lb_thigh=2, lf_calf=3...`. The hardcoded `JOINT_IDX` in `cpg.py` assumed a per-leg grouping, so every CPG command was routed to the wrong joint — calf signals went to thighs, front-leg signals went to back legs. | Replaced static `JOINT_IDX` lookup with dynamic `self.robot.data.joint_names.index(f"{leg}_{type}")` in `rospug_env.__init__()`. The `dynamic_joint_idx` dict is built once at startup and guaranteed to match Isaac Lab's internal ordering. |
 | **Calf Formula Mismatch (Real Robot vs Sim)** | Multiple attempts to fix the leg posture (flamingo, giraffe, splits) all failed because we were using a constant-offset formula `(-cs * (C + k*theta))` that forces permanent knee bend. The real hardware software uses a rectified formula where the calf is **zero during stance** (leg straight) and only folds during swing. | Restored hardware-validated formula: `cs * clamp(CALF_AMP * theta - calf_offset, min=0.0)`. CALF_AMP restored to `0.50`, THIGH_AMP to `0.25`, matching `visualize_gaits.py`. |
 
@@ -521,12 +521,20 @@ where each term $r_k$ is defined as:
 - **Result:** play.py still showed height=0.093m and yaw oscillations. Confirmed root cause is height collapse, not yaw bias. All changes reverted.
 - **Reverted:** `rew_scale_yaw_drift` restored to -3.0. yaw fraction restored to 40%.
 
-**Run 21b (Stage 3 Restart — Base Height Fix):**
+**Run 21b (Stage 3 Restart — Base Height Fix Attempt 1, FAILED):**
 - **What changed:**
-  1. **`rew_scale_base_height` 1.0 → 4.0**: At scale=4.0, correct height (0.22m) yields ~16pts/step vs ~4pts before — now genuinely competitive with crouch stability.
-  2. **`DR_STAGE = 3`**: Restarting from Stage 3 (not Stage 4) to re-validate the full DR stack with the corrected height incentive.
-  3. **Resumed from `model_900.pt`** (Stage 2 clean checkpoint, play.py validated).
-- **Status:** 🔄 Active.
+  1. `rew_scale_base_height` 1.0 → 4.0
+  2. Target height remained `0.22m`.
+  3. Resumed from `model_900.pt`.
+- **Result:** play.py at iter 1100 still showed `height=0.094m`. The policy refused to stand up.
+- **Root Cause (The Big Realization):** `0.22m` is **physically impossible** for the ROSpug robot! It spawns at `0.18m` with its legs fully extended. The `0.22m` target was blindly copied from literature (ANYmal/Go1 papers). Because the robot couldn't reach 0.22m, it crouched at 0.09m where the wide Gaussian kernel ($\sigma=0.005$) still gave it **52%** of the height reward.
+
+**Run 22 (The Real Fix — Kinematics + Kernel + Fresh Start):**
+- **What changed:**
+  1. Reverted target height back to `0.15m` (its actual, physical, bent-knee walking height).
+  2. **Kernel tightened** from `0.005` to `0.0015`. Now crouching at 0.09m yields just **9%** reward, while standing at 0.14m yields **93%**.
+  3. **Fresh Start:** We cannot un-train millions of steps of crouching. Set `DR_STAGE = 0`, reset `entropy_coef = 0.015` and `desired_kl = 0.01`. Starting from scratch.
+- **Status:** 🔄 Active. Reward at iter 219 is 5143, climbing rapidly.
 
 
 ---
@@ -548,11 +556,11 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 
 | Stage | What's Randomized | Status | Checkpoint |
 |---|---|---|---|
-| 0 | Nothing (flat ground, fixed gains) | ✅ **Done** — reward 6335, iter 600 | `2026-08-10_11-38-48/model_600.pt` |
-| 1 | Ground friction (0.4–1.1) + body vel reset | ✅ **Done** — reward ~6105, iter 704 | — |
-| 2 | Actuator gains ±25% (log-uniform) | ✅ **Done** — reward ~5752, iter 900 | `2026-08-10_12-24-55/model_900.pt` ⭐ Best deployment ckpt |
-| 3 | Link mass (0.8–1.3 scale) + push perturbations | 🔄 **Restarting** — height fix (`rew_scale_base_height` 1.0→4.0), resumed from `model_900.pt` | `2026-08-10_14-34-06/model_1500.pt` (old) |
-| 4 | Joint friction (0.02–0.08) + armature | ⏳ Pending Stage 3 re-convergence | `2026-08-10_15-28-18/model_2000.pt` (old, crouching) |
+| 0 | Nothing (flat ground, fixed gains) | ✅ **Done (Run 16)** / 🔄 **Run 22 (Active)** | `2026-08-10_11-38-48` / `2026-08-11_11-37-12` |
+| 1 | Ground friction (0.4–1.1) + body vel reset | ✅ **Done (Run 17)** / ⏳ **Pending Run 22** | — |
+| 2 | Actuator gains ±25% (log-uniform) | ✅ **Done (Run 18)** / ⏳ **Pending Run 22** | `2026-08-10_12-24-55/model_900.pt` (Run 18) |
+| 3 | Link mass (0.8–1.3 scale) + push perturbations | ✅ **Done (Run 19b)** / ⏳ **Pending Run 22** | `2026-08-10_14-34-06/model_1500.pt` (Run 19b) |
+| 4 | Joint friction (0.02–0.08) + armature | ✅ **Done (Run 20 - crouching)** / ⏳ **Pending Run 22** | `2026-08-10_15-28-18/model_2000.pt` (Run 20) |
 
 ---
 
@@ -567,7 +575,8 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | Quaternion convention bug fix (x,y,z,w) | ✅ Done |
 | Stable training at 8192 envs (~65k steps/s) | ✅ Done |
 | Velocity tracking reward (exponential kernel) | ✅ Done |
-| Base height reward (0.22 m target) | ✅ Done |
+| Base height reward (0.22 m target originally, physically impossible) | ✅ Done |
+| **Base height kinematic fix (0.15m target) + kernel tightening** | ✅ Done (Run 22) |
 | **Phase 1: Orientation + joint deviation penalties** | ✅ Done |
 | **Phase 2: Command randomization (omnidirectional)** | ✅ Done |
 | **GPO action bounding (NaN prevention)** | ✅ Done |
@@ -581,9 +590,9 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | **DR Stage 0 convergence** (reward 6335, all 4 feet lifting 3–6 cm) | ✅ Done (`2026-08-10_11-38-48`) |
 | DR Stage 1: Ground friction (0.4–1.1) + body vel reset | ✅ Done |
 | DR Stage 2: Actuator gain randomization | ✅ Done |
-| DR Stage 3: Mass + push perturbations | 🔄 Restarting (base height fix) |
-| DR Stage 4: Joint friction + armature | ⏳ Pending Stage 3 re-convergence |
-| **Base height collapse bug fixed** (`rew_scale_base_height` 1.0→4.0) | ✅ Done (Run 21b) |
+| DR Stage 3: Mass + push perturbations | ✅ Done (Run 19b) / ⏳ Pending (Run 22) |
+| DR Stage 4: Joint friction + armature | ✅ Done (Run 20) / ⏳ Pending (Run 22) |
+| **Base height kinematic fix + kernel tightening** | ✅ Done (Run 22) |
 | Actuator-Net (data-driven motor model) | 🔲 Blocked (needs HW data) |
 | ONNX policy export | 🔲 Planned |
 | Hardware deployment (Jetson Nano) | 🔲 Planned |

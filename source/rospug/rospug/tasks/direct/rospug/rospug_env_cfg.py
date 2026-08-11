@@ -38,7 +38,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 2→3: Gain DR doesn't destabilize; fix base_footprint mass bug first
 #   Stage 3→4: Mass DR stable; VecNormalize pipeline verified
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 3  # Stage 3: Link mass + push perturbations (fresh retry with height fix)
+DR_STAGE: int = 0  # Stage 0: Fresh start with fixed 0.22m height target
 
 
 @configclass
@@ -85,6 +85,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     max_iterations: int = (
         4000  # Must match PPORunnerCfg.max_iterations; used by GPO beta_t schedule
     )
+    num_steps_per_env: int = (
+        24  # Must match PPORunnerCfg.num_steps_per_env; used by GPO beta_t schedule
+    )
 
     # Reward scales
     rew_scale_lin_vel_xy = 5.0  # Increased velocity bonus
@@ -92,17 +95,21 @@ class RospugEnvCfg(DirectRLEnvCfg):
         1.5  # Increased to force precise heading tracking and eliminate drift
     )
     rew_scale_yaw_drift = (
-        -3.0
+        -1.0  # Reduced from -3.0. ANYmal/Raibo use -0.5 to -1.0. At -3.0, a straight-line
+        # yaw error of 0.38 rad/s costs 3x more than intended relative to velocity tracking.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_rate = -0.5  # Tightened from -0.01 (CASE 2025 uses -1.5)
     rew_scale_alive = 0.1  # Decreased alive bonus
     rew_scale_terminated = -200.0  # Massive penalty for falling or collapsing
-    rew_scale_base_height = 4.0  # Increased from 1.0: previous value was too weak to
-       # compete with mass-randomization crouching discovered at Stage 3/4.
-       # Robot settled at 0.093m (43% of 0.22m target) because crouching gave more
-       # push-recovery stability than any height reward at scale=1.0 could prevent.
-       # At scale=4.0, height reward ~16pts/step at correct height vs ~4pts before.
-    rew_scale_base_orientation = -4.0  # Penalty for XY tilt (CASE 2025 uses -5.0)
+    rew_scale_base_height = 4.0  # exp-kernel with sigma=0.004 (see rospug_env.py).
+       # Gradient at 0.095m: 47% of max. Gradient at 0.14m: 97.5% of max.
+       # Wide enough to provide signal across the full [0.09, 0.15]m range without
+       # a dead zone. Reverted from asymmetric penalty (pure penalty always negative
+       # — shifts baseline without giving a clear "stand up first" signal).
+    rew_scale_base_orientation = -1.0  # Reduced from -4.0. At tilt_gy=0.38: -4.0 gave
+       # -0.578/step (140 pts/episode) — nearly equal to the velocity tracking reward,
+       # violating the rule that regularization terms should be 10-100x SMALLER than
+       # task terms. At -1.0: -0.144/step, ~3% of vel reward — correct proportion.
     rew_scale_joint_deviation = (
         -0.5
     )  # Penalty for large excursions from nominal joint pos
@@ -125,8 +132,14 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # rew_scale_torque: L2 on all 12 applied joint torques (general effort)
     # rew_scale_calf_torque: L2 on calf PD demand (kp*(target-pos)), scaled
     #   strongly to prevent stiff calf hyperextension on hard landings.
-    rew_scale_torque = -0.0005  # Matched to CASE 2025 paper actual value (-0.0005)
-    rew_scale_calf_torque = -0.01  # Reduced drastically from -0.18
+    rew_scale_torque = -0.0005  # Normalized against HTS-30HS stall torque (2.94 N·m):
+       # k_τ = 0.0005 / (2.94)² = 5.79e-5 per (N·m)². Matches CASE 2025 actual value.
+       # Keep fixed across DR stages and frequency ablations — only the effective
+       # torque magnitude changes, not this coefficient.
+    rew_scale_calf_torque = 0.0   # REMOVED: structural contradiction with CALF_AMP=0.90.
+       # Calf MUST produce high PD demand during swing by design (kp*(target-pos) is large
+       # when theta folds at 0.90 rad). Penalizing this fights our own CPG design.
+       # Hyperextension protection is already covered by: rew_knee_collision + URDF limits.
 
     # ── Domain Randomization ───────────────────────────────────────────────────
     # All terms are defined here. The DR_STAGE gate in __post_init__ below

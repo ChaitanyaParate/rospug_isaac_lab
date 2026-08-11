@@ -42,7 +42,7 @@ CALF_SIGN  = {'lf': -1, 'lb': -1, 'rf': +1, 'rb': +1}
 HIP_AMP        = 0.00   # DEAD CODE — not used in _cpg_to_joints()
 HIP_DELTA_SCALE = 0.35  # actual hip gain: scales RL delta_hip action → radians
 THIGH_AMP  = 0.25   # rad fore-aft swing (matches hardware visualize_gaits.py default)
-CALF_AMP   = 0.50   # rad calf fold amplitude (matches hardware — rectified so only folds during swing)
+CALF_AMP   = 0.90   # rad calf fold (0.9 rad = ~5.5cm vertical lift). Was 0.50 (1.8cm lift).
 FRONT_THIGH_OFFSET = 0.15    # rad (+8.6°) forward shift for front legs to correct contact point
 BACK_THIGH_OFFSET  = 0.00    # rad — keep neutral; non-zero values pull back knee geometry toward ground
 

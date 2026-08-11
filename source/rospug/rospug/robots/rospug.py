@@ -19,10 +19,11 @@ ROSPUG_CONFIG = ArticulationCfg(
     init_state=ArticulationCfg.InitialStateCfg(
         pos=(0.0, 0.0, 0.18),
         joint_pos={
-            "l.*_calf": 0.0,
-            "r.*_calf": 0.0,
-            "l.*_thigh": -0.15,
-            "r.*_thigh": 0.15,
+            ".*_calf": 0.0,
+            "lf_thigh": -0.15,
+            "rf_thigh": 0.15,
+            "lb_thigh": 0.0,
+            "rb_thigh": 0.0,
             ".*_joint": 0.0,
         }
     ),

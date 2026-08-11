@@ -84,6 +84,10 @@ class RospugEnv(DirectRLEnv):
                 print(f"Available joints: {self.robot.data.joint_names}")
                 raise e
 
+        # Tracks base height at the START of each episode (for episode-length vs
+        # starting-height correlation analysis). Filled on reset, read on termination.
+        self._episode_start_height = torch.zeros(self.num_envs, device=self.device)
+
     def _setup_scene(self):
         self.robot = Articulation(self.cfg.robot_cfg)
         # add ground plane with high friction (rubber tips on hard surface)
@@ -128,7 +132,7 @@ class RospugEnv(DirectRLEnv):
         #   k=45.0, t0=0.034 => Reaches 30% authority at iteration 100, and ~98% by iter 500.
         T = float(self.cfg.max_iterations)  # total planned iterations
         t = float(self.common_step_counter) / (
-            float(self.num_envs) * 48.0
+            float(self.num_envs) * float(self.cfg.num_steps_per_env)
         )  # approx iter
         k, t0 = 45.0, 0.034
         beta_min, beta_max = 0.1, 1.0
@@ -408,6 +412,63 @@ class RospugEnv(DirectRLEnv):
         return total_reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
+        # ── ω_z histogram logging (Bug-2 verification) ────────────────────────
+        # Logs yaw-rate distribution ONLY when cmd_yaw ≈ 0 (straight walking).
+        #
+        # PRIMARY ship/no-ship threshold: frac>0.598
+        #   0.598 rad/s is where drift(-1.0) magnitude = tracking reward magnitude.
+        #   This is the crossover for the DEPLOYED coefficient (-1.0).
+        #
+        # SECONDARY sanity check: frac>0.462
+        #   0.462 rad/s was the crossover for the OLD coefficient (-3.0).
+        #   Kept for historical comparison ONLY — do NOT use to gate ship decision.
+        #
+        # Decision table for frac>0.598:
+        #   < 0.05  → SAFE: penalty rarely dominates, ship the change.
+        #   0.05–0.10 → AMBIGUOUS: hold decision, widen sample window or
+        #               replace with soft exp kernel that saturates instead
+        #               of diverging. Do NOT rationalize off a single snapshot.
+        #   > 0.10  → INSUFFICIENT: even -1.0 is too aggressive at this ω_z
+        #             distribution; replace penalty with
+        #             rew_scale_yaw_drift * (1 - exp(-wz²/0.18)) style term.
+        #
+        # Sampling strategy: log every 500 steps so the trend across
+        # early / mid / near-convergence training is visible.
+        # Tag each sample as EARLY (<5k), MID (<50k), or LATE (>=50k)
+        # to detect whether frac>0.598 climbs as the policy matures.
+        if self.common_step_counter % 500 == 0:
+            ang_vel_b = to_tensor(self.robot.data.root_ang_vel_b)
+            wz = ang_vel_b[:, 2]
+            straight = torch.abs(self.velocity_command[:, 2]) < 0.01
+            if straight.any():
+                wz_straight = wz[straight].abs()
+                p50 = torch.quantile(wz_straight, 0.50).item()
+                p90 = torch.quantile(wz_straight, 0.90).item()
+                p99 = torch.quantile(wz_straight, 0.99).item()
+                # PRIMARY threshold (deployed coefficient -1.0 crossover)
+                frac_over_060 = (wz_straight > 0.598).float().mean().item()
+                # SECONDARY (old -3.0 crossover, sanity check only)
+                frac_over_046 = (wz_straight > 0.462).float().mean().item()
+
+                step = self.common_step_counter
+                phase = "EARLY" if step < 5_000 else ("MID" if step < 50_000 else "LATE")
+
+                verdict = "SAFE"
+                if frac_over_060 > 0.10:
+                    verdict = "INSUFFICIENT — replace drift coeff with saturating kernel"
+                elif frac_over_060 > 0.05:
+                    verdict = "AMBIGUOUS — widen sample window before deciding"
+
+                print(
+                    f"[WZ_HIST|{phase}] Step {step} "
+                    f"| n_straight={straight.sum().item()} "
+                    f"| |wz| p50={p50:.3f} p90={p90:.3f} p99={p99:.3f} "
+                    f"| frac>0.598={frac_over_060:.3f} [{verdict}] "
+                    f"| frac>0.462={frac_over_046:.3f} (legacy sanity)"
+                )
+        # ───────────────────────────────────────────────────────────────────────
+
+
         time_out = self.episode_length_buf >= self.max_episode_length - 1
 
         # Terminate if roll or pitch exceeds threshold (using projected gravity)
@@ -431,12 +492,22 @@ class RospugEnv(DirectRLEnv):
         # Only log terminations due to physical failure, not timeouts
         terminated = collapsed | over_tilted | knee_collision
 
-        # Debug print for terminations (only first few envs to avoid spam)
+        # Debug print: termination state + start height + episode length
+        # Used to verify Bug-1 hypothesis: episode length should be UNCORRELATED
+        # with starting height if the dead-zone (not strategic falling) was the cause.
         if terminated.any():
             env_idx = terminated.nonzero(as_tuple=True)[0][0]
             if self.common_step_counter % 10 == 0:
+                ep_len = self.episode_length_buf[env_idx].item()
+                start_h = self._episode_start_height[env_idx].item()
                 print(
-                    f"[TERM] Step {self.common_step_counter} | height={base_height[env_idx].item():.3f} | tilt_gx={grav_tensor[env_idx,0].item():.3f} | tilt_gy={grav_tensor[env_idx,1].item():.3f} | min_knee={torch.min(knee_height[env_idx]).item():.3f}"
+                    f"[TERM] Step {self.common_step_counter} "
+                    f"| height={base_height[env_idx].item():.3f} "
+                    f"| start_h={start_h:.3f} "
+                    f"| ep_len={ep_len} "
+                    f"| tilt_gx={grav_tensor[env_idx,0].item():.3f} "
+                    f"| tilt_gy={grav_tensor[env_idx,1].item():.3f} "
+                    f"| min_knee={torch.min(knee_height[env_idx]).item():.3f}"
                 )
 
         return terminated, time_out
@@ -461,6 +532,13 @@ class RospugEnv(DirectRLEnv):
 
         self.actions[env_ids] = 0.0
         self.previous_actions[env_ids] = 0.0
+
+        # Record base height at episode start (for Bug-1 verification).
+        # All envs in env_ids have just been written with default_root_state,
+        # which places the base at spawn height (pos z = 0.18 + env_origin_z).
+        # We record the world-z component so any height randomisation is captured.
+        reset_heights = self.robot.data.root_pos_w[env_ids, 2]
+        self._episode_start_height[env_ids] = reset_heights.detach()
 
         # Command Randomization
         # During training, randomize velocity commands to learn omnidirectional locomotion.
@@ -516,9 +594,14 @@ def compute_rewards(
     rew_alive = rew_scale_alive * (1.0 - reset_terminated.float())
     rew_termination = rew_scale_terminated * reset_terminated.float()
 
-    # Base height reward to encourage standing at a natural bent-knee stance (target ~0.15m)
+    # Base height reward — exp-kernel, sigma=0.004.
+    # sigma was 0.0015 (dead zone: 47% reward at 0.095m) → now 0.004.
+    # At 0.095m: exp(-0.003025/0.004) = 0.47 → 47% of max  (clear gradient to stand)
+    # At 0.14m:  exp(-0.0001/0.004)   = 0.975 → 97.5% of max (near-full at target)
+    # Asymmetric penalty removed: a always-negative term just shifts the baseline,
+    # which in RSL-RL is equivalent to a harsher termination penalty, not a height signal.
     base_height_error = torch.square(root_pos_w[:, 2] - 0.15)
-    rew_base_height = rew_scale_base_height * torch.exp(-base_height_error / 0.005)
+    rew_base_height = rew_scale_base_height * torch.exp(-base_height_error / 0.004)
 
     # Base orientation penalty — penalize XY tilt (nose-down pitching, lateral roll)
     # Acts as a continuous gradient unlike the binary roll/pitch termination threshold.
