@@ -163,9 +163,9 @@ where $r_i = \sqrt{x_i^2 + y_i^2}$ is the oscillator amplitude, $\mu$ is the tar
 
 The **joint position target** is computed from the CPG phase $\theta_i = \text{atan2}(y_i, x_i)$:
 
-$$q^*_{\text{thigh},i} = \sigma_i^t \cdot (A^t_i \sin(\theta_i) + \Delta_{\text{thigh}})$$
-$$q^*_{\text{hip},i} = \sigma_i^h \cdot \Delta_{\text{hip},i} \cdot \theta_{\text{hip},i}$$
-$$q^*_{\text{calf},i} = \sigma_i^c \cdot \max\bigl(0,\ A^c \cdot \theta_i - c_{\text{offset}}\bigr)$$
+$$q^{*}_{\text{thigh},i} = \sigma_i^t \cdot (A^t_i \sin(\theta_i) + \Delta_{\text{thigh}})$$
+$$q^{*}_{\text{hip},i} = \sigma_i^h \cdot \Delta_{\text{hip},i} \cdot \theta_{\text{hip},i}$$
+$$q^{*}_{\text{calf},i} = \sigma_i^c \cdot \max\bigl(0,\ A^c \cdot \theta_i - c_{\text{offset}}\bigr)$$
 
 where $\sigma_i^{t,h,c} \in \{-1, +1\}$ are per-leg sign conventions from `visualize_gaits.py` (all `{lf:-1, lb:-1, rf:+1, rb:+1}`), $A^t_i = A^t_{\text{base}} + \delta_{\text{thigh},i} \cdot 0.25$ is the policy-modulated thigh amplitude, $A^c = 0.5$ rad is the calf fold amplitude, and $c_{\text{offset}} = A^c \cdot \sin(\pi (d_f - 0.5))$ shifts the zero-crossing to achieve duty factor $d_f \in [0.6, 0.75]$ from commanded forward velocity.
 
@@ -173,7 +173,7 @@ where $\sigma_i^{t,h,c} \in \{-1, +1\}$ are per-leg sign conventions from `visua
 
 **Gait blending:** Two CPG banks run in parallel (Trot `gait_id=1`, Walk `gait_id=3`). The policy blends their outputs via $\alpha$:
 
-$$q^*_t = \alpha \cdot q^*_{\text{trot}} + (1 - \alpha) \cdot q^*_{\text{walk}}, \quad \alpha = \frac{a_9 + 1}{2} \in [0, 1]$$
+$$q^{*}_t = \alpha \cdot q^{*}_{\text{trot}} + (1 - \alpha) \cdot q^{*}_{\text{walk}}, \quad \alpha = \frac{a_9 + 1}{2} \in [0, 1]$$
 
 > ⚠️ _This reintroduces discrete gait identities rather than a continuous duty-factor formulation (original design intent). See Architecture Note._
 
@@ -379,7 +379,7 @@ where each term $r_k$ is defined as:
 | `action_rate`      | $-0.5$       | $\|a_t - a_{t-1}\|^2$                                                              | Smooth actions between timesteps (tightened from -0.01)                  |
 | `foot_clearance`   | $+1.0$       | $\sum \dot{p}_{xy} \max(p_z - 0.03, 0)$                                            | Geometric foot clearance reward to prevent shuffling                     |
 | `torque`           | $-0.0005$    | $\sum_j \tau_j^2$                                                                  | Penalize total joint effort                                              |
-| `calf_torque`      | $-0.01$      | $\sum_j (k_p (q^*_{\text{calf},j} - q_{\text{calf},j}))^2$                         | Prevent calf hyperextension                                              |
+| `calf_torque`      | $-0.01$      | $\sum_j (k_p (q^{*}_{\text{calf},j} - q_{\text{calf},j}))^2$                         | Prevent calf hyperextension                                              |
 | `foot_drag`        | $-2.0$       | $\|v^{\text{calf}}_{xy}\| \cdot \max(h^{\text{target}} - p_z, 0)$                  | Penalize foot moving fast while still on ground                          |
 | `knee_collision`   | $-20.0$      | $\sum_i \max(h^{\text{knee}}_{\text{target}} - z^{\text{knee}}_i, 0)$              | Prevent knees from scraping ground (fires below 5 cm)                    |
 | `terminated`       | $-200.0$     | $\mathbb{1}[\text{fall}]$                                                          | Large penalty on fall — makes avoiding collapse the top priority [cf. 1] |
