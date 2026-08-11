@@ -628,9 +628,12 @@ def compute_rewards(
     rew_ang_vel_z = rew_scale_ang_vel_z * torch.exp(-ang_vel_error / 0.25)
 
     # Yaw drift penalty (only applied when commanded to go perfectly straight)
+    # Replaced quadratic penalty with saturating exponential kernel to prevent
+    # blowup during high-yaw spin behaviors discovered late in training.
+    # Max penalty bounds at rew_scale_yaw_drift.
     is_straight = torch.abs(velocity_command[:, 2]) < 0.01
     rew_yaw_drift = (
-        rew_scale_yaw_drift * torch.square(root_ang_vel_b[:, 2]) * is_straight
+        rew_scale_yaw_drift * (1.0 - torch.exp(-torch.square(root_ang_vel_b[:, 2]) / 0.18)) * is_straight
     )
 
     # Action rate penalty (smoothness)
