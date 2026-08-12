@@ -302,6 +302,8 @@ class RospugEnv(DirectRLEnv):
         # Calf joint indices in Isaac Lab (type-grouped): 8, 9, 10, 11
         CALF_IDX = [8, 9, 10, 11]
         KP = self.cfg.robot_cfg.actuators["leg_acts"].stiffness
+        if KP is None:
+            KP = 9.0  # Fallback for ActuatorNet which predicts torque directly
         joint_pos = to_tensor(self.robot.data.joint_pos)
         # PD demand (unsaturated): stiffness * (target - current_pos)
         # self.robot.data.joint_pos_target is the commanded position
