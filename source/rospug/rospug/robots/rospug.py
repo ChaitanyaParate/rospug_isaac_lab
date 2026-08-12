@@ -1,6 +1,6 @@
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg
-from isaaclab.actuators import ImplicitActuatorCfg
+from isaaclab.actuators import ImplicitActuatorCfg, ActuatorNetMLPCfg
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 
 ROSPUG_CONFIG = ArticulationCfg(
@@ -28,12 +28,16 @@ ROSPUG_CONFIG = ArticulationCfg(
         }
     ),
     actuators={
-        "leg_acts": ImplicitActuatorCfg(
+        "leg_acts": ActuatorNetMLPCfg(
             joint_names_expr=[".*_(joint|thigh|calf)"],
-            damping=0.8,
+            network_file="/home/chaitanya/rospug/actuator_net.pt",
             stiffness=9.0,
+            damping=0.8,
             armature=0.01,  # Rotor inertia (kg*m^2)
             friction=0.05,  # Joint friction
+            pos_scale=1.0,
+            vel_scale=1.0,
+            torque_scale=1.0,
         )
     },
 )
