@@ -31,13 +31,14 @@ ROSPUG_CONFIG = ArticulationCfg(
         "leg_acts": ActuatorNetMLPCfg(
             joint_names_expr=[".*_(joint|thigh|calf)"],
             network_file="/home/chaitanya/rospug/actuator_net.pt",
-            stiffness=9.0,
-            damping=0.8,
             armature=0.01,  # Rotor inertia (kg*m^2)
             friction=0.05,  # Joint friction
             pos_scale=1.0,
             vel_scale=1.0,
             torque_scale=1.0,
+            saturation_effort=2.94,
+            input_order="pos_vel",
+            input_idx=[0],
         )
     },
 )
