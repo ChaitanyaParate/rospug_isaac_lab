@@ -636,7 +636,7 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | DR Stage 3: Mass + push perturbations                                | ✅ Done (Run 19b) / ⏳ Pending (Run 22) |
 | DR Stage 4: Joint friction + armature                                | ✅ Done (Run 20) / ⏳ Pending (Run 22)  |
 | **Base height kinematic fix + kernel tightening**                    | ✅ Done (Run 22)                        |
-| Actuator-Net (data-driven motor model)                               | 🔲 Blocked (needs HW data)              |
+| Actuator-Net (data-driven motor model)                               | ✅ Done                                 |
 | ONNX policy export                                                   | 🔲 Planned                              |
 | Hardware deployment (Jetson Nano)                                    | 🔲 Planned                              |
 
