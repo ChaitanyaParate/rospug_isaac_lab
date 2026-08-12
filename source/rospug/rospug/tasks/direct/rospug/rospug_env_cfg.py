@@ -18,27 +18,20 @@ import isaaclab.envs.mdp as mdp
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# DR Stage Gate
+# DR Stage Gate (Actuator-Net Integrated)
 #   0 = no randomization (deterministic training — start here, confirm convergence)
-#   1 = + ground friction
-#   2 = + actuator gains (log-uniform ±25%)
-#   3 = + link mass + push perturbations
-#   4 = + joint friction/armature + observation noise
+#   1 = + ground friction & init state randomization (handle slipping)
+#   2 = + link mass + push perturbations (handle external forces)
 #
-# Hardware basis for gain distributions (from hw_characterisation.json):
-#   - Bode neg3dB bandwidth: 5.5 Hz across hip, thigh, and calf joints
-#   - Implied first-order time constant τ = 1/(2π×5.5) ≈ 0.029 s
-#   - Stall torque @ 12V: 2.94 N·m; Velocity limit: 10.47 rad/s
-#   - RTT: mean=21ms, p95=31ms → effective control: ~36-47 Hz (NOT 100Hz!)
-#   - Stiffness nominal=3.0, Damping nominal=0.8 are the USD-validated values
+# NOTE: We no longer randomize actuator gains, joint friction, or armature!
+# The PyTorch Actuator-Net natively models the real-world servo lag, backlash,
+# and friction based on the Jetson Nano hardware telemetry dataset.
 #
 # ⚠️  DO NOT advance stages until:
 #   Stage 0→1: Policy converges (reward plateau, stable gait)
 #   Stage 1→2: Friction DR doesn't destabilize
-#   Stage 2→3: Gain DR doesn't destabilize; fix base_footprint mass bug first
-#   Stage 3→4: Mass DR stable; VecNormalize pipeline verified
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 0  # Stage 0: Fresh start with fixed 0.22m height target
+DR_STAGE: int = 0  # Stage 0: Fresh start with Actuator-Net and 0.15m height target
 
 
 @configclass
@@ -163,26 +156,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
             },
         )
 
-        # ── STAGE 2: Actuator gains — log-uniform ────────────────────────────
-        # Basis: hw_characterisation.json Bode data → τ ≈ 0.029 s at 5.5 Hz
-        # Log-uniform because gain *ratios* matter, not additive error.
-        # ±25% range accounts for: Bode sampling error, batch-to-batch servo
-        # variance, and uncharacterised voltage-dependent behavior (test4).
-        # Range: stiffness [2.25, 3.75], damping [0.60, 1.00]
-        actuator_gains: EventTerm = EventTerm(
-            func=mdp.randomize_actuator_gains,
-            mode="reset",
-            params={
-                "asset_cfg": SceneEntityCfg(
-                    "robot", joint_names=[".*_(joint|thigh|calf)"]
-                ),
-                "stiffness_distribution_params": (0.75, 1.25),  # scale factor range
-                "damping_distribution_params": (0.75, 1.25),
-                "operation": "scale",
-                "distribution": "log_uniform",
-            },
-        )
-
+        # (Actuator gains randomization removed: handled by Actuator-Net)
         body_velocity_reset: EventTerm = EventTerm(
             func=mdp.reset_root_state_uniform,
             mode="reset",
@@ -209,7 +183,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
             },
         )
 
-        # ── STAGE 3a: Link mass ───────────────────────────────────────────────
+        # ── STAGE 2a: Link mass ───────────────────────────────────────────────
         # base_link mass distributed appropriately (fixed during URDF refinement).
         # base_mass range: 0.8 to 1.3 (Matches CASE 2025 paper)
         base_mass: EventTerm = EventTerm(
@@ -238,7 +212,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
             },
         )
 
-        # ── STAGE 3b: Push perturbations ─────────────────────────────────────
+        # ── STAGE 2b: Push perturbations ─────────────────────────────────────
         # Add only AFTER stable base locomotion is confirmed.
         push_robot: EventTerm = EventTerm(
             func=mdp.push_by_setting_velocity,
@@ -257,25 +231,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
             },
         )
 
-        # ── STAGE 4: Joint friction and armature ─────────────────────────────
-        # ⚠️  Do NOT randomize position_limits — the URDF RL curriculum bounds
-        # are incorrectly tagged as hardware limits. Fixing that is a blocker.
-        joint_friction: EventTerm = EventTerm(
-            func=mdp.randomize_joint_parameters,
-            mode="reset",
-            params={
-                "asset_cfg": SceneEntityCfg(
-                    "robot", joint_names=[".*_(joint|thigh|calf)"]
-                ),
-                # friction: nominal 0.05, randomize ±60% (0.02–0.08)
-                "friction_distribution_params": (0.02, 0.08),
-                # armature: nominal 0.01, randomize ±50% (0.005–0.015)
-                "armature_distribution_params": (0.005, 0.015),
-                "operation": "abs",
-                "distribution": "uniform",
-            },
-        )
-
+        # (Joint friction and armature randomization removed: handled by Actuator-Net)
     events: EventCfg = EventCfg()
 
     def __post_init__(self):
@@ -287,15 +243,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
         if DR_STAGE < 1:
             del self.events.ground_friction
             del self.events.body_velocity_reset
-
-        if DR_STAGE < 2:
-            del self.events.actuator_gains
             del self.events.joint_pos_init
 
-        if DR_STAGE < 3:
+        if DR_STAGE < 2:
             del self.events.base_mass
             del self.events.leg_mass
             del self.events.push_robot
 
-        if DR_STAGE < 4:
-            del self.events.joint_friction
