@@ -18,12 +18,21 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     # 24 steps × 4096 envs = 98,304 transitions per iteration.
     # At ~30 Hz policy rate, 24 steps = 0.8 s of experience per env per iter.
     num_steps_per_env = 24
-    max_iterations = (
-        4000  # Must match RospugEnvCfg.max_iterations (GPO β_t schedule uses T)
-    )
+    max_iterations = 10800  # Full training budget (Runs 24/25 used this)
     save_interval = 100
     experiment_name = "rospug_cpg_rl"
-    empirical_normalization = False  # Use obs_normalization in actor instead
+    empirical_normalization = False  # Use obs_normalization in actor/critic instead
+
+    # ── Observation routing (asymmetric actor/critic) ─────────────────────────
+    # actor  → sees only "policy" (53-dim, hardware-available)
+    # critic → sees "policy" + "privileged" (53 + 20 = 73-dim, sim-only)
+    # The "privileged" key is populated in _get_observations() in rospug_env.py.
+    # At deployment, only the actor is queried — the critic and privileged data
+    # are discarded after training.
+    obs_groups = {
+        "actor": ["policy"],
+        "critic": ["policy", "privileged"],
+    }
 
     # ── Actor (policy) network ────────────────────────────────────────────────
     # Input:  53-dim observation (vel_cmd + IMU + joints + CPG phases)
@@ -46,8 +55,11 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     )
 
     # ── Critic (value) network ────────────────────────────────────────────────
-    # Slightly larger than actor to give a more accurate value baseline,
-    # which reduces variance in the policy gradient estimate.
+    # ASYMMETRIC: critic receives 73-dim input (53 actor obs + 20 privileged sim-only).
+    # Privileged dims: true_lin_vel(3) + true_height(1) + applied_torque(12) + foot_contact(4)
+    # NOTE: hidden_dims currently identical to actor — first layer will be implicitly
+    # wider due to 73-dim input vs 53-dim actor input.
+    # TODO: Increase to [512, 256, 128] once privileged obs are confirmed wired correctly.
     critic = RslRlMLPModelCfg(
         hidden_dims=[256, 128, 64],
         activation="elu",
@@ -58,16 +70,16 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     algorithm = RslRlPpoAlgorithmCfg(
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
-        clip_param=0.1,  # Reduced to 0.1 for lock-in fine-tuning to prevent forgetting
-        entropy_coef=0.007,  # Slightly reduced to guide action_std decay.
-        # (Was 0.005 to stop exploration drift during DR,
+        # Fresh training config. For fine-tuning from a checkpoint, use:
+        #   clip_param=0.1, learning_rate=5e-5, entropy_coef=0.007, schedule="fixed"
+        clip_param=0.2,       # Standard PPO clip for fresh training
+        entropy_coef=0.015,   # Full exploration from scratch
         num_learning_epochs=5,
-        num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
-        learning_rate=5.0e-5,  # Drastically lowered for Stage 2 lock-in fine-tuning
-        # locomotion with a shaped torque penalty
-        schedule="fixed",
-        gamma=0.99,  # Discount: horizon ~100 steps at 30 Hz = 3.3s
-        lam=0.95,  # GAE lambda: standard for locomotion tasks
-        desired_kl=0.01,  # Restored to standard 0.01 to allow the policy
+        num_mini_batches=4,   # 98304 / 4 = 24576 samples per mini-batch
+        learning_rate=3.0e-4, # Standard for fresh training; adaptive schedule will reduce
+        schedule="adaptive",  # Adaptive KL: reduces LR if policy updates too large
+        gamma=0.99,           # Discount: horizon ~100 steps at 30 Hz = 3.3s
+        lam=0.95,             # GAE lambda: standard for locomotion tasks
+        desired_kl=0.01,      # Target KL for adaptive schedule
         max_grad_norm=1.0,
     )

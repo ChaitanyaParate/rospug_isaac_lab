@@ -145,6 +145,17 @@ class RospugEnv(DirectRLEnv):
         else:
             beta_t = beta_min + (beta_max - beta_min) * f_t
 
+        # DIAGNOSTIC — prints every 100 RSL-RL iterations to verify beta schedule.
+        # Remove once confirmed: expect beta_t≈0.30 at iter 100, ≈0.98 at iter 500.
+        iters_per_diag = int(self.num_envs * self.cfg.num_steps_per_env * 100)
+        if self.num_envs >= 100 and self.common_step_counter % iters_per_diag == 0:
+            print(
+                f"[GPO] step={self.common_step_counter:,} "
+                f"| approx_iter={t:.1f}/{T:.0f} "
+                f"| f_t={f_t:.4f} "
+                f"| beta_t={beta_t:.4f}"
+            )
+
         # Smooth bounded transformation (differentiable, saturates at ±beta_t)
         gpo_actions = beta_t * torch.tanh(self.actions / beta_t)
 
@@ -295,7 +306,44 @@ class RospugEnv(DirectRLEnv):
             ),
             dim=-1,
         )
-        observations = {"policy": obs}
+
+        # ── Privileged critic observations (sim-only, 20-dim) ──────────────────
+        # These are concatenated with actor obs by RSL-RL to form the critic's 73-dim input.
+        # At deployment, only obs["policy"] is queried by the actor — this block is unused.
+        true_lin_vel = to_tensor(self.robot.data.root_lin_vel_b)       # 3 — no noise
+        true_height  = to_tensor(self.robot.data.root_pos_w)[:, 2:3]  # 1 — true Z
+
+        # Applied joint torque: use Isaac Lab's applied_torque if available.
+        # Falls back to KP × (target − pos) if the field doesn’t exist on this
+        # version of Isaac Lab. The fallback is a reasonable demand-torque proxy.
+        try:
+            applied_torque = to_tensor(self.robot.data.applied_torque)  # 12
+        except AttributeError:
+            _KP = 20.0
+            applied_torque = _KP * (
+                to_tensor(self.robot.data.default_joint_pos)
+                - to_tensor(self.robot.data.joint_pos)
+            )
+
+        # Foot contact proxy: use calf body Z-velocity magnitude as a 0–1 proxy.
+        # ~0 when foot is planted (low velocity), positive during swing.
+        foot_contact_proxy = (
+            to_tensor(self.robot.data.body_lin_vel_w)[:, self.calf_body_indices, 2]
+            .abs()
+            .clamp(0.0, 1.0)
+        )  # shape [N, 4]
+
+        privileged_obs = torch.cat(
+            (
+                true_lin_vel,       # 3
+                true_height,        # 1
+                applied_torque,     # 12
+                foot_contact_proxy, # 4
+            ),
+            dim=-1,
+        )  # [N, 20]
+
+        observations = {"policy": obs, "privileged": privileged_obs}
         return observations
 
     def _get_rewards(self) -> torch.Tensor:
