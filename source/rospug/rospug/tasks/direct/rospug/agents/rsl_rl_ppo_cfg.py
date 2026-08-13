@@ -5,7 +5,11 @@
 
 from isaaclab.utils.configclass import configclass
 
-from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
+from isaaclab_rl.rsl_rl import (
+    RslRlMLPModelCfg,
+    RslRlOnPolicyRunnerCfg,
+    RslRlPpoAlgorithmCfg,
+)
 
 
 @configclass
@@ -14,9 +18,11 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     # 24 steps × 4096 envs = 98,304 transitions per iteration.
     # At ~30 Hz policy rate, 24 steps = 0.8 s of experience per env per iter.
     num_steps_per_env = 24
-    max_iterations    = 4000     # Must match RospugEnvCfg.max_iterations (GPO β_t schedule uses T)
-    save_interval     = 100
-    experiment_name   = "rospug_cpg_rl"
+    max_iterations = (
+        4000  # Must match RospugEnvCfg.max_iterations (GPO β_t schedule uses T)
+    )
+    save_interval = 100
+    experiment_name = "rospug_cpg_rl"
     empirical_normalization = False  # Use obs_normalization in actor instead
 
     # ── Actor (policy) network ────────────────────────────────────────────────
@@ -50,20 +56,18 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
 
     # ── PPO algorithm ─────────────────────────────────────────────────────────
     algorithm = RslRlPpoAlgorithmCfg(
-        value_loss_coef    = 1.0,
-        use_clipped_value_loss = True,
-        clip_param         = 0.2,       # Standard PPO clip; reduce to 0.1 if unstable
-        entropy_coef       = 0.015,     # Restored to 0.015 for fresh training.
-                                        # (Was 0.005 to stop exploration drift during DR,
-                                        # but we need exploration bandwidth to learn standing).
-        num_learning_epochs  = 5,
-        num_mini_batches     = 4,       # 98304 / 4 = 24576 samples per mini-batch
-        learning_rate        = 3.0e-4,  # Lower than 1e-3 default; more stable for
-                                        # locomotion with a shaped torque penalty
-        schedule             = "adaptive",
-        gamma                = 0.99,    # Discount: horizon ~100 steps at 30 Hz = 3.3s
-        lam                  = 0.95,    # GAE lambda: standard for locomotion tasks
-        desired_kl           = 0.01,   # Restored to standard 0.01 to allow the policy 
-                                       # mean to shift during initial learning.
-        max_grad_norm        = 1.0,
+        value_loss_coef=1.0,
+        use_clipped_value_loss=True,
+        clip_param=0.1,  # Reduced to 0.1 for lock-in fine-tuning to prevent forgetting
+        entropy_coef=0.007,  # Slightly reduced to guide action_std decay.
+        # (Was 0.005 to stop exploration drift during DR,
+        num_learning_epochs=5,
+        num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
+        learning_rate=5.0e-5,  # Drastically lowered for Stage 2 lock-in fine-tuning
+        # locomotion with a shaped torque penalty
+        schedule="fixed",
+        gamma=0.99,  # Discount: horizon ~100 steps at 30 Hz = 3.3s
+        lam=0.95,  # GAE lambda: standard for locomotion tasks
+        desired_kl=0.01,  # Restored to standard 0.01 to allow the policy
+        max_grad_norm=1.0,
     )

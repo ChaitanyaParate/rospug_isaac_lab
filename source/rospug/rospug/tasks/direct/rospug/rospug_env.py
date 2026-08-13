@@ -364,9 +364,9 @@ class RospugEnv(DirectRLEnv):
             cmd = self.velocity_command[0]
             lin_vel = to_tensor(self.robot.data.root_lin_vel_b)[0]
             ang_vel = to_tensor(self.robot.data.root_ang_vel_b)[0]
-            base_h  = to_tensor(self.robot.data.root_pos_w)[0, 2].item()
-            grav    = to_tensor(self.robot.data.projected_gravity_b)[0]
-            roll_est  = float(grav[1].item())   # gx ≈ sin(pitch), gy ≈ -sin(roll)
+            base_h = to_tensor(self.robot.data.root_pos_w)[0, 2].item()
+            grav = to_tensor(self.robot.data.projected_gravity_b)[0]
+            roll_est = float(grav[1].item())  # gx ≈ sin(pitch), gy ≈ -sin(roll)
             pitch_est = float(-grav[0].item())
             print(
                 f"[VEL]  step={self.common_step_counter:5d} | "
@@ -453,11 +453,15 @@ class RospugEnv(DirectRLEnv):
                 frac_over_046 = (wz_straight > 0.462).float().mean().item()
 
                 step = self.common_step_counter
-                phase = "EARLY" if step < 5_000 else ("MID" if step < 50_000 else "LATE")
+                phase = (
+                    "EARLY" if step < 5_000 else ("MID" if step < 50_000 else "LATE")
+                )
 
                 verdict = "SAFE"
                 if frac_over_060 > 0.10:
-                    verdict = "INSUFFICIENT — replace drift coeff with saturating kernel"
+                    verdict = (
+                        "INSUFFICIENT — replace drift coeff with saturating kernel"
+                    )
                 elif frac_over_060 > 0.05:
                     verdict = "AMBIGUOUS — widen sample window before deciding"
 
@@ -469,7 +473,6 @@ class RospugEnv(DirectRLEnv):
                     f"| frac>0.462={frac_over_046:.3f} (legacy sanity)"
                 )
         # ───────────────────────────────────────────────────────────────────────
-
 
         time_out = self.episode_length_buf >= self.max_episode_length - 1
 
@@ -635,7 +638,9 @@ def compute_rewards(
     # Max penalty bounds at rew_scale_yaw_drift.
     is_straight = torch.abs(velocity_command[:, 2]) < 0.01
     rew_yaw_drift = (
-        rew_scale_yaw_drift * (1.0 - torch.exp(-torch.square(root_ang_vel_b[:, 2]) / 0.18)) * is_straight
+        rew_scale_yaw_drift
+        * (1.0 - torch.exp(-torch.square(root_ang_vel_b[:, 2]) / 0.18))
+        * is_straight
     )
 
     # Action rate penalty (smoothness)

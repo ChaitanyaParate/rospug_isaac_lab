@@ -5,8 +5,8 @@
 
 from rospug.robots.rospug import ROSPUG_CONFIG
 
-from isaaclab.assets import ArticulationCfg
-from isaaclab.envs import DirectRLEnvCfg
+from isaaclab.assets import ArticulationCfg, AssetBaseCfg
+from isaaclab.envs import DirectRLEnvCfg, ViewerCfg
 from isaaclab.managers import EventTermCfg as EventTerm, SceneEntityCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
@@ -31,7 +31,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 0→1: Policy converges (reward plateau, stable gait)
 #   Stage 1→2: Friction DR doesn't destabilize
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 0  # Stage 0: Fresh start with Actuator-Net and 0.15m height target
+DR_STAGE: int = 0  # Stage 0: Perfect deterministic environment
 
 
 @configclass
@@ -62,6 +62,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
 
     robot_cfg: ArticulationCfg = ROSPUG_CONFIG.replace(
         prim_path="/World/envs/env_.*/Robot",
+    )
+
+    # viewer — positions the camera at a useful angle to watch the robot walk
+    viewer: ViewerCfg = ViewerCfg(
+        eye=(2.0, 2.0, 1.0),      # camera position (x, y, z) in world frame
+        lookat=(0.0, 0.0, 0.15),  # look-at target: robot CoM height ~0.15m
     )
 
     # scene
@@ -95,14 +101,14 @@ class RospugEnvCfg(DirectRLEnvCfg):
     rew_scale_alive = 0.1  # Decreased alive bonus
     rew_scale_terminated = -200.0  # Massive penalty for falling or collapsing
     rew_scale_base_height = 4.0  # exp-kernel with sigma=0.004 (see rospug_env.py).
-       # Gradient at 0.095m: 47% of max. Gradient at 0.14m: 97.5% of max.
-       # Wide enough to provide signal across the full [0.09, 0.15]m range without
-       # a dead zone. Reverted from asymmetric penalty (pure penalty always negative
-       # — shifts baseline without giving a clear "stand up first" signal).
+    # Gradient at 0.095m: 47% of max. Gradient at 0.14m: 97.5% of max.
+    # Wide enough to provide signal across the full [0.09, 0.15]m range without
+    # a dead zone. Reverted from asymmetric penalty (pure penalty always negative
+    # — shifts baseline without giving a clear "stand up first" signal).
     rew_scale_base_orientation = -1.0  # Reduced from -4.0. At tilt_gy=0.38: -4.0 gave
-       # -0.578/step (140 pts/episode) — nearly equal to the velocity tracking reward,
-       # violating the rule that regularization terms should be 10-100x SMALLER than
-       # task terms. At -1.0: -0.144/step, ~3% of vel reward — correct proportion.
+    # -0.578/step (140 pts/episode) — nearly equal to the velocity tracking reward,
+    # violating the rule that regularization terms should be 10-100x SMALLER than
+    # task terms. At -1.0: -0.144/step, ~3% of vel reward — correct proportion.
     rew_scale_joint_deviation = (
         -0.5
     )  # Penalty for large excursions from nominal joint pos
@@ -126,13 +132,13 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # rew_scale_calf_torque: L2 on calf PD demand (kp*(target-pos)), scaled
     #   strongly to prevent stiff calf hyperextension on hard landings.
     rew_scale_torque = -0.0005  # Normalized against HTS-30HS stall torque (2.94 N·m):
-       # k_τ = 0.0005 / (2.94)² = 5.79e-5 per (N·m)². Matches CASE 2025 actual value.
-       # Keep fixed across DR stages and frequency ablations — only the effective
-       # torque magnitude changes, not this coefficient.
-    rew_scale_calf_torque = 0.0   # REMOVED: structural contradiction with CALF_AMP=0.90.
-       # Calf MUST produce high PD demand during swing by design (kp*(target-pos) is large
-       # when theta folds at 0.90 rad). Penalizing this fights our own CPG design.
-       # Hyperextension protection is already covered by: rew_knee_collision + URDF limits.
+    # k_τ = 0.0005 / (2.94)² = 5.79e-5 per (N·m)². Matches CASE 2025 actual value.
+    # Keep fixed across DR stages and frequency ablations — only the effective
+    # torque magnitude changes, not this coefficient.
+    rew_scale_calf_torque = 0.0  # REMOVED: structural contradiction with CALF_AMP=0.90.
+    # Calf MUST produce high PD demand during swing by design (kp*(target-pos) is large
+    # when theta folds at 0.90 rad). Penalizing this fights our own CPG design.
+    # Hyperextension protection is already covered by: rew_knee_collision + URDF limits.
 
     # ── Domain Randomization ───────────────────────────────────────────────────
     # All terms are defined here. The DR_STAGE gate in __post_init__ below
@@ -150,8 +156,8 @@ class RospugEnvCfg(DirectRLEnvCfg):
             params={
                 "asset_cfg": SceneEntityCfg("robot"),
                 "num_buckets": 64,
-                "static_friction_range": (0.4, 1.1),
-                "dynamic_friction_range": (0.4, 1.1),
+                "static_friction_range": (0.7, 1.1),
+                "dynamic_friction_range": (0.7, 1.1),
                 "restitution_range": (0.0, 0.0),
             },
         )
@@ -164,8 +170,8 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 "asset_cfg": SceneEntityCfg("robot"),
                 "pose_range": {"x": (-0.0, 0.0), "y": (-0.0, 0.0)},
                 "velocity_range": {
-                    "x": (-0.25, 0.25),
-                    "y": (-0.25, 0.25),
+                    "x": (-0.10, 0.10),
+                    "y": (-0.10, 0.10),
                     "z": (-0.05, 0.05),
                 },
             },
@@ -183,7 +189,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
             },
         )
 
-        # ── STAGE 2a: Link mass ───────────────────────────────────────────────
+        # ── STAGE 2a: Link mass and CoM ───────────────────────────────────────
         # base_link mass distributed appropriately (fixed during URDF refinement).
         # base_mass range: 0.8 to 1.3 (Matches CASE 2025 paper)
         base_mass: EventTerm = EventTerm(
@@ -191,10 +197,27 @@ class RospugEnvCfg(DirectRLEnvCfg):
             mode="reset",
             params={
                 "asset_cfg": SceneEntityCfg("robot", body_names=["base_link"]),
-                "mass_distribution_params": (0.80, 1.30),  # Matches CASE 2025 paper
+                "mass_distribution_params": (
+                    0.98,
+                    1.05,
+                ),  # Severely reduced for micro-tuning
                 "operation": "scale",
                 "distribution": "uniform",
                 "recompute_inertia": True,
+            },
+        )
+
+        # Shift the Center of Mass by up to ±2cm in X/Y/Z
+        base_com: EventTerm = EventTerm(
+            func=mdp.randomize_rigid_body_com,
+            mode="reset",
+            params={
+                "asset_cfg": SceneEntityCfg("robot", body_names=["base_link"]),
+                "com_range": {
+                    "x": (-0.005, 0.005),
+                    "y": (-0.005, 0.005),
+                    "z": (-0.005, 0.005),
+                },
             },
         )
 
@@ -205,7 +228,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 "asset_cfg": SceneEntityCfg(
                     "robot", body_names=[".*(joint|thigh|calf)_Link.*"]
                 ),
-                "mass_distribution_params": (0.85, 1.15),  # ±15% scale
+                "mass_distribution_params": (
+                    0.98,
+                    1.05,
+                ),  # Severely reduced for micro-tuning
                 "operation": "scale",
                 "distribution": "uniform",
                 "recompute_inertia": True,
@@ -217,21 +243,22 @@ class RospugEnvCfg(DirectRLEnvCfg):
         push_robot: EventTerm = EventTerm(
             func=mdp.push_by_setting_velocity,
             mode="interval",
-            interval_range_s=(10.0, 15.0),
+            interval_range_s=(12.0, 18.0),  # Less frequent
             params={
                 "asset_cfg": SceneEntityCfg("robot"),
                 "velocity_range": {
-                    "x": (-0.15, 0.15),
-                    "y": (-0.15, 0.15),
+                    "x": (0.0, 0.0),
+                    "y": (0.0, 0.0),
                     "z": (0.0, 0.0),
-                    "roll": (-0.05, 0.05),
-                    "pitch": (-0.05, 0.05),
-                    "yaw": (-0.1, 0.1),
+                    "roll": (0.0, 0.0),
+                    "pitch": (0.0, 0.0),
+                    "yaw": (0.0, 0.0),
                 },
             },
         )
 
         # (Joint friction and armature randomization removed: handled by Actuator-Net)
+
     events: EventCfg = EventCfg()
 
     def __post_init__(self):
@@ -247,6 +274,6 @@ class RospugEnvCfg(DirectRLEnvCfg):
 
         if DR_STAGE < 2:
             del self.events.base_mass
+            del self.events.base_com
             del self.events.leg_mass
             del self.events.push_robot
-

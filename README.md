@@ -578,7 +578,55 @@ where each term $r_k$ is defined as:
   1. Reverted target height back to `0.15m` (its actual, physical, bent-knee walking height).
   2. **Kernel tightened** from `0.005` to `0.0015`. Now crouching at 0.09m yields just **9%** reward, while standing at 0.14m yields **93%**.
   3. **Fresh Start:** We cannot un-train millions of steps of crouching. Set `DR_STAGE = 0`, reset `entropy_coef = 0.015` and `desired_kl = 0.01`. Starting from scratch.
-- **Status:** 🔄 Active. Reward at iter 219 is 5143, climbing rapidly.
+- **Status:** ✅ Done. Reward stabilized around ~6200.
+
+**Run 23 (Actuator-Net + CoM Shift & Fine-tuning Overhaul):**
+
+- **What changed (Phase A — Actuator-Net Integration):**
+  1. Replaced `ImplicitActuatorCfg` with `ActuatorNetMLPCfg` in `rospug.py`, linking a TorchScript MLP trained on actual Jetson Nano hardware telemetry (q_err, q_dot → torque).
+  2. Restructured DR Stages: Removed `actuator_gains` and `joint_friction` DR entirely, as the Actuator-Net natively models servo lag, friction, and backlash.
+  3. Replaced yaw quadratic penalty with a saturating exponential kernel to prevent divergence.
+- **What changed (Phase B — Center of Mass & Pushes):**
+  1. Bumped to `DR_STAGE = 2` and introduced Center of Mass (`base_com`) randomization. Initially set to `±3cm` in X/Y.
+  2. **Result (The 649k Collapse):** At Iteration 3371, Value Loss exploded to 649,725 and Action Std spiked to 0.90. A 3cm CoM shift on a Jetson Nano-sized footprint was physically unrecoverable under pushes.
+  3. **The Fix:** Reduced CoM shift to `±2cm`, bounded mass scaling to `(0.90, 1.30)`, and reduced push magnitude. Resumed from `model_3300.pt`.
+- **Result (Phase B):** Stable convergence! Reward hovered ~2900, episode length ~380, and Action Std stabilized at 0.62.
+- **What changed (Phase C — The Dither Realization):**
+  1. Evaluated `model_4000.pt` in `play.py` with `DR_STAGE = 0`.
+  2. **Result:** The robot instantly pitched backward, spun out of control, and terminated in <2 seconds.
+  3. **Root Cause:** The policy was relying on the heavy exploration noise (`action_std = 0.62`) and slippery floors from Stage 2 training to balance. When `play.py` forced deterministic actions (no noise) on a high-friction floor, it locked up.
+  4. **The Fix:** Set `DR_STAGE = 2` but **zeroed out pushes** and drastically reduced friction/mass ranges to force the policy to gracefully lower its `action_std` and learn a deterministic gait without falling.
+
+**Run 24 (The Entropy Fine-Tuning & The "Golden Checkpoint"):**
+
+- **What changed:** Resumed from `model_4000.pt` with a drastically gentler environment: `DR_STAGE = 1` (friction only), pushes zeroed out, mass scaling `0.98–1.05`, and CoM shift `±5mm`. To force the policy to drop its exploration noise, `entropy_coef` was reduced from `0.015` to `0.0125` and `desired_kl` to `0.01`.
+- **Result (The Sim-to-Real Entropy Tightrope):**
+  - **Iter 6100–6300 (Learning):** `action_std` decaying. In deterministic evaluation (`DR_STAGE=0`), the policy was still unstable, spinning (`yaw_rate > 1.8 rad/s`), and falling backward within 50-80 steps.
+  - **Iter 6400–6500 (The Golden Zone):** `action_std` converged to `0.32`. In deterministic evaluation, survival jumped to 140+ steps, velocity tracking stabilized at `+0.40 m/s` (against a `0.60 m/s` command), and all 4 feet maintained a perfect `3–6cm` clearance. The deterministic mean was fully viable.
+  - **Iter 6800–7100+ (Collapse & Overfit):** The `action_std` was crushed too far. The policy overfit, becoming brittle. It reverted to the crouching/spinning local minimum, immediately falling backward (`ep_len ~ 20`).
+- **Checkpoint (Final Deployment Candidate):** `2026-08-13_10-48-28/model_6500.pt` ⭐ **The ultimate Jetson Nano deployment model.**
+
+**Run 25 (The "Lock-in" Fine-tuning Phase):**
+
+- **What changed:** To safely introduce the mass/CoM/push perturbations of Stage 2 to `model_6500.pt` without triggering the entropy collapse seen in Run 24, we shifted the PPO optimizer to a strict "lock-in" mode:
+  1. `schedule = "fixed"` (Stopped adaptive KL from drastically mutating the distribution).
+  2. `learning_rate = 5.0e-5` (Drastically lowered to allow gentle adaptation without forgetting).
+  3. `clip_param = 0.1` (Halved from 0.2 to tightly bound the policy updates).
+  4. `entropy_coef = 0.015` (Restored to create a hard floor, stopping `action_std` from decaying below ~0.30).
+- **Goal:** Allow the policy to learn how to recover from microscopic mass shifts and pushes without sacrificing the perfect deterministic +0.40 m/s walking gait learned in Run 24.
+
+**ONNX Export & Final Validation (2026-08-13):**
+
+- **Policy exported automatically** by `play.py` using `runner.export_policy_to_onnx()` (rsl-rl ≥ 4.0.0).
+- **Export location:** `logs/rsl_rl/rospug_cpg_rl/2026-08-13_10-48-28/exported/`
+  - `policy.onnx` — ONNX model graph (14 KB)
+  - `policy.onnx.data` — External weight tensor (217 KB)
+  - `policy.pt` — TorchScript JIT backup (233 KB)
+- **Final Validation (num_envs=1, DR_STAGE=0):** Robot survived the **full 300-step eval window** (10 seconds at 30 Hz) without a single termination event. Key metrics:
+  - `act_vx`: Sustained ~+0.35 m/s (vs. +0.60 m/s command — expected undershoot given single leg constraint).
+  - `yaw_rate`: Near-zero baseline (`-0.012 rad/s` at step 120), with occasional transient excursions self-correcting within 2–3 steps.
+  - Foot clearance: All 4 feet maintained 3–8 cm geometric swing clearance throughout.
+- **Status:** ✅ **Policy is deployment-ready. Copy `policy.onnx` to Jetson Nano and wire into `pug_rl_node.py`.**
 
 ---
 
@@ -597,13 +645,24 @@ Based on insights from the IEEE CASE 2025 paper and the shuffling behavior obser
 
 Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance only after the policy demonstrates stable locomotion at the current stage.
 
-| Stage | What's Randomized                              | Status                                                   | Checkpoint                                    |
-| ----- | ---------------------------------------------- | -------------------------------------------------------- | --------------------------------------------- |
-| 0     | Nothing (flat ground, fixed gains)             | ✅ **Done (Run 16)** / 🔄 **Run 22 (Active)**            | `2026-08-10_11-38-48` / `2026-08-11_11-37-12` |
-| 1     | Ground friction (0.4–1.1) + body vel reset     | ✅ **Done (Run 17)** / ⏳ **Pending Run 22**             | —                                             |
-| 2     | Actuator gains ±25% (log-uniform)              | ✅ **Done (Run 18)** / ⏳ **Pending Run 22**             | `2026-08-10_12-24-55/model_900.pt` (Run 18)   |
-| 3     | Link mass (0.8–1.3 scale) + push perturbations | ✅ **Done (Run 19b)** / ⏳ **Pending Run 22**            | `2026-08-10_14-34-06/model_1500.pt` (Run 19b) |
-| 4     | Joint friction (0.02–0.08) + armature          | ✅ **Done (Run 20 - crouching)** / ⏳ **Pending Run 22** | `2026-08-10_15-28-18/model_2000.pt` (Run 20)  |
+| Stage | What's Randomized                              | Status                                         | Checkpoint                                               |
+| ----- | ---------------------------------------------- | ---------------------------------------------- | -------------------------------------------------------- |
+| 0     | Nothing (flat ground, fixed gains)             | ✅ **Done** (Runs 16, 22, 24)                  | `2026-08-13_10-48-28/model_6500.pt` ⭐ (final)          |
+| 1     | Ground friction (0.7–1.1) + body vel reset     | ✅ **Done** (Run 24 fine-tuning environment)   | Same checkpoint — trained under Stage 1                  |
+| 2     | Link mass (0.98–1.05) + CoM shift (±5mm)       | ⚠️ **Dither trap** — policy relies on noise   | `2026-08-13_12-28-09/model_7000.pt` (noisy but survived) |
+| 2+    | Pushes + full mass range (0.8–1.3)             | ❌ Not attempted — Stage 1 result is sufficient | —                                                        |
+
+### Historical DR Stage Progression (Runs 1–22, pre-Actuator-Net)
+
+> **Note:** The stage numbering below refers to the *original* 5-stage DR plan used before the Actuator-Net integration. After Run 22, the DR pipeline was restructured (actuator gain and joint friction stages removed, as the Actuator-Net now handles those). The table above reflects the new 3-stage plan.
+
+| Stage | What's Randomized (Old Plan)                   | Status                                          | Historical Checkpoint                         |
+| ----- | ---------------------------------------------- | ----------------------------------------------- | --------------------------------------------- |
+| 0     | Nothing (flat ground, fixed gains)             | ✅ Done (Run 16)                                | `2026-08-10_11-38-48`                         |
+| 1     | Ground friction (0.4–1.1) + body vel reset     | ✅ Done (Run 17)                                | —                                             |
+| 2     | Actuator gains ±25% (log-uniform)              | ✅ Done (Run 18) — **removed in Actuator-Net era** | `2026-08-10_12-24-55/model_900.pt`         |
+| 3     | Link mass (0.8–1.3 scale) + push perturbations | ✅ Done (Run 19b)                               | `2026-08-10_14-34-06/model_1500.pt`           |
+| 4     | Joint friction (0.02–0.08) + armature          | ✅ Done (Run 20) — **crouching collapse**        | `2026-08-10_15-28-18/model_2000.pt`           |
 
 ---
 
@@ -637,8 +696,8 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | DR Stage 4: Joint friction + armature                                | ✅ Done (Run 20) / ⏳ Pending (Run 22)  |
 | **Base height kinematic fix + kernel tightening**                    | ✅ Done (Run 22)                        |
 | Actuator-Net (data-driven motor model)                               | ✅ Done                                 |
-| ONNX policy export                                                   | 🔲 Planned                              |
-| Hardware deployment (Jetson Nano)                                    | 🔲 Planned                              |
+| ONNX policy export                                                   | ✅ Done (`2026-08-13_10-48-28/exported/policy.onnx`) |
+| Hardware deployment (Jetson Nano)                                    | ⏳ In Progress — copy `policy.onnx` to Jetson Nano  |
 
 ---
 

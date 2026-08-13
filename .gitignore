@@ -94,3 +94,4 @@ __pycache__
 TRAINING_PLAN.md
 *.pdf
 *.docx
+*.pt
