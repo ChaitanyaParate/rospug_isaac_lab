@@ -630,6 +630,57 @@ where each term $r_k$ is defined as:
 
 ---
 
+## Run 26 (Privileged Asymmetric Critic — In Progress, 2026-08-13)
+
+**Motivation (from external architecture audit):**
+
+An independent review of the training configuration identified four concrete problems:
+
+1. **Symmetric critic (false comment):** The critic had identical `hidden_dims=[256, 128, 64]` to the actor, but the code comment claimed it was "slightly larger". Both the false comment and the symmetric architecture were fixed.
+2. **`entropy_coef` comment direction error:** Comment said "slightly reduced" but `0.007 > 0.005` — that is an increase. The comment now accurately documents the full entropy history: `0.015 (fresh) → 0.005 (DR floor) → 0.007 (lock-in)`.
+3. **Fine-tuning config applied from iteration 0:** `clip_param=0.1` and `lr=5e-5` were labeled "lock-in fine-tuning" but were the only config, applied from iter 0 of every training run. Now clearly labeled with a `⚠️ FINE-TUNE CONFIG` warning; a separate comment documents the fresh-training values.
+4. **Privileged critic absent:** RSL-RL ≥ 4.0.0 natively supports asymmetric actor/critic via `obs_groups`. The framework was never using this feature, leaving the single most relevant architectural lever for the research question (actuator bandwidth + backlash breaking sim-to-real assumptions) untouched.
+
+**What changed:**
+
+- **`rospug_env_cfg.py`:** `state_space` raised from `0` to `20` to declare the 20-dim privileged obs block.
+- **`rospug_env.py` — `_get_observations()`:** Now returns `{"policy": obs[53], "privileged": privileged_obs[20]}`. Privileged dims:
+  - `true_lin_vel` (3) — noiseless ground-truth velocity, unavailable at deployment
+  - `true_height` (1) — ground-truth base Z, unavailable at deployment
+  - `applied_torque` (12) — actual joint torques (or KP×pos_err fallback)
+  - `foot_contact_proxy` (4) — calf body Z-velocity magnitude as contact proxy
+- **`rsl_rl_ppo_cfg.py` — `obs_groups`:** Adds:
+  ```python
+  obs_groups = {"actor": ["policy"], "critic": ["policy", "privileged"]}
+  ```
+  Actor sees 53-dim. Critic sees 73-dim concat. RSL-RL routes these automatically.
+- **`rsl_rl_ppo_cfg.py` — Fresh training hyperparameters restored:**
+  - `clip_param=0.2`, `lr=3e-4`, `entropy_coef=0.015`, `schedule=adaptive`, `max_iterations=10800`
+- **GPO beta diagnostic added** (`rospug_env.py`): Prints `[GPO] step | approx_iter | f_t | beta_t` every 100 iterations to confirm the Gompertz schedule is advancing correctly. Expected: `beta_t ≈ 0.30` at iter 100, `≈ 0.98` at iter 500.
+
+**Note:** Cannot resume from `model_6500.pt` — old critic weights are 53-dim, new critic expects 73-dim. This is a **fresh training run from scratch**, `DR_STAGE=0`.
+
+**Concurrent:** While Run 26 trains, `model_6500.pt`'s ONNX export is being deployed to the physical Jetson Nano for hardware validation. See Hardware Deployment section below.
+
+---
+
+## Hardware Deployment (2026-08-13)
+
+Deploying `policy.onnx` from `model_6500.pt` to the physical ROSpug while Run 26 trains in simulation.
+
+**Policy file:** `logs/rsl_rl/rospug_cpg_rl/2026-08-13_10-48-28/exported/policy.onnx`
+
+**Target:** Jetson Nano running `pug_rl_node.py` (in `rospug-cpg-rl` repo)
+
+**Key deployment checklist:**
+- [ ] Copy `policy.onnx` and `policy.onnx.data` to Jetson Nano
+- [ ] Confirm obs normalization stats are exported (RSL-RL embeds them in the ONNX graph)
+- [ ] Match inference frequency to 30 Hz (policy training rate)
+- [ ] Monitor for high-frequency servo oscillations — if present, increase action smoothing
+- [ ] Record hardware `act_vx` and compare to sim baseline of `~+0.35 m/s`
+
+---
+
 ## Run 12 Configuration (The Sim-to-Real Refinement)
 
 Based on insights from the IEEE CASE 2025 paper and the shuffling behavior observed in Run 11, the configuration for Run 12 introduces several crucial sim-to-real improvements:
@@ -696,8 +747,12 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | DR Stage 4: Joint friction + armature                                | ✅ Done (Run 20) / ⏳ Pending (Run 22)  |
 | **Base height kinematic fix + kernel tightening**                    | ✅ Done (Run 22)                        |
 | Actuator-Net (data-driven motor model)                               | ✅ Done                                 |
-| ONNX policy export                                                   | ✅ Done (`2026-08-13_10-48-28/exported/policy.onnx`) |
-| Hardware deployment (Jetson Nano)                                    | ⏳ In Progress — copy `policy.onnx` to Jetson Nano  |
+| ONNX policy export                                                          | ✅ Done (`2026-08-13_10-48-28/exported/policy.onnx`)               |
+| Hardware deployment (Jetson Nano, model_6500.pt)                            | 🔄 In Progress — deploying while Run 26 trains                    |
+| **Privileged asymmetric critic** (RSL-RL `obs_groups`)                      | ✅ Implemented (Run 26)                                            |
+| **Config honesty audit** (3 false comments fixed)                           | ✅ Done (2026-08-13)                                               |
+| **GPO beta diagnostic print**                                               | ✅ Added — verify at iter 100 and 500 of Run 26                   |
+| Run 26: Fresh training with privileged critic (DR Stage 0)                  | 🔄 In Progress                                                    |
 
 ---
 

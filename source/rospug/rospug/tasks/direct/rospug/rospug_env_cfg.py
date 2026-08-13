@@ -31,7 +31,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 0→1: Policy converges (reward plateau, stable gait)
 #   Stage 1→2: Friction DR doesn't destabilize
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 0  # Stage 0: Perfect deterministic environment
+DR_STAGE: int = 1  # Stage 1: Ground friction (0.7–1.1) + body velocity reset
 
 
 @configclass
@@ -43,9 +43,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # obs breakdown: vel_cmd(3) + lin_vel(3) + ang_vel(3) + grav(3)
     #              + joint_pos_err(12) + joint_vel(12) + prev_action(9)
     #              + cpg_sin(4) + cpg_cos(4)  = 53
+    # Privileged obs (sim-only, critic only): true_lin_vel(3) + true_height(1)
+    #              + applied_torque(12) + foot_contact(4)  = 20
     action_space = 9
-    observation_space = 53
-    state_space = 0
+    observation_space = 53   # actor obs — hardware-available only
+    state_space = 20         # privileged obs — sim-only, concatenated with actor obs for critic
 
     # simulation
     # NOTE: decimation=4 at dt=1/120 → policy runs at 30 Hz.
@@ -82,7 +84,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     action_scale = 0.5  # CPG delta scale [rad]
     max_roll_pitch = 0.349  # 20 deg (0.349 rad) - strict threshold to prevent wobbling
     max_iterations: int = (
-        4000  # Must match PPORunnerCfg.max_iterations; used by GPO beta_t schedule
+        10800  # Must match PPORunnerCfg.max_iterations; used by GPO beta_t schedule
     )
     num_steps_per_env: int = (
         24  # Must match PPORunnerCfg.num_steps_per_env; used by GPO beta_t schedule
