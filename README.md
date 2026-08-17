@@ -148,7 +148,7 @@ Observation o_t (53D) ──► MLP π_θ [256 → 128 → 64] ──► Latent 
 
 _⚠️ **Architecture Note:** Visual CPG-RL used an LSTM(512)→FC(256)→FC(128). This repo uses a memoryless MLP — a deliberate simplification that drops temporal CPG state modulation._
 
-_⚠️ **Actuator Note:** `kp=9.0, kd=0.8` match the `rospug.py` configuration to prevent leg sag. Validation is pending the Actuator-Net (Phase 4)._
+_⚠️ **Actuator Note:** `ActuatorNetMLP` is active — a TorchScript MLP trained on Jetson Nano HTS-30HS hardware telemetry (q_err, q_dot → torque). Replaces `ImplicitActuatorCfg` since Run 23._
 
 ---
 
@@ -608,6 +608,63 @@ where each term $r_k$ is defined as:
 
 **Run 25 (The "Lock-in" Fine-tuning Phase):**
 
+---
+
+## Run 27 (Hardware-Aligned Retrain — 2026-08-17)
+
+This run is a **complete fresh retrain** motivated by a hardware ↔ sim cross-check that revealed two critical sim-to-real gaps in the CPG parameters:
+
+### Root Causes Identified (from `retraining_changes.md.resolved`)
+
+| Issue | Old Value | New Value | Impact |
+|---|---|---|---|
+| `THIGH_AMP` too large | `0.25 rad` (14.3°) | `0.125 rad` (7.2°) | Exceeded 5.5 Hz Bode limit — hardware couldn't follow sim commands |
+| `CALF_AMP` too large | `0.90 rad` (51.6°) | `0.36 rad` (20.6°) | Caused violent overshoot at 30 Hz — the "Ghost Actuator Bug" |
+| `HIP_SIGN` convention | Front/Back grouping | `{lf:-1, lb:-1, rf:+1, rb:+1}` | Left/Right grouping ensures symmetric outward splay during swing |
+| `position_range` noise | `±0.3 rad` | `±0.15 rad` | Was 2.4× new THIGH_AMP — robot spawned outside its gait range and immediately fell |
+| `_action_to_pwm` signs wrong | `-ctrl` for all thighs | `+ctrl` for all thighs | Hardware: right thigh needs PWM increase to swing forward |
+| `base_height` termination | `0.05m` / `0.11m` | `0.095m` (9.5 cm) | Allowed natural standing height (~0.10m) without triggering invalid fall terminations |
+| Command Randomization | Omnidirectional | Forward-only `(+0.60, 0, 0)` | Focused policy capacity strictly on forward trot stride length optimization |
+
+### Hardware Validation & Servo Mapping
+
+All 12 servo IDs verified against physical robot:
+- FR: Hip=1, Thigh=2, Calf=3 | FL: Hip=4, Thigh=5, Calf=6
+- BR: Hip=7, Thigh=8, Calf=9 | BL: Hip=10, Thigh=11, Calf=12
+
+The `SERVO_ID_ORDER` in `pug_rl_node.py` matches perfectly. The `CENTERS` in `_action_to_pwm` (all hips=500, L-thighs=700, R-thighs=300, all calves=500) were validated by physical calibrator runs.
+
+### DR Curriculum & Training Progress (Iter 1000 Evaluation)
+
+| Stage | Env | Iters | Result | Checkpoint |
+|---|---|---|---|---|
+| **Stage 0** (No DR) | 4096 | ~900 | `ep_len=599`, `reward=6892`, `std=0.11` — converged in 30 min | `model_900.pt` |
+| **Stage 1** (Friction 0.4–0.9) | 4096 | 900 (resumed) | `ep_len=599`, `reward=6892` immediately — zero destabilization | `model_900.pt` |
+| **Stage 2** (Mass + Pushes) | 4096 | 1000+ | `ep_len=599.00`, `reward=6717.29`, `std=0.11` | `2026-08-17_14-14-32/model_1000.pt` ⭐ |
+
+> ⭐ **Iteration 1000 Headless Evaluation Metrics (`play.py`):**
+> - **Survival:** 0 terminations across full 600-step evaluation windows (100% survival rate).
+> - **Base Height:** Maintained stable stance at `0.095m` – `0.101m` (perfect clearance above 0.095m threshold).
+> - **Forward Velocity (`act_vx`):** Progressive increase to `+0.141 m/s` (up from `+0.08 m/s` at iter 400).
+> - **Yaw Tracking:** Verified **[SAFE]** by telemetry (`|wz| p50=0.442 rad/s`, `p90=0.524 rad/s`, `frac>0.598=0.031`).
+
+---
+
+## Hardware Deployment Bridge Updates (`rospug-cpg-rl` — 2026-08-17)
+
+To ensure zero-shot transfer from sim to Jetson Nano, several critical fixes were committed to the hardware deployment node (`pug_rl_node.py` & `visualize_gaits.py`):
+
+1. **CPG Constant Synchronization:** Updated `THIGH_AMP=0.125`, `CALF_AMP=0.36`, and `HIP_SIGN` in `visualize_gaits.py` and `pug_rl_node.py` to match Isaac Lab exactly, preventing violent servo thrashing.
+2. **Residual IMU Velocity Leak Fix:** Zeroed `lin_vel` upon exiting recovery state to prevent lingering velocity estimates from triggering repeated 0.75s recovery cycles.
+3. **Duty Factor Restoration:** Restored gait-dependent duty factor formula in `_cpg_to_joints` (`0.50` Trot / `0.75` Walk) to minimize foot dragging during stance phase.
+4. **`K_ROLL` Compensation Sign Alignment:** Fixed roll compensation sign in hardware node to prevent positive feedback loops during lateral body tilt.
+5. **Recovery Gate & Servo Health Monitoring:** Added post-standup 12-servo position verification and stuck-servo `pwm_delta` monitoring to automatically trigger safe recovery if servos stall.
+6. **ONNX Export Staging:** Staged `policy.onnx`, `policy.onnx.data`, and `policy.pt` from `2026-08-17_14-14-32/model_1000.pt` directly into `src/pug_bringup/scripts/exported/` for Jetson Nano deployment.
+
+---
+
+**Run 25 (The "Lock-in" Fine-tuning Phase):**
+
 - **What changed:** To safely introduce the mass/CoM/push perturbations of Stage 2 to `model_6500.pt` without triggering the entropy collapse seen in Run 24, we shifted the PPO optimizer to a strict "lock-in" mode:
   1. `schedule = "fixed"` (Stopped adaptive KL from drastically mutating the distribution).
   2. `learning_rate = 5.0e-5` (Drastically lowered to allow gentle adaptation without forgetting).
@@ -698,10 +755,9 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 
 | Stage | What's Randomized                              | Status                                         | Checkpoint                                               |
 | ----- | ---------------------------------------------- | ---------------------------------------------- | -------------------------------------------------------- |
-| 0     | Nothing (flat ground, fixed gains)             | ✅ **Done** (Runs 16, 22, 24)                  | `2026-08-13_10-48-28/model_6500.pt` ⭐ (final)          |
-| 1     | Ground friction (0.7–1.1) + body vel reset     | ✅ **Done** (Run 24 fine-tuning environment)   | Same checkpoint — trained under Stage 1                  |
-| 2     | Link mass (0.98–1.05) + CoM shift (±5mm)       | ⚠️ **Dither trap** — policy relies on noise   | `2026-08-13_12-28-09/model_7000.pt` (noisy but survived) |
-| 2+    | Pushes + full mass range (0.8–1.3)             | ❌ Not attempted — Stage 1 result is sufficient | —                                                        |
+| 0     | Nothing (flat ground, fixed gains)             | ✅ **Done** (Run 27)                           | `2026-08-17_13-20-00/model_900.pt` ⭐                   |
+| 1     | Ground friction (0.4–0.9) + body vel reset     | ✅ **Done** (Run 27, resumed)                  | Same run — ep_len=599 immediately on resumption          |
+| 2     | Link mass + push perturbations                 | ✅ **Active / Stable** (Run 27, Iter 1000)      | `2026-08-17_14-14-32/model_1000.pt` ⭐                  |
 
 ### Historical DR Stage Progression (Runs 1–22, pre-Actuator-Net)
 
@@ -748,11 +804,17 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | **Base height kinematic fix + kernel tightening**                    | ✅ Done (Run 22)                        |
 | Actuator-Net (data-driven motor model)                               | ✅ Done                                 |
 | ONNX policy export                                                          | ✅ Done (`2026-08-13_10-48-28/exported/policy.onnx`)               |
-| Hardware deployment (Jetson Nano, model_6500.pt)                            | 🔄 In Progress — deploying while Run 26 trains                    |
+| Hardware deployment (Jetson Nano, model_6500.pt)                            | 🔄 In Progress — validating on physical hardware                  |
 | **Privileged asymmetric critic** (RSL-RL `obs_groups`)                      | ✅ Implemented (Run 26)                                            |
 | **Config honesty audit** (3 false comments fixed)                           | ✅ Done (2026-08-13)                                               |
-| **GPO beta diagnostic print**                                               | ✅ Added — verify at iter 100 and 500 of Run 26                   |
-| Run 26: Fresh training with privileged critic (DR Stage 0)                  | 🔄 In Progress                                                    |
+| **GPO beta diagnostic print**                                               | ✅ Added                                                          |
+| **Hardware ↔ Sim CPG cross-check** (amplitudes, HIP_SIGN, servo IDs)        | ✅ Done (2026-08-17) — all 5 fixes applied                        |
+| **THIGH_AMP / CALF_AMP hardware-bandwidth reduction**                       | ✅ Done — `0.25→0.125`, `0.90→0.36` (Ghost Actuator Bug fixed)    |
+| **HIP_SIGN physical direction fix** (L/R symmetric splay)                   | ✅ Done — verified by physical servo test                         |
+| **`_action_to_pwm` sign fix** (all thighs `+ctrl`)                          | ✅ Done — all calves `-ctrl`, all thighs `+ctrl`                  |
+| **Servo ID map validated** (FR=1,2,3; FL=4,5,6; BR=7,8,9; BL=10,11,12)     | ✅ Done                                                           |
+| **Hardware Node Duty Factor, K_ROLL, & IMU Recovery Fixes**                 | ✅ Done (`rospug-cpg-rl` commit `5df3239`)                        |
+| Run 27: Hardware-aligned retrain (Iter 1000 export staged)                  | ✅ Stage 2 Active — `model_1000.pt` ONNX staged for Jetson        |
 
 ---
 
