@@ -73,7 +73,7 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         # Fresh training config. For fine-tuning from a checkpoint, use:
         #   clip_param=0.1, learning_rate=5e-5, entropy_coef=0.007, schedule="fixed"
         clip_param=0.2,       # Standard PPO clip for fresh training
-        entropy_coef=0.015,   # Full exploration from scratch
+        entropy_coef=0.015,   # Standard exploration from scratch
         num_learning_epochs=5,
         num_mini_batches=4,   # 98304 / 4 = 24576 samples per mini-batch
         learning_rate=3.0e-4, # Standard for fresh training; adaptive schedule will reduce

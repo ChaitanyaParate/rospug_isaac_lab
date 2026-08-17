@@ -17,18 +17,23 @@ class ActuatorDataset(Dataset):
         """
         with open(json_path, 'r') as f:
             data = json.load(f)
-            
-        q_des = np.array(data['q_des'])
-        q_act = np.array(data['q_act'])
-        dq_act = np.array(data['dq_act'])
-        
-        # Flatten across all 12 joints to create a massive batch of single-joint transitions
-        # Shape goes from (T, 12) -> (T * 12,)
-        q_des = q_des.flatten()
-        q_act = q_act.flatten()
+
+        # CRITICAL: q_act is offset-corrected in the JSON (neutral_offsets subtracted).
+        # q_des is stored in raw absolute space. We MUST subtract the same offsets from
+        # q_des so both arrays are in the same zero-referenced coordinate frame.
+        # Without this, q_err = q_des - q_act contains a systematic ~0.41 rad hip bias.
+        offsets = np.array(data['neutral_offsets'])  # (12,) — physical rest positions
+
+        q_des  = np.array(data['q_des']) - offsets   # (T, 12) — now offset-corrected
+        q_act  = np.array(data['q_act'])              # (T, 12) — already corrected
+        dq_act = np.array(data['dq_act'])             # (T, 12)
+
+        # Flatten: (T, 12) -> (T*12,) — treat every joint/timestep as independent sample
+        q_des  = q_des.flatten()
+        q_act  = q_act.flatten()
         dq_act = dq_act.flatten()
-        
-        # Input features: [q_err, q_dot]
+
+        # Input features: [q_err, dq_act]
         q_err = q_des - q_act
         
         self.X = np.stack((q_err, dq_act), axis=1)
@@ -75,10 +80,11 @@ class ActuatorNet(nn.Module):
 
 def train():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--data', type=str, default='/home/chaitanya/rospug-cpg-rl/actuator_data/actuator_dataset_merged_corrected.json')
-    parser.add_argument('--epochs', type=int, default=100)
-    parser.add_argument('--batch_size', type=int, default=256)
-    parser.add_argument('--lr', type=float, default=1e-3)
+    parser.add_argument('--data', type=str,
+        default='/home/chaitanya/rospug-cpg-rl/actuator_data/final_dataset/actuator_dataset.json')
+    parser.add_argument('--epochs', type=int, default=200)
+    parser.add_argument('--batch_size', type=int, default=512)
+    parser.add_argument('--lr', type=float, default=3e-4)
     parser.add_argument('--save_path', type=str, default='actuator_net.pt')
     args = parser.parse_args()
 

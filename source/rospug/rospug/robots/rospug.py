@@ -19,6 +19,9 @@ ROSPUG_CONFIG = ArticulationCfg(
     init_state=ArticulationCfg.InitialStateCfg(
         pos=(0.0, 0.0, 0.18),
         joint_pos={
+            # URDF ideal standing pose (0 = straight).
+            # Do NOT use hardware neutral_offsets here — those are servo horn misalignments
+            # specific to the physical robot. We apply those in pug_rl_node.py.
             ".*_calf": 0.0,
             "lf_thigh": -0.15,
             "rf_thigh": 0.15,
@@ -31,16 +34,16 @@ ROSPUG_CONFIG = ArticulationCfg(
         "leg_acts": ActuatorNetMLPCfg(
             joint_names_expr=[".*_(joint|thigh|calf)"],
             network_file="/home/chaitanya/rospug/actuator_net.pt",
-            armature=0.01,  # Rotor inertia (kg*m^2)
-            friction=0.05,  # Joint friction
-            pos_scale=1.0,
-            vel_scale=1.0,
+            pos_scale=1.0, 
+            vel_scale=1.0, 
             torque_scale=1.0,
-            effort_limit=2.94,
-            velocity_limit=20.0,
+            effort_limit=2.94, 
+            velocity_limit=20.0, 
             saturation_effort=2.94,
-            input_order="pos_vel",
+            input_order="pos_vel", 
             input_idx=[0],
+            armature=0.01, 
+            friction=0.05,
         )
     },
 )

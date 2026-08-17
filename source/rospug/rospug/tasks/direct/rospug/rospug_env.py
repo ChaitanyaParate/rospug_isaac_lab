@@ -310,8 +310,8 @@ class RospugEnv(DirectRLEnv):
         # ── Privileged critic observations (sim-only, 20-dim) ──────────────────
         # These are concatenated with actor obs by RSL-RL to form the critic's 73-dim input.
         # At deployment, only obs["policy"] is queried by the actor — this block is unused.
-        true_lin_vel = to_tensor(self.robot.data.root_lin_vel_b)       # 3 — no noise
-        true_height  = to_tensor(self.robot.data.root_pos_w)[:, 2:3]  # 1 — true Z
+        true_lin_vel = to_tensor(self.robot.data.root_lin_vel_b)  # 3 — no noise
+        true_height = to_tensor(self.robot.data.root_pos_w)[:, 2:3]  # 1 — true Z
 
         # Applied joint torque: use Isaac Lab's applied_torque if available.
         # Falls back to KP × (target − pos) if the field doesn’t exist on this
@@ -335,10 +335,10 @@ class RospugEnv(DirectRLEnv):
 
         privileged_obs = torch.cat(
             (
-                true_lin_vel,       # 3
-                true_height,        # 1
-                applied_torque,     # 12
-                foot_contact_proxy, # 4
+                true_lin_vel,  # 3
+                true_height,  # 1
+                applied_torque,  # 12
+                foot_contact_proxy,  # 4
             ),
             dim=-1,
         )  # [N, 20]
@@ -531,7 +531,9 @@ class RospugEnv(DirectRLEnv):
 
         # Terminate if base collapses to ground (robot is sitting/fallen — base Z < 7 cm)
         base_height = to_tensor(self.robot.data.root_pos_w)[:, 2]
-        collapsed = base_height < 0.07
+        collapsed = (
+            base_height < 0.09
+        )  # 8cm floor — robot natural standing is ~10cm, this only catches true collapses
 
         # Retrieve knee heights for termination check
         thigh_pos_w = to_tensor(self.robot.data.body_pos_w)[
@@ -599,12 +601,10 @@ class RospugEnv(DirectRLEnv):
         # policy receives a consistent, visible velocity goal to track.
         if self.num_envs >= 100:
             num_reset = len(env_ids)
-            vx = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 0.8)
-            vy = torch.zeros(num_reset, device=self.device).uniform_(-0.3, 0.3)
-            yaw = torch.zeros(num_reset, device=self.device).uniform_(-0.5, 0.5)
-            # Force 40% of the environments to have exactly 0.0 yaw command
-            # so the policy explicitly learns to walk straight without drifting.
-            yaw[torch.rand_like(yaw) < 0.4] = 0.0
+            # Train only for forward motion: vx ∈ [0.0, 0.8], vy = 0, yaw = 0
+            vx = torch.zeros(num_reset, device=self.device).uniform_(0.0, 0.8)
+            vy = torch.zeros(num_reset, device=self.device)
+            yaw = torch.zeros(num_reset, device=self.device)
 
             self.velocity_command[env_ids] = torch.stack([vx, vy, yaw], dim=1)
         # else: keep self.velocity_command as set from cfg (default: [1.0, 0.0, 0.0])

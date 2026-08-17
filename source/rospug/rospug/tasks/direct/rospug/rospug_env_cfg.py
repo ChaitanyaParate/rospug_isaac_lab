@@ -31,7 +31,9 @@ import isaaclab.envs.mdp as mdp
 #   Stage 0→1: Policy converges (reward plateau, stable gait)
 #   Stage 1→2: Friction DR doesn't destabilize
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 1  # Stage 1: Ground friction (0.7–1.1) + body velocity reset
+DR_STAGE: int = (
+    2  # Stage 0: Fresh retrain with hardware-bandwidth amplitudes (THIGH_AMP=0.125, CALF_AMP=0.36)
+)
 
 
 @configclass
@@ -46,8 +48,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Privileged obs (sim-only, critic only): true_lin_vel(3) + true_height(1)
     #              + applied_torque(12) + foot_contact(4)  = 20
     action_space = 9
-    observation_space = 53   # actor obs — hardware-available only
-    state_space = 20         # privileged obs — sim-only, concatenated with actor obs for critic
+    observation_space = 53  # actor obs — hardware-available only
+    state_space = (
+        20  # privileged obs — sim-only, concatenated with actor obs for critic
+    )
 
     # simulation
     # NOTE: decimation=4 at dt=1/120 → policy runs at 30 Hz.
@@ -68,7 +72,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
 
     # viewer — positions the camera at a useful angle to watch the robot walk
     viewer: ViewerCfg = ViewerCfg(
-        eye=(2.0, 2.0, 1.0),      # camera position (x, y, z) in world frame
+        eye=(2.0, 2.0, 1.0),  # camera position (x, y, z) in world frame
         lookat=(0.0, 0.0, 0.15),  # look-at target: robot CoM height ~0.15m
     )
 
@@ -82,7 +86,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # ⚠️  Must be within training range: vx ∈ [-0.5, 0.8]
     # Used as play.py eval command (training randomizes this on reset)
     action_scale = 0.5  # CPG delta scale [rad]
-    max_roll_pitch = 0.349  # 20 deg (0.349 rad) - strict threshold to prevent wobbling
+    max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
     max_iterations: int = (
         10800  # Must match PPORunnerCfg.max_iterations; used by GPO beta_t schedule
     )
@@ -158,8 +162,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
             params={
                 "asset_cfg": SceneEntityCfg("robot"),
                 "num_buckets": 64,
-                "static_friction_range": (0.7, 1.1),
-                "dynamic_friction_range": (0.7, 1.1),
+                "static_friction_range": (
+                    0.4,
+                    0.9,
+                ),  # Decreased to simulate slippery floors
+                "dynamic_friction_range": (0.4, 0.9),
                 "restitution_range": (0.0, 0.0),
             },
         )
@@ -186,7 +193,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 "asset_cfg": SceneEntityCfg(
                     "robot", joint_names=[".*_(joint|thigh|calf)"]
                 ),
-                "position_range": (-0.3, 0.3),
+                "position_range": (
+                    -0.15,
+                    0.15,
+                ),  # 1.2× THIGH_AMP=0.125 — was ±0.3 (2.4× amp, too noisy)
                 "velocity_range": (-2.5, 2.5),
             },
         )
