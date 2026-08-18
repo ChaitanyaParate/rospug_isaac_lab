@@ -416,7 +416,13 @@ where each term $r_k$ is defined as:
 | **Run 19b** | 4096 | 1500      | **DR Stage 3 (retry):** Fixed `entropy_coef` 0.02→0.005, `desired_kl` 0.01→0.005. action_std decayed 0.24→0.10. Reward exceeded Stage 2.        | **6162**       | **599**     |
 | Run 20      | 4096 | 2000      | **DR Stage 4:** Joint friction and armature. Final sim-to-real gap closer.                                                                      | ~6007          | **599**     |
 | Run 21      | 4096 | 2400      | **Yaw fine-tune (wrong diagnosis):** Tripled yaw_drift penalty, increased yaw=0 fraction to 70%. Root cause was base height, not yaw. Reverted. | ~5780          | **599**     |
-| Run 21b     | 4096 | 🔄 Active | **Stage 3 restart with height fix:** `rew_scale_base_height` 1.0→4.0. Resuming from `model_900.pt`.                                             | —              | —           |
+| Run 21b     | 4096 | ~2000     | **Stage 3 restart with height fix:** `rew_scale_base_height` 1.0→4.0. Resuming from `model_900.pt`.                                             | ~5900          | 599         |
+| Run 22      | 4096 | ~3000     | **Actuator-Net Data Collection.** Base height kinematic fix applied.                                                                            | ~6200          | 599         |
+| Run 23      | 4096 | —         | **ActuatorNetMLP Active.** Replaced `ImplicitActuatorCfg`.                                                                                      | —              | —           |
+| **Run 24**  | 4096 | 7000      | **The "Golden Checkpoint" (`model_6500.pt`).** Entropy squeezed (`0.0125`), achieved stable deterministic +0.40 m/s walking.                    | ~6800          | **599**     |
+| Run 25      | 4096 | —         | **Lock-in Fine-tuning.** `schedule=fixed`, `lr=5e-5`, `clip_param=0.1`. Safely introduced Stage 2 DR to `model_6500.pt`.                        | ~6800          | 599         |
+| Run 26      | 4096 | —         | **Privileged Asymmetric Critic.** Added 20-dim privileged obs (`true_lin_vel`, `applied_torque`). Fresh training from scratch.                  | —              | —           |
+| **Run 27**  | 4096 | 1000+     | **Hardware-Aligned Retrain.** Fixed `THIGH_AMP=0.125`, `CALF_AMP=0.36`, `HIP_SIGN`. 100% survival across DR Stage 2. Export staged for HW.      | **6717**       | **599**     |
 
 ---
 
