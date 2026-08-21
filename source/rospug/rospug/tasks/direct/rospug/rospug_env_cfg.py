@@ -86,6 +86,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # ⚠️  Must be within training range: vx ∈ [-0.5, 0.8]
     # Used as play.py eval command (training randomizes this on reset)
     action_scale = 0.5  # CPG delta scale [rad]
+    ctrl_delay_range_ms = (17.0, 31.0)  # Hardware RTT DR range: p5=16.9 ms, p95=23.2 ms (Test 8 JSON)
+    # Source: hw_characterisation.json / test8_rtt: mean=20.1ms, std=3.1ms, max=40.4ms
+    # Training plan uses (17, 31) matching HW_CHARACTERISATION_README p5-p95 estimate.
+    # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
     max_iterations: int = (
         10800  # Must match PPORunnerCfg.max_iterations; used by GPO beta_t schedule
@@ -103,7 +107,14 @@ class RospugEnvCfg(DirectRLEnvCfg):
         -1.0  # Reduced from -3.0. ANYmal/Raibo use -0.5 to -1.0. At -3.0, a straight-line
         # yaw error of 0.38 rad/s costs 3x more than intended relative to velocity tracking.
     )  # Penalty for angular velocity when commanded to go straight.
-    rew_scale_action_rate = -0.5  # Tightened from -0.01 (CASE 2025 uses -1.5)
+    rew_scale_action_rate = -0.15  # Tuned: ~5% of velocity reward budget (was -0.5, too mild; -1.5 would overwhelm)
+    # Source: proportional analysis — at ΔACTION~0.5, 9 dims: scale×9×0.25≈0.35 pts/step vs vel~5 pts/step.
+    # Balances chattering suppression without dominating the velocity signal.
+
+    # ── Calf linkage backlash (four-bar hysteresis, Test 13) ─────────────────
+    # Physical deadband: 3°–5° (0.052–0.087 rad) measured from hw_characterisation_angles.json.
+    # Sampled per-env on reset. Applied as stateful directional deadband in _apply_action().
+    calf_backlash_range_rad: tuple = (0.052, 0.087)  # (3°, 5°) physical calf slop
     rew_scale_alive = 0.1  # Decreased alive bonus
     rew_scale_terminated = -200.0  # Massive penalty for falling or collapsing
     rew_scale_base_height = 4.0  # exp-kernel with sigma=0.004 (see rospug_env.py).
@@ -163,10 +174,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 "asset_cfg": SceneEntityCfg("robot"),
                 "num_buckets": 64,
                 "static_friction_range": (
-                    0.4,
-                    0.9,
-                ),  # Decreased to simulate slippery floors
-                "dynamic_friction_range": (0.4, 0.9),
+                    1.1,
+                    1.35,
+                ),
+                "dynamic_friction_range": (1.1, 1.35),
                 "restitution_range": (0.0, 0.0),
             },
         )

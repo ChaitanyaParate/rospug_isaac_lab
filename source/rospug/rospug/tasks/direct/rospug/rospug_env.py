@@ -55,6 +55,24 @@ class RospugEnv(DirectRLEnv):
         )
         self.previous_actions = torch.zeros_like(self.actions)
 
+        # Hardware control delay randomization buffer
+        self.dt_ms = self.cfg.sim.dt * 1000.0
+        self.max_delay_steps = int(math.ceil(self.cfg.ctrl_delay_range_ms[1] / self.dt_ms))
+        if self.max_delay_steps < 1:
+            self.max_delay_steps = 1
+        self.action_history = torch.zeros(self.num_envs, self.max_delay_steps, 12, device=self.device)
+        self.action_history_idx = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.env_delay_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+
+        # ── Calf backlash (four-bar linkage hysteresis) ───────────────────────
+        # Physical deadband: 3°–5° (0.052–0.087 rad) per hw_characterisation_angles.json Test 13.
+        # Per-env sampled on reset. Deadband prevents sim from rewarding precision the hardware
+        # cannot achieve due to mechanical play in the calf linkage.
+        # Calf joint order: [lf_calf, lb_calf, rf_calf, rb_calf] (filled after dynamic_joint_idx resolved)
+        self.calf_backlash = torch.zeros(self.num_envs, 4, device=self.device)  # per-env deadband width [rad]
+        self.calf_last_pos = torch.zeros(self.num_envs, 4, device=self.device)  # engaged linkage position
+        self.calf_last_dir = torch.zeros(self.num_envs, 4, device=self.device)  # last motion direction (+1/-1/0)
+
         # velocity command (x, y, yaw)
         self.velocity_command = torch.tensor(
             self.cfg.velocity_command, device=self.device
@@ -87,6 +105,12 @@ class RospugEnv(DirectRLEnv):
         # Tracks base height at the START of each episode (for episode-length vs
         # starting-height correlation analysis). Filled on reset, read on termination.
         self._episode_start_height = torch.zeros(self.num_envs, device=self.device)
+
+        # Cache calf joint indices as a tensor (used each step in deadband logic; avoids per-step list rebuild)
+        self.calf_joint_indices = torch.tensor(
+            [self.dynamic_joint_idx[leg][2] for leg in LEG_ORDER],  # [lf_calf, lb_calf, rf_calf, rb_calf]
+            dtype=torch.long, device=self.device
+        )
 
     def _setup_scene(self):
         self.robot = Articulation(self.cfg.robot_cfg)
@@ -185,7 +209,89 @@ class RospugEnv(DirectRLEnv):
         )
         target_pos += to_tensor(self.robot.data.default_joint_pos)
 
-        self.robot.set_joint_position_target(target_pos)
+        # ── Lazy-init joint limit tensors (computed once, cached as class members) ──
+        if not hasattr(self, '_joint_lo_abs'):
+            _R = 238.73  # PWM-to-rad scale: 1000 / (240° in rad) = 1000/4.1888
+            _lo = torch.tensor([
+                # hips [lf=0, lb=1, rf=2, rb=3]
+                (325 - 500) / _R,   # lf_hip
+                (500 - 550) / _R,   # lb_hip  (BL formula: 500-PWM_HI)
+                (500 - 655) / _R,   # rf_hip  (FR formula: 500-PWM_HI)
+                (330 - 500) / _R,   # rb_hip
+                # thighs [lf=4, lb=5, rf=6, rb=7]
+                (260 - 700) / _R,   # lf_thigh
+                (700 - 770) / _R,   # lb_thigh (BL formula: 700-PWM_HI)
+                (130 - 300) / _R,   # rf_thigh
+                (300 - 770) / _R,   # rb_thigh (BR formula: 300-PWM_HI)
+                # calves [lf=8, lb=9, rf=10, rb=11]
+                # ctrl = Neutral_Angle - Physical_Angle (from pug_rl_node.py)
+                # Max Physical Angle (leg straightest) -> Min ctrl
+                # LF: 80.7° - 114.0° = -33.3° = -0.581 rad
+                # LB: 84.0° - 122.5° = -38.5° = -0.672 rad
+                # RF: 80.7° - 133.0° = -52.3° = -0.913 rad
+                # RB: 83.2° - 123.0° = -39.8° = -0.695 rad
+                -0.581, -0.672, -0.913, -0.695,
+            ], device=self.device)
+            _hi = torch.tensor([
+                # hips
+                (550 - 500) / _R,   # lf_hip
+                (500 - 465) / _R,   # lb_hip
+                (500 - 440) / _R,   # rf_hip
+                (500 - 500) / _R,   # rb_hip
+                # thighs
+                (855 - 700) / _R,   # lf_thigh
+                (700 - 240) / _R,   # lb_thigh
+                (770 - 300) / _R,   # rf_thigh
+                (300 -  30) / _R,   # rb_thigh
+                # calves
+                # Min Physical Angle (leg fully bent) -> Max ctrl
+                # LF: 80.7° - 39.5° = 41.2° = 0.719 rad
+                # LB: 84.0° - 48.0° = 36.0° = 0.628 rad
+                # RF: 80.7° - 39.0° = 41.7° = 0.728 rad
+                # RB: 83.2° - 37.5° = 45.7° = 0.798 rad
+                0.719, 0.628, 0.728, 0.798,
+            ], device=self.device)
+            # Convert relative-to-URDF-zero to absolute sim frame (same offset as target_pos += default_jp)
+            _default_jp = to_tensor(self.robot.data.default_joint_pos)[0]  # (12,) uniform across envs
+            self._joint_lo_abs = (_lo + _default_jp).unsqueeze(0)  # (1, 12) for broadcasting
+            self._joint_hi_abs = (_hi + _default_jp).unsqueeze(0)  # (1, 12) for broadcasting
+        target_pos = torch.clamp(target_pos, min=self._joint_lo_abs, max=self._joint_hi_abs)
+
+        # ── Calf backlash deadband (Item 3) ───────────────────────────────────
+        # Models the 3°–5° mechanical play in the four-bar calf linkage.
+        # When the commanded calf reverses direction, the command must travel through
+        # the full backlash window before the linkage "engages" and actually moves.
+        # calf_joint_indices: [lf_calf, lb_calf, rf_calf, rb_calf] from dynamic_joint_idx
+        calf_indices = self.calf_joint_indices           # (4,) cached tensor: [lf_calf, lb_calf, rf_calf, rb_calf]
+        calf_cmd = target_pos[:, calf_indices]          # (N, 4) desired absolute calf position
+        delta = calf_cmd - self.calf_last_pos           # signed displacement from last engaged pos
+        new_dir = torch.sign(delta)                     # +1 / -1 / 0
+        # Detect reversal: direction changed AND last_dir was non-zero
+        reversed_mask = (new_dir * self.calf_last_dir < 0)  # True where direction flipped
+        # When reversed: only update engagement once |delta| > backlash
+        # When not reversed (continuing or starting): engage immediately
+        backlash_cleared = torch.abs(delta) > self.calf_backlash
+        # Engaged position updates only if: (a) not reversed, or (b) reversed but backlash cleared
+        should_engage = (~reversed_mask) | backlash_cleared
+        effective_calf = torch.where(should_engage, calf_cmd, self.calf_last_pos)
+        # Update state (only update direction when actually moving)
+        is_moving = torch.abs(delta) > 1e-5
+        self.calf_last_pos = effective_calf
+        self.calf_last_dir = torch.where(is_moving, new_dir, self.calf_last_dir)
+        target_pos[:, calf_indices] = effective_calf
+
+        # Write to history buffer
+        env_indices = torch.arange(self.num_envs, device=self.device)
+        self.action_history[env_indices, self.action_history_idx] = target_pos
+
+        # Read from history buffer with delay
+        read_idx = (self.action_history_idx - self.env_delay_steps) % self.max_delay_steps
+        delayed_target_pos = self.action_history[env_indices, read_idx]
+
+        # Advance ring buffer index
+        self.action_history_idx = (self.action_history_idx + 1) % self.max_delay_steps
+
+        self.robot.set_joint_position_target(delayed_target_pos)
 
     def _cpg_to_joints(
         self,
@@ -587,6 +693,24 @@ class RospugEnv(DirectRLEnv):
 
         self.actions[env_ids] = 0.0
         self.previous_actions[env_ids] = 0.0
+
+        # Sample delay steps for the reset environments
+        min_steps = int(math.floor(self.cfg.ctrl_delay_range_ms[0] / self.dt_ms))
+        max_steps = int(math.ceil(self.cfg.ctrl_delay_range_ms[1] / self.dt_ms))
+        self.env_delay_steps[env_ids] = torch.randint(min_steps, max_steps + 1, (len(env_ids),), device=self.device)
+
+        # Reset action history buffer with default pose
+        default_pos = to_tensor(self.robot.data.default_joint_pos)[env_ids]
+        self.action_history[env_ids] = default_pos.unsqueeze(1).expand(-1, self.max_delay_steps, -1)
+        self.action_history_idx[env_ids] = 0
+
+        # Sample calf backlash per-env (uniform in [lo, hi] rad) and zero deadband state
+        lo, hi = self.cfg.calf_backlash_range_rad
+        self.calf_backlash[env_ids] = (
+            torch.rand(len(env_ids), 4, device=self.device) * (hi - lo) + lo
+        )
+        self.calf_last_pos[env_ids] = 0.0
+        self.calf_last_dir[env_ids] = 0.0
 
         # Record base height at episode start (for Bug-1 verification).
         # All envs in env_ids have just been written with default_root_state,
