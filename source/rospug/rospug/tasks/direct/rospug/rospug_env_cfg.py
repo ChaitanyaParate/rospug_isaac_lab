@@ -132,7 +132,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     rew_scale_foot_clearance = (
         2.0  # Reward proportional to foot height × swing speed (sensor-free)
     )
-    rew_scale_foot_drag = -3.0  # Weak backstop penalty for sliding feet
+    rew_scale_foot_drag = -6.0  # Doubled: back legs drag at near-zero speed; old -3.0 barely triggered
     rew_scale_foot_height = (
         3.0  # Exponential reward on foot height during swing — must rival vel reward
     )

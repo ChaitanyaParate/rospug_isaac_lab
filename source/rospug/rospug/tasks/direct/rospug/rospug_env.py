@@ -842,17 +842,19 @@ def compute_rewards(
     # swing_weight = tanh(calf_xy_speed / 0.1) — soft gate, fires proportionally to swing speed
     # sigma = 0.03m (3cm) — reaches 63% of max reward at 3cm clearance, saturates above 8cm
     sigma = 0.03
-    swing_weight = torch.tanh(calf_xy_speed / 0.1)  # 0 at rest, ~1 at 0.2+ m/s
+    swing_weight = torch.tanh(calf_xy_speed / 0.05)  # Lowered gate: 0 at rest, ~1 at 0.1+ m/s
+    # (was / 0.1: at spd=0.05 only 46% fired; now at spd=0.05 ~84% fires — catches slow dragging)
     rew_foot_height = rew_scale_foot_height * torch.sum(
         swing_weight * (1.0 - torch.exp(-torch.clamp(foot_height, min=0.0) / sigma)),
         dim=1,
     )
 
-    # ── Foot dragging penalty ─────────────────────────────────────────────────
-    # Penalizes the policy if the feet are moving fast (swing phase) BUT are near the ground.
-    foot_drag_amount = torch.clamp(foot_clearance_target - foot_height, min=0.0)
+    # Penalizes feet that are (a) near the ground AND (b) moving slowly — catches the
+    # back-leg planted-and-pivoting failure mode that the moving-foot-only version missed.
+    foot_too_low = torch.clamp(foot_clearance_target - foot_height, min=0.0)
+    # Use (spd + 0.05) so the penalty also fires on stationary dragging feet, not just fast ones.
     rew_foot_drag = rew_scale_foot_drag * torch.sum(
-        calf_xy_speed * foot_drag_amount, dim=1
+        (calf_xy_speed + 0.05) * foot_too_low, dim=1
     )
 
     # ── Knee Collision Penalty ────────────────────────────────────────────────
