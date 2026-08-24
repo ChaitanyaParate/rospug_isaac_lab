@@ -784,6 +784,18 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 
 ---
 
+## Hardware Debugging: The Dual Yaw Spin Root Cause (Runs 29-33)
+
+The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuffling were traced back to two intersecting root causes discovered on 2026-08-24:
+
+1. **Impossible Velocity Command (`0.60 m/s`)**: The training command velocity was set to sample up to `0.8 m/s` and evaluating at `0.6 m/s`. A physical kinematic analysis of the robot's leg length (`0.12 m`) and `THIGH_AMP` bounds revealed the absolute physical maximum speed of the robot at a 2 Hz trot is approximately `0.18 m/s`. Because the RL agent could never achieve the commanded velocity, it abandoned the velocity tracking reward entirely and learned a sub-optimal "balance in place while jiggling feet" strategy to farm other rewards, causing chaotic yaw oscillation.
+*Fix: Reduced training command range to `[0.0, 0.20]` m/s, play.py default to `0.15` m/s, and scaled joint velocity domain randomization to `±1.3 rad/s`.*
+
+2. **Asymmetric Rear Thigh Offset**: The physical assembly required a stance-height correction offset on the back legs. Originally, this was added *inside* the thigh sign inversion multiplier (`ts * (theta + offset)`). Because `ts` is `-1` for the left leg and `+1` for the right leg, this resulted in the left leg lifting up and the right leg pushing down, creating a severe left-right geometry imbalance and a persistent yaw drift.
+*Fix: Applied the rear thigh offset *outside* the sign multiplier (`ts * theta + offset`) so both rear legs receive a symmetric lift in raw joint space. Kept the front leg offset inside `ts` as the original functional body-frame lean formula was correct for the front.*
+
+---
+
 ## Project Status
 
 | Milestone                                                            | Status                                  |
@@ -827,9 +839,13 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | **Hardware Node Duty Factor, K_ROLL, & IMU Recovery Fixes**                 | ✅ Done (`rospug-cpg-rl` commit `5df3239`)                        |
 | Run 27: Hardware-aligned retrain (Iter 1000 export staged)                  | ✅ Stage 2 Active — `model_1000.pt` ONNX staged for Jetson        |
 | **Run 28: Full Hardware-Constraint Retrain** (joint clamps, backlash DR, slew-rate limit, RTT delay)  | ✅ Done — `model_2000.pt` used as resume base |
-| **Run 29: Geometry + Foot-Drag Fix** (`BACK_THIGH_OFFSET=−0.08`, drag scale×2, swing gate ↓) | ✅ Converged — `model_3000.pt` staged for Jetson deployment |
-| **ONNX export of `model_3000.pt`**                                          | ⏳ Pending — run `play.py` to trigger auto-export                 |
-| **Hardware deployment (Jetson Nano, `model_3000.pt`)**                      | ⏳ Pending — next action                                          |
+| **Run 29: Geometry + Foot-Drag Fix** (`BACK_THIGH_OFFSET=−0.08`, drag scale×2, swing gate ↓) | ❌ Failed — `model_3000.pt` exhibited severe yaw drift due to geometric asymmetry + saturating penalty exploit |
+| **Run 30: Yaw Drift Gradient Fix** (reverted to quadratic penalty `wz^2`, scale `-3.0`, fresh train) | ❌ Failed — `model_2000.pt` reward hacked by "treading water" to farm foot height rewards |
+| **Run 31: Reward Proportion Fix** (`rew_scale_foot_height` 3.0 → 0.5 to stop farming) | ❌ Failed — systematic yaw spin due to `BACK_THIGH_OFFSET` sign bug (LB lifted, RB pushed down) |
+| **Run 32: Thigh Offset Sign Fix** (offset applied OUTSIDE `THIGH_SIGN`, `BACK_THIGH_OFFSET` +0.08 symmetric) | ❌ Failed — front legs broke (offset outside ts flipped LF geometry), velocity 0.09m/s (cmd 0.60 = impossible) |
+| **Run 33: Dual Root Cause Fix** (FRONT offset INSIDE ts restored; BACK offset OUTSIDE ts; vx range `[0,0.2]` m/s) | 🔄 In Progress — Iter 500: reward `5467` 🚀 (+20% above prior plateau!), entropy `+1.57` still +ve, value_loss `20.9` ↓ |
+| **ONNX export of `model_XXXX.pt`**                                          | ⏳ Pending — run `play.py` to trigger auto-export                 |
+| **Hardware deployment (Jetson Nano)**                                       | ⏳ Pending — next action                                          |
 
 ---
 
