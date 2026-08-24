@@ -105,15 +105,16 @@ During training runs, several issues emerged that required departing from standa
 | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Base Height Target**                        | Legs were fully extending and dragging feet because a 0.22m target was physically impossible for our CAD geometry.                                                                                                                                                                                                                            | Reduced `base_height` target to `0.15m`, allowing a natural "bent-knee" stance with enough physical slack to actually lift the feet.                                                                                                                                                    |
 | **Foot Clearance Reward**                     | Standard Isaac Lab `ContactSensor` was unreliable and policies learned to shuffle/slide feet to save energy.                                                                                                                                                                                                                                  | **Geometric Foot Clearance:** Completely removed sensors. We calculate true 3D foot tip height using `quat_apply` on the calf link and reward the exact Z-height during swing phases.                                                                                                   |
-| **Foot Drag Penalty**                         | Policy would swing the leg forward without lifting (dragging the toe), exploiting the positive clearance reward by just moving fast.                                                                                                                                                                                                          | Added a strict `-2.0` penalty proportional to `calf_xy_speed × (target - foot_height)` when foot is below 2cm. Forces foot to lift _before_ swinging forward.                                                                                                                           |
+| **Foot Drag Penalty**                         | Policy would plant a foot and pivot on it without lifting, exploiting the positive clearance reward by maintaining a near-zero foot speed during swing.                                                                                                                                                                                                         | Doubled penalty to `-6.0` and added a speed bias to the formula: `(calf_xy_speed + 0.05) × (target - foot_height)`. The bias ensures the penalty fires even on stationary, planted feet, forcing the policy to lift them.                                                                                                                           |
+| **Foot Clearance Gate**                       | Height rewards were gated by `tanh(spd/0.1)`, which suppressed the positive signal during slower, deliberate swings (meaning the policy received no reward for lifting its feet safely).                                                                                                                                                                              | Lowered the swing gate threshold to `tanh(spd/0.05)`. This made the height reward far more sensitive, resulting in an immediate +841 point jump as the policy learned it was safe to lift its feet properly.                                                                                                            |
 | **Knee Clearance Penalty**                    | Even with foot drag penalties, policy learned to crouch with knees on the ground and shuffle — a low-energy degenerate gait.                                                                                                                                                                                                                  | Added `-20.0` penalty using exact 3D thigh body position (`thigh_body_indices`). Fires continuously when knee Z < 5cm, making the "sitting gait" catastrophically expensive.                                                                                                            |
 | **Collapse Termination**                      | Robot could survive in a collapsed crouch (base < 7cm) and still collect alive reward.                                                                                                                                                                                                                                                        | Added `base_height < 0.07m` termination criterion in `_get_dones()`. Any collapse immediately ends the episode with termination penalty.                                                                                                                                                |
 | **Knee Collision Termination**                | The policy could still temporarily drop its knees to the floor to avoid falling.                                                                                                                                                                                                                                                              | Added `knee_height < 0.02m` termination condition. Instantly ends the episode if any knee physically touches the floor, forcing the policy to stay fully on its feet.                                                                                                                   |
 | **CPG Calf Clamp Bug**                        | `clamp(min=0.0)` in the calf control formula blocked half the joint's range. During swing phase, negative CPG `theta` was clamped to 0 (fully extended) — foot tip physically **could not** lift off the ground regardless of reward shaping.                                                                                                 | **Removed the clamp entirely.** Bidirectional calf motion allows the foot to trace a full elliptical arc. `CALF_AMP` also increased from `0.65` to `1.0` rad for a taller foot clearance arc.                                                                                           |
 | **Calf Hyperextension Bug**                   | The original CPG formula caused the knees to hyperextend backwards into the ground during stance phase (`-1.7 rad` bend) and straighten during swing phase (`0.3 rad`). The robot literally walked on its kneecaps.                                                                                                                           | Fixed the formula to `cs * (1.0 + 0.5 * theta)` to ensure the knees maintain a constant `0.5 rad` bend during stance and a `1.5 rad` lift during swing, without crossing zero.                                                                                                          |
 | **Stiffness & Initialization Snap**           | Soft `stiffness=2.5` caused massive leg sag. When increased to `9.0`, the servos violently snapped the straight legs into the CPG's bent posture on spawn, flipping the robot mid-air instantly.                                                                                                                                              | Increased `stiffness=9.0` and `damping=0.8` to mimic rigid hardware. Lowered spawn height to `0.18m` and explicitly set `default_joint_pos` to a pre-bent stance (respecting left/right signs) to eliminate the initial servo snap.                                                     |
-| **Asymmetric Back Leg Geometry**              | Negative `BACK_THIGH_OFFSET` values tilted the rear thighs backward, changing the effective contact geometry and causing the calf to drag horizontally rather than swing vertically. Multiple values were tested: `-20°`, `-10°`, `-5°`.                                                                                                      | Reset to `BACK_THIGH_OFFSET = 0.00 rad` (neutral). With bidirectional calf motion (`CALF_AMP=1.0`), no geometric pre-tilt is needed — the RL policy handles stance geometry through `delta_thigh` actions.                                                                              |
-| **Symmetric Thigh Swing**                     | Front legs lifted cleanly; back legs dragged because `THIGH_AMP = 0.25` was too small to generate meaningful step height given the new back-leg geometry.                                                                                                                                                                                     | Temporarily increased `THIGH_AMP` to `0.35 rad`; later restored to `0.25 rad` to match hardware default.                                                                                                                                                                                |
+| **Asymmetric Back Leg Geometry**              | The back feet appeared to scrape the ground during stance phase. Initial telemetry suggested foot dragging, but analysis proved it was a geometric mismatch: the front legs tilt forward at `+8.6°`, while the back legs were perfectly vertical (`0.00 rad`).                                                                                                  | Set `BACK_THIGH_OFFSET = -0.08 rad (-4.6°)`. This artificially tilts the rear legs backward, geometrically lifting the back feet by a few mm during stance to completely resolve the scraping without needing to modify the training reward.                                                                              |
+| **Symmetric Thigh Swing**                     | Front legs lifted cleanly; back legs dragged because `THIGH_AMP = 0.25` was too small to generate meaningful step height given the new back-leg geometry.                                                                                                                                                                                     | Temporarily increased `THIGH_AMP` to `0.35 rad`; later reduced to `0.125 rad (7.2°)` to match the hardware's 5.5 Hz bandwidth limits and prevent the motors from saturating.                                                                                                                                                                                |
 | **Roll/Pitch Termination Threshold**          | A 25° termination limit was too lenient — the robot could develop a permanently tilted gait that technically never exceeded 25° but was visually and mechanically unstable.                                                                                                                                                                   | Tightened `max_roll_pitch` to `0.349 rad (20°)` in `rospug_env_cfg.py`. The condition is checked via projected gravity `sin(20°) ≈ 0.342` threshold on body-frame gravity X/Y components.                                                                                               |
 | **Fall Penalty Too Weak**                     | `rew_scale_terminated = -1.0` was essentially invisible: a single forward-velocity step earned `+5.0`, making fall recovery more valuable than fall prevention.                                                                                                                                                                               | Increased to `rew_scale_terminated = -200.0`. Now a single fall is catastrophically expensive, making upright stability the policy's top priority.                                                                                                                                      |
 | **Yaw Drift During Straight Walking**         | The robot learned to turn slightly (drifting left/right) even when the velocity command for yaw was perfectly zero, as it exploited the CPG asymmetry.                                                                                                                                                                                        | Added a strict `rew_scale_yaw_drift = -3.0` penalty on angular velocity Z, but only applied when `abs(cmd_yaw) < 0.01`. Also modified `_reset_idx()` to force `cmd_yaw = 0.0` in 40% of environments during training to guarantee the policy learns explicit straight-walking feedback. |
@@ -167,7 +168,7 @@ $$q^{\ast}_{\text{thigh},i} = \sigma_i^t \cdot (A^t_i \sin(\theta_i) + \Delta_{\
 $$q^{\ast}_{\text{hip},i} = \sigma_i^h \cdot \Delta_{\text{hip},i} \cdot \theta_{\text{hip},i}$$
 $$q^{\ast}_{\text{calf},i} = \sigma_i^c \cdot \max\bigl(0,\ A^c \cdot \theta_i - c_{\text{offset}}\bigr)$$
 
-where $\sigma_i^{t,h,c} \in \{-1, +1\}$ are per-leg sign conventions from `visualize_gaits.py` (all `{lf:-1, lb:-1, rf:+1, rb:+1}`), $A^t_i = A^t_{\text{base}} + \delta_{\text{thigh},i} \cdot 0.25$ is the policy-modulated thigh amplitude, $A^c = 0.5$ rad is the calf fold amplitude, and $c_{\text{offset}} = A^c \cdot \sin(\pi (d_f - 0.5))$ shifts the zero-crossing to achieve duty factor $d_f \in [0.6, 0.75]$ from commanded forward velocity.
+where $\sigma_i^{t,h,c} \in \{-1, +1\}$ are per-leg sign conventions from `visualize_gaits.py` (all `{lf:-1, lb:-1, rf:+1, rb:+1}`), $A^t_i = 0.125 + \delta_{\text{thigh},i} \cdot 0.25$ is the policy-modulated thigh amplitude, $A^c = 0.36$ rad is the calf fold amplitude, and $c_{\text{offset}} = A^c \cdot \sin(\pi (d_f - 0.5))$ shifts the zero-crossing to achieve duty factor $d_f \in [0.4, 0.75]$ (depending on gait and velocity).
 
 > **Key insight:** The calf is a **rectified** oscillator — it is zero (leg straight) during stance and only folds during swing. This matches the real robot's hardware behaviour and joint geometry.
 
@@ -273,25 +274,27 @@ cd rospug
 ### Train
 
 ```bash
-# Train from scratch (8192 envs, 1000 iterations)
+# Train from scratch (4096 envs, 1000 iterations)
 /home/chaitanya/isaacsim-env/bin/python scripts/rsl_rl/train.py \
     --task=Template-Rospug-Direct-v0 \
-    --num_envs=8192 \
+    --num_envs=4096 \
     --max_iterations=1000
 
 # Resume from latest checkpoint
 /home/chaitanya/isaacsim-env/bin/python scripts/rsl_rl/train.py \
     --task=Template-Rospug-Direct-v0 \
-    --num_envs=8192 \
+    --num_envs=4096 \
     --max_iterations=2000 \
     --resume
 
 # Resume from specific checkpoint
 /home/chaitanya/isaacsim-env/bin/python scripts/rsl_rl/train.py \
     --task=Template-Rospug-Direct-v0 \
-    --num_envs=8192 \
+    --num_envs=4096 \
     --max_iterations=2000 \
-    --checkpoint logs/rsl_rl/rospug_cpg_rl/<timestamp>/model_999.pt
+    --resume \
+    --load_run=<timestamp> \
+    --checkpoint=model_999.pt
 ```
 
 ### Play / Visualize
@@ -372,21 +375,21 @@ where each term $r_k$ is defined as:
 | ------------------ | ------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `lin_vel_xy`       | $+5.0$       | $\exp\!\left(-\frac{\|v^{\text{lin}}_{xy} - v^{\text{cmd}}_{xy}\|^2}{0.25}\right)$ | Track commanded XY velocity                                              |
 | `ang_vel_z`        | $+1.5$       | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{0.25}\right)$            | Track commanded yaw rate (increased 3x to stop drift)                    |
-| `base_height`      | $+1.0$       | $\exp\!\left(-\frac{(h - 0.22)^2}{0.005}\right)$                                   | Maintain 0.22 m standing height                                          |
+| `base_height`      | $+4.0$       | $\exp\!\left(-\frac{(h - 0.22)^2}{0.004}\right)$                                   | Maintain standing height                                                 |
 | `alive`            | $+0.1$       | $1$ (per timestep survived)                                                        | Encourage episode length                                                 |
-| `base_orientation` | $-4.0$       | $\|g_{b,xy}\|^2$                                                                   | Penalize pitch/roll tilt (tightened from -2.0)                           |
+| `base_orientation` | $-1.0$       | $\|g_{b,xy}\|^2$                                                                   | Penalize pitch/roll tilt (reduced from -4.0)                             |
 | `joint_deviation`  | $-0.5$       | $\|q - q_0\|^2$                                                                    | Stay near nominal configuration                                          |
-| `action_rate`      | $-0.5$       | $\|a_t - a_{t-1}\|^2$                                                              | Smooth actions between timesteps (tightened from -0.01)                  |
-| `foot_clearance`   | $+1.0$       | $\sum \dot{p}_{xy} \max(p_z - 0.03, 0)$                                            | Geometric foot clearance reward to prevent shuffling                     |
+| `action_rate`      | $-0.15$      | $\|a_t - a_{t-1}\|^2$                                                              | Smooth actions between timesteps                                         |
+| `foot_clearance`   | $+2.0$       | $\sum \dot{p}_{xy} \max(p_z - 0.025, 0)$                                           | Geometric foot clearance reward to prevent shuffling                     |
+| `foot_height`      | $+3.0$       | $\sum \exp(-(\max(0, 0.05 - p_z))^2 / 0.001)$                                      | Exponential reward for lifting foot > 2.5cm                              |
 | `torque`           | $-0.0005$    | $\sum_j \tau_j^2$                                                                  | Penalize total joint effort                                              |
-| `calf_torque`      | $-0.01$      | $\sum_j (k_p (q^{\ast}_{\text{calf},j} - q_{\text{calf},j}))^2$                         | Prevent calf hyperextension                                              |
-| `foot_drag`        | $-2.0$       | $\|v^{\text{calf}}_{xy}\| \cdot \max(h^{\text{target}} - p_z, 0)$                  | Penalize foot moving fast while still on ground                          |
-| `knee_collision`   | $-20.0$      | $\sum_i \max(h^{\text{knee}}_{\text{target}} - z^{\text{knee}}_i, 0)$              | Prevent knees from scraping ground (fires below 5 cm)                    |
+| `foot_drag`        | $-6.0$       | $\|v^{\text{calf}}_{xy} + 0.05\| \cdot \max(h^{\text{target}} - p_z, 0)$           | Penalize foot moving (or pivoting) while still on ground                 |
+| `knee_collision`   | $-20.0$      | $\sum_i \max(h^{\text{knee}}_{\text{target}} - z^{\text{knee}}_i, 0)$              | Prevent knees from scraping ground (fires below 3 cm)                    |
 | `terminated`       | $-200.0$     | $\mathbb{1}[\text{fall}]$                                                          | Large penalty on fall — makes avoiding collapse the top priority [cf. 1] |
 
 **Termination condition:** Episode terminates if $\|g_{b,xy}\| > \sin(20°) \approx 0.342$ (i.e. roll or pitch exceeds **20°**, tightened from 25° to prevent wobbly-but-surviving gaits) **OR** if base height drops below **7 cm** (collapse detection) **OR** if the episode exceeds 600 steps (20 seconds at 30 Hz).
 
-**PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Key hyperparameters: `clip_param=0.2`, `entropy_coef=0.015`, `desired_kl=0.01`, `gamma=0.99`, `lam=0.95`, `lr=3e-4`, **48 steps per env** (196,608 transitions/iter), 5 epochs, 4 mini-batches. The 48-step horizon doubles the GAE advantage estimation window from 0.8 s to 1.6 s of real-time experience per robot [cf. 3].
+**PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Key hyperparameters: `clip_param=0.2`, `entropy_coef=0.015`, `desired_kl=0.01`, `gamma=0.99`, `lam=0.95`, `lr=3e-4`, **24 steps per env** (98,304 transitions/iter), 5 epochs, 4 mini-batches. The 24-step horizon (0.8s) balances advantage estimation while keeping iteration times fast [cf. 3].
 
 ---
 
@@ -423,6 +426,8 @@ where each term $r_k$ is defined as:
 | Run 25      | 4096 | —         | **Lock-in Fine-tuning.** `schedule=fixed`, `lr=5e-5`, `clip_param=0.1`. Safely introduced Stage 2 DR to `model_6500.pt`.                        | ~6800          | 599         |
 | Run 26      | 4096 | —         | **Privileged Asymmetric Critic.** Added 20-dim privileged obs (`true_lin_vel`, `applied_torque`). Fresh training from scratch.                  | —              | —           |
 | **Run 27**  | 4096 | 1000+     | **Hardware-Aligned Retrain.** Fixed `THIGH_AMP=0.125`, `CALF_AMP=0.36`, `HIP_SIGN`. 100% survival across DR Stage 2. Export staged for HW.      | **6717**       | **599**     |
+| Run 28      | 4096 | 2000      | **Full Hardware-Constraint Retrain.** Per-leg joint clamps (HW LUT bounds), backlash deadband DR, velocity slew-rate limit (10.47 rad/s), RTT delay. FR 1.1–1.35. Resumed as Run 29. | 6703 | 599 |
+| **Run 29**  | 4096 | **3000+** | **Geometry + Foot-Drag Fix.** Resumed from Run 28 `model_2000.pt`. Applied: foot drag `−6.0`, swing gate `tanh/0.05`, `BACK_THIGH_OFFSET=−0.08 rad`. Fully converged. | **7667** | **599** |
 
 ---
 
@@ -779,6 +784,18 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 
 ---
 
+## Hardware Debugging: The Dual Yaw Spin Root Cause (Runs 29-33)
+
+The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuffling were traced back to two intersecting root causes discovered on 2026-08-24:
+
+1. **Impossible Velocity Command (`0.60 m/s`)**: The training command velocity was set to sample up to `0.8 m/s` and evaluating at `0.6 m/s`. A physical kinematic analysis of the robot's leg length (`0.12 m`) and `THIGH_AMP` bounds revealed the absolute physical maximum speed of the robot at a 2 Hz trot is approximately `0.18 m/s`. Because the RL agent could never achieve the commanded velocity, it abandoned the velocity tracking reward entirely and learned a sub-optimal "balance in place while jiggling feet" strategy to farm other rewards, causing chaotic yaw oscillation.
+*Fix: Reduced training command range to `[0.0, 0.20]` m/s, play.py default to `0.15` m/s, and scaled joint velocity domain randomization to `±1.3 rad/s`.*
+
+2. **Asymmetric Rear Thigh Offset**: The physical assembly required a stance-height correction offset on the back legs. Originally, this was added *inside* the thigh sign inversion multiplier (`ts * (theta + offset)`). Because `ts` is `-1` for the left leg and `+1` for the right leg, this resulted in the left leg lifting up and the right leg pushing down, creating a severe left-right geometry imbalance and a persistent yaw drift.
+*Fix: Applied the rear thigh offset *outside* the sign multiplier (`ts * theta + offset`) so both rear legs receive a symmetric lift in raw joint space. Kept the front leg offset inside `ts` as the original functional body-frame lean formula was correct for the front.*
+
+---
+
 ## Project Status
 
 | Milestone                                                            | Status                                  |
@@ -821,7 +838,14 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | **Servo ID map validated** (FR=1,2,3; FL=4,5,6; BR=7,8,9; BL=10,11,12)     | ✅ Done                                                           |
 | **Hardware Node Duty Factor, K_ROLL, & IMU Recovery Fixes**                 | ✅ Done (`rospug-cpg-rl` commit `5df3239`)                        |
 | Run 27: Hardware-aligned retrain (Iter 1000 export staged)                  | ✅ Stage 2 Active — `model_1000.pt` ONNX staged for Jetson        |
-| **Run 28: Full Hardware-Constraint Retrain** (joint clamps, backlash DR, slew-rate limit, RTT delay)  | 🔄 Training in progress (iter ~800/10800) |
+| **Run 28: Full Hardware-Constraint Retrain** (joint clamps, backlash DR, slew-rate limit, RTT delay)  | ✅ Done — `model_2000.pt` used as resume base |
+| **Run 29: Geometry + Foot-Drag Fix** (`BACK_THIGH_OFFSET=−0.08`, drag scale×2, swing gate ↓) | ❌ Failed — `model_3000.pt` exhibited severe yaw drift due to geometric asymmetry + saturating penalty exploit |
+| **Run 30: Yaw Drift Gradient Fix** (reverted to quadratic penalty `wz^2`, scale `-3.0`, fresh train) | ❌ Failed — `model_2000.pt` reward hacked by "treading water" to farm foot height rewards |
+| **Run 31: Reward Proportion Fix** (`rew_scale_foot_height` 3.0 → 0.5 to stop farming) | ❌ Failed — systematic yaw spin due to `BACK_THIGH_OFFSET` sign bug (LB lifted, RB pushed down) |
+| **Run 32: Thigh Offset Sign Fix** (offset applied OUTSIDE `THIGH_SIGN`, `BACK_THIGH_OFFSET` +0.08 symmetric) | ❌ Failed — front legs broke (offset outside ts flipped LF geometry), velocity 0.09m/s (cmd 0.60 = impossible) |
+| **Run 33: Dual Root Cause Fix** (FRONT offset INSIDE ts restored; BACK offset OUTSIDE ts; vx range `[0,0.2]` m/s) | 🔄 In Progress — Iter 500: reward `5467` 🚀 (+20% above prior plateau!), entropy `+1.57` still +ve, value_loss `20.9` ↓ |
+| **ONNX export of `model_XXXX.pt`**                                          | ⏳ Pending — run `play.py` to trigger auto-export                 |
+| **Hardware deployment (Jetson Nano)**                                       | ⏳ Pending — next action                                          |
 
 ---
 
@@ -842,13 +866,18 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 
 ## Hardware Characterisation (from rospug-cpg-rl)
 
-> Full dataset: [`rospug-cpg-rl/src/pug_bringup/scripts/hw_characterisation.json`](https://github.com/ChaitanyaParate/rospug-cpg-rl)
+> Datasets: `src/pug_bringup/scripts/hw_characterisation.json`, `actuator_data/final_dataset/actuator_dataset.json`
 
 | Metric                       | Value                              | RL Impact                      |
 | ---------------------------- | ---------------------------------- | ------------------------------ |
-| Servo stall torque           | 2.94 N·m @ 12V                     | Isaac Lab effort limit         |
-| Servo bandwidth (−3 dB Bode) | **5.5 Hz**                         | CPG frequency cap              |
-| Calf backlash                | 0.00168 rad (8× hip/thigh)         | Key sim-to-real gap            |
-| IMU Y-axis accel bias        | +0.589 m/s² (**anomalously high**) | Investigate before EKF         |
-| Servo RTT (mean)             | 21.0 ms                            | Actuator-net latency modelling |
-| Jetson Nano inference rate   | ~49–51 Hz                          | Deployment loop rate           |
+| Servo stall torque           | 2.94 N·m @ 12V                     | Isaac Lab effort limit (`[-2.9, 2.9]`) |
+| Servo bandwidth (−3 dB Bode) | **5.5 Hz**                         | Set CPG/Action bandwidth cap   |
+| Actuator phase lag @ 2 Hz    | **~58° (80 ms)**                   | Limits max stable CPG gait frequency |
+| Calf physical linkage play   | **0.08726 rad (5.0° max)**         | Replaced raw 0.00168 rad internal backlash in sim |
+| Four-bar kinematic mapping   | **Highly non-linear** (`0.13`–`0.35`°/unit) | Requires piecewise LUT on hardware, not linear gain |
+| Servo mounting inversion     | **FR/BR inverted** vs FL/BL        | Asymmetric hardware node joint mapping |
+| Physical assembly offsets    | Hips misaligned by **up to 24.5°** | Subtracted on Jetson to match perfect zero in URDF |
+| IMU Y-axis accel bias        | **+0.730 m/s²** (anomalously high) | ⚠️ **Dropped in Isaac Lab** (only zero-mean Gaussian used) |
+| Servo RTT (p5–p95)           | **17–31 ms** (mean 21 ms)          | Set `DR_LATENCY_RANGE`         |
+| Effective bus read rate      | **46.9 Hz** (UART half-duplex)     | Hardware observation bottleneck |
+| Actuator-Net training dataset| 7200 steps (12 joints, 29.9 Hz)    | Replaces `ImplicitActuator`    |

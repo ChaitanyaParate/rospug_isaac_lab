@@ -43,8 +43,8 @@ HIP_AMP        = 0.00   # DEAD CODE — not used in _cpg_to_joints()
 HIP_DELTA_SCALE = 0.35  # actual hip gain: scales RL delta_hip action → radians
 THIGH_AMP  = 0.125  # 7.2° — within hardware 5.5 Hz Bode bandwidth at 30 Hz (was 0.25 = 14.3°, too fast)
 CALF_AMP   = 0.36   # 20.6° — achievable at 30 Hz without overshoot (was 0.90 = 51.6°, caused Ghost Actuator Bug)
-FRONT_THIGH_OFFSET = 0.15    # rad (+8.6°) forward shift for front legs to correct contact point
-BACK_THIGH_OFFSET  = 0.00    # rad — keep neutral; non-zero values pull back knee geometry toward ground
+FRONT_THIGH_OFFSET = 0.15    # rad (+8.6°) INSIDE ts: functional body-frame lean, same effect for LF and RF
+BACK_THIGH_OFFSET  = 0.08   # rad (+4.6°) OUTSIDE ts in env.py: raw joint space, lifts BOTH LB and RB symmetrically
 
 # ── Gait definitions ──────────────────────────────────────────────────────────
 GAITS = [

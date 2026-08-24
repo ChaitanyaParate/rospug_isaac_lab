@@ -82,11 +82,19 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
 
     # ── Custom parameters ──────────────────────────────────────────────────────
-    velocity_command = [0.6, 0.0, 0.0]  # [v_x, v_y, omega_yaw] m/s, rad/s
+    velocity_command = [0.15, 0.0, 0.0]  # [v_x, v_y, omega_yaw] m/s, rad/s
+    # CALIBRATED: Physical max speed analysis —
+    #   max_stride = 2 × max_thigh_amp × leg_len = 2×0.375×0.12 ≈ 0.09m
+    #   at 2Hz trot → max_speed ≈ 0.18 m/s. Set to 0.15 for conservative margin.
+    #   Training range: vx ∈ [0.0, 0.20] (set in _reset_idx).
+    #   Old 0.60 m/s was 4× impossible, causing frustration dynamics and yaw spin.
     # ⚠️  Must be within training range: vx ∈ [-0.5, 0.8]
     # Used as play.py eval command (training randomizes this on reset)
     action_scale = 0.5  # CPG delta scale [rad]
-    ctrl_delay_range_ms = (17.0, 31.0)  # Hardware RTT DR range: p5=16.9 ms, p95=23.2 ms (Test 8 JSON)
+    ctrl_delay_range_ms = (
+        17.0,
+        31.0,
+    )  # Hardware RTT DR range: p5=16.9 ms, p95=23.2 ms (Test 8 JSON)
     # Source: hw_characterisation.json / test8_rtt: mean=20.1ms, std=3.1ms, max=40.4ms
     # Training plan uses (17, 31) matching HW_CHARACTERISATION_README p5-p95 estimate.
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
@@ -104,10 +112,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
         1.5  # Increased to force precise heading tracking and eliminate drift
     )
     rew_scale_yaw_drift = (
-        -1.0  # Reduced from -3.0. ANYmal/Raibo use -0.5 to -1.0. At -3.0, a straight-line
-        # yaw error of 0.38 rad/s costs 3x more than intended relative to velocity tracking.
+        -3.0  # Reverted back to -3.0 with quadratic penalty to strongly kill spin.
     )  # Penalty for angular velocity when commanded to go straight.
-    rew_scale_action_rate = -0.15  # Tuned: ~5% of velocity reward budget (was -0.5, too mild; -1.5 would overwhelm)
+    rew_scale_action_rate = (
+        -0.15
+    )  # Tuned: ~5% of velocity reward budget (was -0.5, too mild; -1.5 would overwhelm)
     # Source: proportional analysis — at ΔACTION~0.5, 9 dims: scale×9×0.25≈0.35 pts/step vs vel~5 pts/step.
     # Balances chattering suppression without dominating the velocity signal.
 
@@ -132,9 +141,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
     rew_scale_foot_clearance = (
         2.0  # Reward proportional to foot height × swing speed (sensor-free)
     )
-    rew_scale_foot_drag = -3.0  # Weak backstop penalty for sliding feet
+    rew_scale_foot_drag = (
+        -6.0
+    )  # Doubled: back legs drag at near-zero speed; old -3.0 barely triggered
     rew_scale_foot_height = (
-        3.0  # Exponential reward on foot height during swing — must rival vel reward
+        0.5  # CRITICAL FIX: Was 3.0 (which gave up to +12/step, completely dwarfing the +5/step velocity reward).
+        # Now maxes out at +2.0/step for all 4 feet, keeping velocity tracking (+5.0) as the primary goal.
     )
     rew_scale_knee_collision = (
         -20.0
@@ -208,7 +220,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
                     -0.15,
                     0.15,
                 ),  # 1.2× THIGH_AMP=0.125 — was ±0.3 (2.4× amp, too noisy)
-                "velocity_range": (-2.5, 2.5),
+                "velocity_range": (
+                    -1.3,
+                    1.3,
+                ),  # Reduced from ±2.5: hardware servo bandwidth ~30 rad/s but
+                # realistic motion velocity is ≤ 1.0 rad/s at 2Hz trot.
             },
         )
 

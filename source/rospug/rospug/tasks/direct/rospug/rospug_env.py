@@ -349,9 +349,19 @@ class RospugEnv(DirectRLEnv):
             thigh_offset = (
                 FRONT_THIGH_OFFSET if leg in ("lf", "rf") else BACK_THIGH_OFFSET
             )
-            ctrl[:, j_thigh] = ts * (
-                curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset
-            )
+            # FRONT legs: offset is applied INSIDE ts — the original formula.
+            # ts*(theta+offset) means the offset is in the FUNCTIONAL body-frame space,
+            # so both LF (ts=-1) and RF (ts=+1) get the SAME physical forward lean.
+            # Example: FRONT_THIGH_OFFSET=+0.15 → LF ctrl=-0.15, RF ctrl=+0.15
+            # Both joints are at their "forward lean" position. ✅
+            #
+            # BACK legs: offset is applied OUTSIDE ts — to fix left/right asymmetry.
+            # With offset INSIDE: LB gets +0.08 body-frame, RB gets -0.08 body-frame → asymmetric.
+            # With offset OUTSIDE: both LB and RB get +0.08 raw joint space → symmetric lift. ✅
+            if leg in ("lf", "rf"):
+                ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset)
+            else:  # lb, rb
+                ctrl[:, j_thigh] = ts * curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset
             # Restored original hardware formula: calf is rectified — only positive (fold) during swing.
             # During stance, theta is negative, so (CALF_AMP * theta - calf_offset) < 0, clamped to 0.
             # This means legs are naturally STRAIGHT during ground contact (correct for this robot's geometry).
@@ -725,8 +735,13 @@ class RospugEnv(DirectRLEnv):
         # policy receives a consistent, visible velocity goal to track.
         if self.num_envs >= 100:
             num_reset = len(env_ids)
-            # Train only for forward motion: vx ∈ [0.0, 0.8], vy = 0, yaw = 0
-            vx = torch.zeros(num_reset, device=self.device).uniform_(0.0, 0.8)
+            # Train only for forward motion: vx ∈ [0.0, 0.20]
+            # CRITICAL: Reduced from [0.0, 0.8]. Physical analysis:
+            #   max stride = 2 × THIGH_AMP × leg_len = 2×0.375×0.12 = 0.09m (with RL amplitude boost)
+            #   at 2 Hz trot: max speed ≈ 0.09m × 2 = 0.18 m/s
+            # Training on 0.60–0.80 m/s is PHYSICALLY IMPOSSIBLE for this robot, causing
+            # frustration dynamics where the policy abandons velocity tracking entirely.
+            vx = torch.zeros(num_reset, device=self.device).uniform_(0.0, 0.20)
             vy = torch.zeros(num_reset, device=self.device)
             yaw = torch.zeros(num_reset, device=self.device)
 
@@ -805,13 +820,13 @@ def compute_rewards(
     rew_ang_vel_z = rew_scale_ang_vel_z * torch.exp(-ang_vel_error / 0.25)
 
     # Yaw drift penalty (only applied when commanded to go perfectly straight)
-    # Replaced quadratic penalty with saturating exponential kernel to prevent
-    # blowup during high-yaw spin behaviors discovered late in training.
-    # Max penalty bounds at rew_scale_yaw_drift.
+    # Reverted to quadratic penalty! Saturating exponential kernels DESTROY gradients
+    # at high yaw rates. If the penalty saturates, the policy receives no gradient
+    # to stop spinning once it starts. Quadratic penalty ensures strong corrective gradients.
     is_straight = torch.abs(velocity_command[:, 2]) < 0.01
     rew_yaw_drift = (
         rew_scale_yaw_drift
-        * (1.0 - torch.exp(-torch.square(root_ang_vel_b[:, 2]) / 0.18))
+        * torch.square(root_ang_vel_b[:, 2])
         * is_straight
     )
 
@@ -842,17 +857,19 @@ def compute_rewards(
     # swing_weight = tanh(calf_xy_speed / 0.1) — soft gate, fires proportionally to swing speed
     # sigma = 0.03m (3cm) — reaches 63% of max reward at 3cm clearance, saturates above 8cm
     sigma = 0.03
-    swing_weight = torch.tanh(calf_xy_speed / 0.1)  # 0 at rest, ~1 at 0.2+ m/s
+    swing_weight = torch.tanh(calf_xy_speed / 0.05)  # Lowered gate: 0 at rest, ~1 at 0.1+ m/s
+    # (was / 0.1: at spd=0.05 only 46% fired; now at spd=0.05 ~84% fires — catches slow dragging)
     rew_foot_height = rew_scale_foot_height * torch.sum(
         swing_weight * (1.0 - torch.exp(-torch.clamp(foot_height, min=0.0) / sigma)),
         dim=1,
     )
 
-    # ── Foot dragging penalty ─────────────────────────────────────────────────
-    # Penalizes the policy if the feet are moving fast (swing phase) BUT are near the ground.
-    foot_drag_amount = torch.clamp(foot_clearance_target - foot_height, min=0.0)
+    # Penalizes feet that are (a) near the ground AND (b) moving slowly — catches the
+    # back-leg planted-and-pivoting failure mode that the moving-foot-only version missed.
+    foot_too_low = torch.clamp(foot_clearance_target - foot_height, min=0.0)
+    # Use (spd + 0.05) so the penalty also fires on stationary dragging feet, not just fast ones.
     rew_foot_drag = rew_scale_foot_drag * torch.sum(
-        calf_xy_speed * foot_drag_amount, dim=1
+        (calf_xy_speed + 0.05) * foot_too_low, dim=1
     )
 
     # ── Knee Collision Penalty ────────────────────────────────────────────────
