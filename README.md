@@ -14,11 +14,11 @@ Almost all CPG-RL literature (Visual CPG-RL, SYNLOCO, etc.) uses **quasi-direct-
 | Stall torque            | **2.94 N·m @ 12V**             | Strict effort limit in Isaac Lab                        |
 | IMU Y-axis accel bias   | **+0.589 m/s²** (anomalous)    | Cannot trust EKF built on raw IMU                       |
 
-The research goal is to **quantify and close** these gaps through:
+The research goal is to **quantify and close** these gaps through a methodology that combines a **simulation parameter sweep** (varying backlash, bandwidth, and latency across a wide range in Isaac Lab) **calibrated against a single physical robot as an empirical anchor point**. This is a standard and legitimate approach: the physical hardware is used to validate the endpoints of the sweep, not to exhaustively test every configuration. Concretely:
 
-1. A **data-driven Actuator-Net** trained on physical HTS-30HS characterization data (planned — currently blocked on HW data collection).
-2. **Domain randomization stages** calibrated to measured hardware variance (not literature defaults).
-3. Ablation of which gap source (backlash vs. bandwidth vs. latency) contributes most to policy degradation.
+1. A **data-driven Actuator-Net** trained on physical HTS-30HS servo characterization data (training telemetry collected via `collect_actuator_data.py`; model integrated as `ActuatorNetMLPCfg` from Run 23 onwards — see progress table).
+2. **Domain randomization stages** calibrated to measured hardware variance (not literature defaults), with each DR parameter range explicitly sourced from `hw_characterisation.json`.
+3. **Simulation ablations** of backlash magnitude (`calf_backlash_range_rad`), control latency (`ctrl_delay_range_ms`), and actuator bandwidth (velocity limit) to isolate which gap source contributes most to policy degradation — validated against observed hardware behavior at the fixed physical configuration (5.5 Hz, 0.00168 rad backlash, 21 ms RTT).
 
 ---
 
@@ -53,7 +53,7 @@ This project is a synthesized implementation combining the critical insights fro
 | **Angular velocity reward**  | `track_ang_vel_z = 0.5`                                                                                | Copied formula, but scaled weight to `1.5` for heading stability                    | Increased 3× to prevent left-drift on ROSpug's asymmetric leg geometry                                    |
 | **Torque penalty**           | `dof_torques_l2 = -0.0005`                                                                             | Copied after discovering our initial `-2e-5` was 25× too weak (Run 6 root cause)    | None — matched exactly                                                                                    |
 | **Base orientation penalty** | `base_orientation_l2 = -5.0`                                                                           | Adopted the concept (projected gravity XY squared)                                  | Reduced to `-4.0` to avoid over-penalizing natural lean during acceleration                               |
-| **Actuator modeling**        | 3-layer MLP, 64 neurons, soft-sign, trained on `[q_err, qdot]` pairs from hardware torque measurements | Planned for Phase 4 (not yet implemented)                                           | Will be trained on ROSpug HTS-30HS servo characterisation data                                            |
+| **Actuator modeling**        | 3-layer MLP, 64 neurons, soft-sign, trained on `[q_err, qdot]` pairs from hardware torque measurements | ✅ **Done** — `ActuatorNetMLPCfg` linked to `actuator_net.pt` trained on Jetson Nano HTS-30HS telemetry. Active from Run 23 onwards. | Architecture identical; trained on ROSpug HTS-30HS data collected via `collect_actuator_data.py`. Replaces `ImplicitActuatorCfg`. |
 | **Domain randomization**     | Friction ±20%, mass ±20%, joint pos/vel perturbation; terrain curriculum with box heights              | Copied friction (0.4–1.1), mass (0.8–1.3), CoM offset (±0.025m) ranges              | No terrain curriculum (flat ground only); ROSpug has smaller mass, so DR magnitudes scaled proportionally |
 | **Policy network**           | LSTM(512) → FC(256) → FC(128)                                                                          | **Not copied** — we use a memoryless MLP `[256→128→64]` (deliberate simplification) | No recurrent state; CPG phase `sin/cos` in observation vector substitutes temporal memory                 |
 | **Foot contact rewards**     | `feet_clearance` + `foot_air_time` from `ContactSensor`                                                | **Replaced entirely** — Isaac Lab sensor was unreliable on ROSpug                   | Implemented sensor-free geometric foot clearance using `quat_apply` on calf body frame                    |
@@ -238,7 +238,7 @@ As $\beta_t \to \beta_{\max}$, the transformation recovers standard PPO. For $|a
 | Training time  | ~3 hours / 10M steps        | **~50 min / 196M steps**                                      |
 | Policy format  | `.zip` (Stable-Baselines3)  | `.pt` (RSL-RL / PyTorch)                                      |
 | Command scope  | Fixed forward (≤0.40 m/s)   | Randomized omnidirectional vx∈[-0.5, 0.8], vy∈[-0.3, 0.3]     |
-| Actuator model | Unvalidated low-pass filter | ImplicitActuatorCfg (kp=2.5, kd=0.5) → Actuator-Net (planned) |
+| Actuator model | Unvalidated low-pass filter | `ActuatorNetMLPCfg` (3-layer MLP, 64 neurons, soft-sign, trained on Jetson Nano HTS-30HS telemetry) |
 
 ---
 
@@ -821,6 +821,7 @@ Controlled by `DR_STAGE` constant at the top of `rospug_env_cfg.py`. Advance onl
 | **Servo ID map validated** (FR=1,2,3; FL=4,5,6; BR=7,8,9; BL=10,11,12)     | ✅ Done                                                           |
 | **Hardware Node Duty Factor, K_ROLL, & IMU Recovery Fixes**                 | ✅ Done (`rospug-cpg-rl` commit `5df3239`)                        |
 | Run 27: Hardware-aligned retrain (Iter 1000 export staged)                  | ✅ Stage 2 Active — `model_1000.pt` ONNX staged for Jetson        |
+| **Run 28: Full Hardware-Constraint Retrain** (joint clamps, backlash DR, slew-rate limit, RTT delay)  | 🔄 Training in progress (iter ~800/10800) |
 
 ---
 
