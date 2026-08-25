@@ -55,6 +55,11 @@ class RospugEnv(DirectRLEnv):
         )
         self.previous_actions = torch.zeros_like(self.actions)
 
+        # Swing overtime tracking: counts consecutive steps each foot is above clearance_target.
+        # Used to penalize permanent-swing local optima (e.g. RB elevated for entire episode).
+        # Shape: (num_envs, 4) — one counter per leg. Reset to 0 when foot touches down.
+        self.swing_steps = torch.zeros(self.num_envs, 4, device=self.device)
+
         # Hardware control delay randomization buffer
         self.dt_ms = self.cfg.sim.dt * 1000.0
         self.max_delay_steps = int(math.ceil(self.cfg.ctrl_delay_range_ms[1] / self.dt_ms))
@@ -155,9 +160,15 @@ class RospugEnv(DirectRLEnv):
         # Gompertz curve: βt = β_min + (β_max - β_min) * exp(-exp(-k*(t/T - t0)))
         #   k=45.0, t0=0.034 => Reaches 30% authority at iteration 100, and ~98% by iter 500.
         T = float(self.cfg.max_iterations)  # total planned iterations
+        # ⚠️ BUG-FIX (resume): common_step_counter resets to 0 when resuming from a
+        # checkpoint even though the policy is already at iteration N. This caused the
+        # Gompertz schedule to restart at beta_t≈0.11 (fully restricted) for ~200 iters
+        # after every resume, crippling an already-trained policy.
+        # Fix: add cfg.resume_start_iter as a known offset so the schedule correctly
+        # positions itself at the checkpoint's true iteration.
         t = float(self.common_step_counter) / (
             float(self.num_envs) * float(self.cfg.num_steps_per_env)
-        )  # approx iter
+        ) + float(self.cfg.resume_start_iter)  # approx iter (resume-safe)
         k, t0 = 45.0, 0.034
         beta_min, beta_max = 0.1, 1.0
         f_t = math.exp(-math.exp(-k * (t / T - t0)))
@@ -541,6 +552,19 @@ class RospugEnv(DirectRLEnv):
                 f"roll={roll_est:+.3f} pitch={pitch_est:+.3f}"
             )
 
+        # ── Foot relative height calculation ──────────────────────────────────
+        # Absolute Z height varies from 3-5cm when feet are on the ground due to
+        # kinematic offsets. We compute 'relative' height by finding the lowest foot
+        # (which must be touching the ground) and subtracting its height.
+        # This gives true clearance: ~0cm for stance, >1.5cm for swing.
+        ground_level = torch.min(foot_height, dim=1, keepdim=True).values
+        relative_foot_height = foot_height - ground_level
+
+        # ── Swing overtime counter update ─────────────────────────────────────
+        # A foot is "in swing" when it is > 1.5cm above the lowest foot.
+        is_airborne = (relative_foot_height > 0.015).float()  # (N,4)
+        self.swing_steps = (self.swing_steps + 1.0) * is_airborne
+
         total_reward = compute_rewards(
             self.cfg.rew_scale_alive,
             self.cfg.rew_scale_terminated,
@@ -557,6 +581,7 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_foot_height,
             self.cfg.rew_scale_knee_collision,
             self.cfg.rew_scale_yaw_drift,
+            self.cfg.rew_scale_swing_overtime,
             self.cfg.foot_clearance_target,
             self.cfg.knee_clearance_target,
             self.velocity_command,
@@ -571,9 +596,10 @@ class RospugEnv(DirectRLEnv):
             self.actions,
             self.previous_actions,
             self.reset_terminated,
-            foot_height,
+            relative_foot_height,
             calf_xy_speed,
             knee_height,
+            self.swing_steps,
         )
         return total_reward
 
@@ -660,8 +686,14 @@ class RospugEnv(DirectRLEnv):
         # Terminate if knees touch the ground (less than 2cm)
         knee_collision = torch.any(knee_height < 0.02, dim=1)
 
+        # Terminate if yaw rate exceeds threshold — robot is spinning uncontrollably.
+        # At 1.5 rad/s (~85°/s) forward locomotion is impossible. Terminating here
+        # makes spin-in-place reward farming catastrophically expensive (-200 termination).
+        ang_vel_b = to_tensor(self.robot.data.root_ang_vel_b)
+        spinning = torch.abs(ang_vel_b[:, 2]) > self.cfg.max_yaw_rate
+
         # Only log terminations due to physical failure, not timeouts
-        terminated = collapsed | over_tilted | knee_collision
+        terminated = collapsed | over_tilted | knee_collision | spinning
 
         # Debug print: termination state + start height + episode length
         # Used to verify Bug-1 hypothesis: episode length should be UNCORRELATED
@@ -703,6 +735,7 @@ class RospugEnv(DirectRLEnv):
 
         self.actions[env_ids] = 0.0
         self.previous_actions[env_ids] = 0.0
+        self.swing_steps[env_ids] = 0.0
 
         # Sample delay steps for the reset environments
         min_steps = int(math.floor(self.cfg.ctrl_delay_range_ms[0] / self.dt_ms))
@@ -765,6 +798,7 @@ def compute_rewards(
     rew_scale_foot_height: float,
     rew_scale_knee_collision: float,
     rew_scale_yaw_drift: float,
+    rew_scale_swing_overtime: float,
     foot_clearance_target: float,
     knee_clearance_target: float,
     velocity_command: torch.Tensor,
@@ -782,6 +816,7 @@ def compute_rewards(
     foot_height: torch.Tensor,  # (num_envs, 4)  — z-position of foot tips
     calf_xy_speed: torch.Tensor,  # (num_envs, 4)  — XY speed of calf bodies
     knee_height: torch.Tensor,  # (num_envs, 4)  — Z height of knee joints
+    swing_steps: torch.Tensor,  # (num_envs, 4)  — consecutive steps each foot has been airborne
 ):
     rew_alive = rew_scale_alive * (1.0 - reset_terminated.float())
     rew_termination = rew_scale_terminated * reset_terminated.float()
@@ -845,7 +880,6 @@ def compute_rewards(
 
     # ── Foot clearance reward ─────────────────────────────────────────────────
     # Encourages the policy to lift feet during swing without a contact sensor.
-    # Method: reward = scale * sum_over_feet( calf_xy_speed * clamp(foot_height - target, 0) )
     rew_foot_clearance = rew_scale_foot_clearance * torch.sum(
         calf_xy_speed * torch.clamp(foot_height - foot_clearance_target, min=0.0), dim=1
     )
@@ -854,11 +888,10 @@ def compute_rewards(
     # Root cause fix for back-leg drag: the linear drag penalty is too small (~0.5% of vel reward).
     # This exponential reward makes foot lifting genuinely valuable (~60% of vel reward at peak).
     # Formula: scale * sum( swing_weight * (1 - exp(-foot_height / sigma)) )
-    # swing_weight = tanh(calf_xy_speed / 0.1) — soft gate, fires proportionally to swing speed
+    # swing_weight = tanh(calf_xy_speed / 0.05) — soft gate, fires proportionally to swing speed
     # sigma = 0.03m (3cm) — reaches 63% of max reward at 3cm clearance, saturates above 8cm
     sigma = 0.03
-    swing_weight = torch.tanh(calf_xy_speed / 0.05)  # Lowered gate: 0 at rest, ~1 at 0.1+ m/s
-    # (was / 0.1: at spd=0.05 only 46% fired; now at spd=0.05 ~84% fires — catches slow dragging)
+    swing_weight = torch.tanh(calf_xy_speed / 0.05)  
     rew_foot_height = rew_scale_foot_height * torch.sum(
         swing_weight * (1.0 - torch.exp(-torch.clamp(foot_height, min=0.0) / sigma)),
         dim=1,
@@ -879,6 +912,18 @@ def compute_rewards(
         knee_scraping_amount, dim=1
     )
 
+    # ── Swing overtime penalty ────────────────────────────────────────────────
+    # Penalizes any foot that stays in the air longer than MAX_SWING_STEPS consecutive steps.
+    # At 30 Hz, ideal swing = ~8 steps (250ms at 2Hz trot, 50% duty factor).
+    # Threshold = 12 steps (400ms) — 50% tolerance before penalty fires.
+    # This directly targets the 3-legged balance local optimum where RB was permanently elevated.
+    # Magnitude: at 20 overtime steps with foot_height=0.08m: -0.5 * 20 * 0.08 = -0.8/step.
+    MAX_SWING_STEPS = 12.0
+    overtime_steps = torch.clamp(swing_steps - MAX_SWING_STEPS, min=0.0)  # (N,4)
+    rew_swing_overtime = rew_scale_swing_overtime * torch.sum(
+        overtime_steps * torch.clamp(foot_height, min=0.0), dim=1
+    )
+
     total_reward = (
         rew_alive
         + rew_termination
@@ -895,5 +940,6 @@ def compute_rewards(
         + rew_foot_height
         + rew_knee_collision
         + rew_yaw_drift
+        + rew_swing_overtime
     )
     return total_reward

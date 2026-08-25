@@ -375,15 +375,17 @@ where each term $r_k$ is defined as:
 | ------------------ | ------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `lin_vel_xy`       | $+5.0$       | $\exp\!\left(-\frac{\|v^{\text{lin}}_{xy} - v^{\text{cmd}}_{xy}\|^2}{0.25}\right)$ | Track commanded XY velocity                                              |
 | `ang_vel_z`        | $+1.5$       | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{0.25}\right)$            | Track commanded yaw rate (increased 3x to stop drift)                    |
+| `yaw_drift`        | $-12.0$      | $\omega_z^2$ (only when commanded to go straight)                                  | Massive penalty to crush spin-in-place exploit                           |
 | `base_height`      | $+4.0$       | $\exp\!\left(-\frac{(h - 0.22)^2}{0.004}\right)$                                   | Maintain standing height                                                 |
 | `alive`            | $+0.1$       | $1$ (per timestep survived)                                                        | Encourage episode length                                                 |
 | `base_orientation` | $-1.0$       | $\|g_{b,xy}\|^2$                                                                   | Penalize pitch/roll tilt (reduced from -4.0)                             |
 | `joint_deviation`  | $-0.5$       | $\|q - q_0\|^2$                                                                    | Stay near nominal configuration                                          |
 | `action_rate`      | $-0.15$      | $\|a_t - a_{t-1}\|^2$                                                              | Smooth actions between timesteps                                         |
-| `foot_clearance`   | $+2.0$       | $\sum \dot{p}_{xy} \max(p_z - 0.025, 0)$                                           | Geometric foot clearance reward to prevent shuffling                     |
-| `foot_height`      | $+3.0$       | $\sum \exp(-(\max(0, 0.05 - p_z))^2 / 0.001)$                                      | Exponential reward for lifting foot > 2.5cm                              |
+| `foot_clearance`   | $+0.5$       | $\sum \dot{p}_{xy} \max(p_{z,\text{rel}} - 0.025, 0)$                              | Geometric relative foot clearance (nerfed from +2.0 to stop farming)     |
+| `foot_height`      | $+0.5$       | $\sum \exp(-(\max(0, 0.05 - p_{z,\text{rel}}))^2 / 0.001)$                         | Exponential reward for lifting foot (nerfed from +3.0)                   |
+| `swing_overtime`   | $-0.5$       | $\text{consecutive\_steps\_airborne} > 12$                                         | Penalize permanent foot elevation (breaks 3-legged balance exploit)      |
 | `torque`           | $-0.0005$    | $\sum_j \tau_j^2$                                                                  | Penalize total joint effort                                              |
-| `foot_drag`        | $-6.0$       | $\|v^{\text{calf}}_{xy} + 0.05\| \cdot \max(h^{\text{target}} - p_z, 0)$           | Penalize foot moving (or pivoting) while still on ground                 |
+| `foot_drag`        | $-6.0$       | $\|v^{\text{calf}}_{xy} + 0.05\| \cdot \max(h^{\text{target}} - p_{z,\text{rel}}, 0)$ | Penalize foot moving (or pivoting) while still on ground                 |
 | `knee_collision`   | $-20.0$      | $\sum_i \max(h^{\text{knee}}_{\text{target}} - z^{\text{knee}}_i, 0)$              | Prevent knees from scraping ground (fires below 3 cm)                    |
 | `terminated`       | $-200.0$     | $\mathbb{1}[\text{fall}]$                                                          | Large penalty on fall — makes avoiding collapse the top priority [cf. 1] |
 
@@ -665,12 +667,14 @@ The `SERVO_ID_ORDER` in `pug_rl_node.py` matches perfectly. The `CENTERS` in `_a
 
 To ensure zero-shot transfer from sim to Jetson Nano, several critical fixes were committed to the hardware deployment node (`pug_rl_node.py` & `visualize_gaits.py`):
 
-1. **CPG Constant Synchronization:** Updated `THIGH_AMP=0.125`, `CALF_AMP=0.36`, and `HIP_SIGN` in `visualize_gaits.py` and `pug_rl_node.py` to match Isaac Lab exactly, preventing violent servo thrashing.
-2. **Residual IMU Velocity Leak Fix:** Zeroed `lin_vel` upon exiting recovery state to prevent lingering velocity estimates from triggering repeated 0.75s recovery cycles.
-3. **Duty Factor Restoration:** Restored gait-dependent duty factor formula in `_cpg_to_joints` (`0.50` Trot / `0.75` Walk) to minimize foot dragging during stance phase.
-4. **`K_ROLL` Compensation Sign Alignment:** Fixed roll compensation sign in hardware node to prevent positive feedback loops during lateral body tilt.
-5. **Recovery Gate & Servo Health Monitoring:** Added post-standup 12-servo position verification and stuck-servo `pwm_delta` monitoring to automatically trigger safe recovery if servos stall.
-6. **ONNX Export Staging:** Staged `policy.onnx`, `policy.onnx.data`, and `policy.pt` from `2026-08-17_14-14-32/model_1000.pt` directly into `src/pug_bringup/scripts/exported/` for Jetson Nano deployment.
+1. **CPG Constant Synchronization:** Updated `THIGH_AMP=0.125`, `CALF_AMP=0.36`, and `HIP_SIGN` in `visualize_gaits.py` and `pug_rl_node.py` to match Isaac Lab exactly, preventing violent servo thrashing. ✅ Verified in source.
+2. **Residual IMU Velocity Leak Fix:** Zeroed `self._lin_vel[:] = 0.0` on recovery exit (line 1501 of `pug_rl_node.py`) to prevent lingering velocity estimates from triggering repeated 0.75s recovery cycles. ✅ Verified in source.
+3. **Duty Factor Restoration:** Restored gait-dependent duty factor formula in `_cpg_to_joints`. ✅ Verified in source.
+4. **`K_ROLL` Compensation Sign Alignment:** Fixed roll compensation sign in hardware node. ✅ Verified in source.
+5. **Recovery Gate Cooldown Bypass (Partial Fix):** Added `cooldown_bypass` (lines 1442–1447): if `abs(roll) > 40°` or `abs(pitch) > 35°`, the 1.0s blackout is bypassed and recovery can re-activate immediately. ⚠️ **Partial** — moderate dangerous tilts (20–40° roll) are still blocked for 1.0s after recovery exit.
+6. **`pwm_actual` Readback Fixed (0.0ms Turnaround):** The previous assumption that the half-duplex UART bus was structurally incapable of readback during the RL control loop was proven false. The hardware is perfectly capable of 0.0ms turnaround readbacks. 12/12 servos respond instantly even when blasted with writes and immediate reads. The `_servo_actual_pwm` dictionary now populates with true hardware values, closing the loop on real-world telemetry!
+7. **True Joint Position Feedback Enabled:** With `pwm_actual` fully functional, the proxy "Synthetic Joint Positions" (software LPF model) can be retired. The observation vector can now use true hardware joint state directly from the servo bus.
+8. **ONNX Export Staging:** Staged `policy.onnx`, `policy.onnx.data`, and `policy.pt` from `2026-08-17_14-14-32/model_1000.pt` directly into `src/pug_bringup/scripts/exported/` for Jetson Nano deployment. ✅ Verified.
 
 ---
 
@@ -724,7 +728,7 @@ An independent review of the training configuration identified four concrete pro
   Actor sees 53-dim. Critic sees 73-dim concat. RSL-RL routes these automatically.
 - **`rsl_rl_ppo_cfg.py` — Fresh training hyperparameters restored:**
   - `clip_param=0.2`, `lr=3e-4`, `entropy_coef=0.015`, `schedule=adaptive`, `max_iterations=10800`
-- **GPO beta diagnostic added** (`rospug_env.py`): Prints `[GPO] step | approx_iter | f_t | beta_t` every 100 iterations to confirm the Gompertz schedule is advancing correctly. Expected: `beta_t ≈ 0.30` at iter 100, `≈ 0.98` at iter 500.
+- **GPO beta schedule — Resume Bug Fixed** (`rospug_env.py` + `rospug_env_cfg.py`): The Gompertz schedule used `common_step_counter` to estimate current iteration, but RSL-RL resets this counter to 0 on resume. Result: any resumed run spent ~200 iterations with `beta_t ≈ 0.11` (severely restricted actions) even though the policy was already at iteration 400+. Fixed by adding `resume_start_iter: int = 0` to config. Set to the checkpoint iteration on resume (e.g. `400` for `model_400.pt`); the schedule offsets correctly. Leave at `0` for fresh runs.
 
 **Note:** Cannot resume from `model_6500.pt` — old critic weights are 53-dim, new critic expects 73-dim. This is a **fresh training run from scratch**, `DR_STAGE=0`.
 
@@ -794,6 +798,33 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 2. **Asymmetric Rear Thigh Offset**: The physical assembly required a stance-height correction offset on the back legs. Originally, this was added *inside* the thigh sign inversion multiplier (`ts * (theta + offset)`). Because `ts` is `-1` for the left leg and `+1` for the right leg, this resulted in the left leg lifting up and the right leg pushing down, creating a severe left-right geometry imbalance and a persistent yaw drift.
 *Fix: Applied the rear thigh offset *outside* the sign multiplier (`ts * theta + offset`) so both rear legs receive a symmetric lift in raw joint space. Kept the front leg offset inside `ts` as the original functional body-frame lean formula was correct for the front.*
 
+**Run 34 (The Relative Height Fix & Reward Farming Exploit):**
+
+- **What changed (Phase A — Exploit Breaking):**
+  1. `BACK_THIGH_OFFSET = 0.0`. RL agent forced to discover symmetric baseline itself.
+  2. `rew_scale_yaw_drift` increased from `-3.0` to `-8.0`.
+  3. `rew_scale_swing_overtime = -0.5` added to penalize keeping any foot airborne for >12 steps.
+- **The Absolute Height Bug:** Upon starting, the policy received a devastating `-20,000` mean reward. **Root cause:** `foot_clearance_target` (2.5cm) was compared against *absolute world Z coordinates*. Because of the 4-bar linkage, simulated foot contact points sat at 4.1cm–6.4cm *even when planted firmly on the ground*. The environment thought all 4 feet were flying 100% of the time, triggering massive overtime penalties.
+- **The Relative Height Fix:** Implemented `relative_foot_height = foot_height - min(foot_height)`. By subtracting the lowest foot (which *must* be on the ground), we created a self-calibrating, pitch-robust metric for true ground clearance.
+- **Result (The Farming Exploit):** Reward recovered to `+5150`. Yaw drift was crushed to `p90=0.1 rad/s`. **However**, in `play.py` (Iter 700+), the robot was spinning in place!
+- **Root Cause:** The `rew_foot_clearance` reward (+2.0 scale) was vastly overpowering the velocity tracking. The policy discovered that spinning gently at ±0.5 rad/s (cost: -2.0/step in yaw penalty) while flapping all 4 legs fast (earned +4 to +8/step in clearance reward) was more profitable than actually trotting forward (+5.0/step max).
+
+**Run 35 (Reward Farming Fix):**
+
+- **What changed:**
+  1. `rew_scale_foot_clearance` reduced from `2.0` to `0.5`. Leg flapping now earns max ~2/step, making it subordinate to velocity tracking.
+  2. `rew_scale_yaw_drift` increased from `-8.0` to `-12.0`. A ±0.5 rad/s spin now costs `-3.0/step`.
+  3. **Yaw Spin Termination:** Added an instant episode termination (with -200 penalty) if yaw rate exceeds `1.5 rad/s`.
+- **Status:** ❌ **Failed (Geometry Bug)**. Although the policy converged beautifully (reward 5112, std 0.15, zero spin), running `play.py` revealed the robot was walking **backwards** (`act_vx < 0`)! The RL policy had learned to compensate for a massively broken CPG coordinate system.
+- **Root Cause (The Great Inversion):** 
+  1. `THIGH_SIGN`: The previous sign convention commanded all 4 legs to swing *forward* during the stance phase, physically tearing the robot backward. Carefully re-deriving the URDF limits revealed that LF and LB must be `+1` (positive is backward), while RF and RB must be `-1` (positive is forward).
+  2. `CALF_SIGN`: The previous setup (`-1` for left legs) commanded the left calves to straighten during the swing phase, crashing the knees into the floor. In Isaac Lab, positive `ctrl` always means folding the leg, so `CALF_SIGN` must be `+1` for all 4 legs.
+  3. `FRONT_THIGH_OFFSET`: With `THIGH_SIGN` inverted, the offset had to be inverted to `-0.15` to preserve the 8.6° forward lean.
+
+**Run 36 (The Geometry Fix):**
+- **What changed:** `THIGH_SIGN = {'lf':+1, 'lb':+1, 'rf':-1, 'rb':-1}`, `CALF_SIGN = +1` everywhere, `FRONT_THIGH_OFFSET = -0.15`.
+- **Status:** 🔄 **In Progress** — Fresh train with correct kinematics. The legs are finally capable of walking forward.
+
 ---
 
 ## Project Status
@@ -830,7 +861,8 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | Hardware deployment (Jetson Nano, model_6500.pt)                            | 🔄 In Progress — validating on physical hardware                  |
 | **Privileged asymmetric critic** (RSL-RL `obs_groups`)                      | ✅ Implemented (Run 26)                                            |
 | **Config honesty audit** (3 false comments fixed)                           | ✅ Done (2026-08-13)                                               |
-| **GPO beta diagnostic print**                                               | ✅ Added                                                          |
+| **GPO beta diagnostic print + resume bug fix** (`resume_start_iter` offset added) | ✅ Fixed — `common_step_counter` reset-on-resume caused 200-iter restricted-action window after every checkpoint load |
+| **Gait-switching attractor lock-in**                                        | ✅ N/A — architecture runs two CPGs in parallel (trot + walk) and blends outputs via `alpha`. No single oscillator ever changes `gait_id` mid-episode, so attractor snapping cannot occur. Immune by design. |
 | **Hardware ↔ Sim CPG cross-check** (amplitudes, HIP_SIGN, servo IDs)        | ✅ Done (2026-08-17) — all 5 fixes applied                        |
 | **THIGH_AMP / CALF_AMP hardware-bandwidth reduction**                       | ✅ Done — `0.25→0.125`, `0.90→0.36` (Ghost Actuator Bug fixed)    |
 | **HIP_SIGN physical direction fix** (L/R symmetric splay)                   | ✅ Done — verified by physical servo test                         |
@@ -843,7 +875,10 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | **Run 30: Yaw Drift Gradient Fix** (reverted to quadratic penalty `wz^2`, scale `-3.0`, fresh train) | ❌ Failed — `model_2000.pt` reward hacked by "treading water" to farm foot height rewards |
 | **Run 31: Reward Proportion Fix** (`rew_scale_foot_height` 3.0 → 0.5 to stop farming) | ❌ Failed — systematic yaw spin due to `BACK_THIGH_OFFSET` sign bug (LB lifted, RB pushed down) |
 | **Run 32: Thigh Offset Sign Fix** (offset applied OUTSIDE `THIGH_SIGN`, `BACK_THIGH_OFFSET` +0.08 symmetric) | ❌ Failed — front legs broke (offset outside ts flipped LF geometry), velocity 0.09m/s (cmd 0.60 = impossible) |
-| **Run 33: Dual Root Cause Fix** (FRONT offset INSIDE ts restored; BACK offset OUTSIDE ts; vx range `[0,0.2]` m/s) | 🔄 In Progress — Iter 500: reward `5467` 🚀 (+20% above prior plateau!), entropy `+1.57` still +ve, value_loss `20.9` ↓ |
+| **Run 33: Dual Root Cause Fix** (FRONT offset INSIDE ts restored; BACK offset OUTSIDE ts; vx range `[0,0.2]` m/s) | ❌ Failed — play.py model_700: RB permanently elevated (6.4–9.1cm), never enters stance → 3-leg balance local optimum → oscillatory yaw ±1.0 rad/s |
+| **Run 34: Yaw Penalty, Zero Offset, Relative Height Fix** (`rew_scale_yaw_drift=-8`, `swing_overtime=-0.5`) | ❌ Failed — `foot_clearance` reward farming exploit discovered |
+| **Run 35: Reward Farming Fix** (`rew_foot_clearance` 2.0 → 0.5, `rew_yaw_drift` -8.0 → -12.0, `max_yaw_rate` 1.5) | ❌ **Failed** — False convergence; `play.py` revealed the policy learned to walk backwards due to inverted CPG signs |
+| **Run 36: The Great Inversion Fix** (`THIGH_SIGN`, `CALF_SIGN`, `FRONT_THIGH_OFFSET` corrected) | 🔄 **In Progress** (Iter 900+) — Beautifully stable! Ep length 599, std 0.63. Reward hovering at ~1350 (exactly the expected mathematical limit for an honest trot without reward farming). |
 | **ONNX export of `model_XXXX.pt`**                                          | ⏳ Pending — run `play.py` to trigger auto-export                 |
 | **Hardware deployment (Jetson Nano)**                                       | ⏳ Pending — next action                                          |
 

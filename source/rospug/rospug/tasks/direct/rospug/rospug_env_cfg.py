@@ -99,6 +99,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Training plan uses (17, 31) matching HW_CHARACTERISATION_README p5-p95 estimate.
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
+    max_yaw_rate = 1.5  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
+    resume_start_iter: int = 0
+    # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
+    # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
+    # Leave at 0 for fresh training from scratch.
     max_iterations: int = (
         10800  # Must match PPORunnerCfg.max_iterations; used by GPO beta_t schedule
     )
@@ -112,7 +117,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
         1.5  # Increased to force precise heading tracking and eliminate drift
     )
     rew_scale_yaw_drift = (
-        -3.0  # Reverted back to -3.0 with quadratic penalty to strongly kill spin.
+        -12.0  # Run 35 fix: increased from -8.0. The policy found spinning-in-place
+               # to be profitable because foot_clearance reward earned from fast-spinning
+               # legs outweighed the yaw penalty at low wz (~-2/step at ±0.5 rad/s).
+               # At -12.0: ±0.5 rad/s costs -3.0/step, ±1.0 rad/s costs -12.0/step.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_rate = (
         -0.15
@@ -139,7 +147,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
         -0.5
     )  # Penalty for large excursions from nominal joint pos
     rew_scale_foot_clearance = (
-        2.0  # Reward proportional to foot height × swing speed (sensor-free)
+        0.5  # Run 35 fix: reduced from 2.0. At 2.0 with 4 fast-swinging legs,
+             # this alone earned ~4-8/step from spinning in place, outweighing the
+             # velocity reward (+5.0). The foot_clearance reward must stay clearly
+             # subordinate to the velocity tracking reward.
     )
     rew_scale_foot_drag = (
         -6.0
@@ -151,6 +162,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
     rew_scale_knee_collision = (
         -20.0
     )  # Strong penalty if knee drops below 3cm above ground
+    rew_scale_swing_overtime = (
+        -0.5  # Penalty for any foot staying airborne > 12 consecutive steps (~400ms).
+              # At 30Hz trot (2Hz), ideal swing = ~8 steps. 12 steps = 50% tolerance.
+              # Magnitude at 20 overtime steps, foot_height=0.08m: -0.5×20×0.08 = -0.8/step.
+              # Directly targets 3-legged balance local optimum (RB permanently elevated).
+    )
     foot_clearance_target = (
         0.025  # Min clearance [m] above ground to earn reward (2.5 cm)
     )

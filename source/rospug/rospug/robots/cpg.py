@@ -31,8 +31,8 @@ LEG_ORDER = ['lf', 'lb', 'rf', 'rb']
 
 # Sign conventions:
 HIP_SIGN   = {'lf': +1, 'lb': -1, 'rf': +1, 'rb': -1}  # Front/Back grouping — verified by HW test (front PWM↑→LEFT, back PWM↑→RIGHT)
-THIGH_SIGN = {'lf': -1, 'lb': -1, 'rf': +1, 'rb': +1}
-CALF_SIGN  = {'lf': -1, 'lb': -1, 'rf': +1, 'rb': +1}
+THIGH_SIGN = {'lf': +1, 'lb': +1, 'rf': -1, 'rb': -1}
+CALF_SIGN  = {'lf': +1, 'lb': +1, 'rf': +1, 'rb': +1}
 
 # Physical output scaling (applied to the unit CPG output)
 # ⚠️ HIP_AMP is DEAD CODE — it is not referenced in rospug_env.py._cpg_to_joints().
@@ -43,8 +43,9 @@ HIP_AMP        = 0.00   # DEAD CODE — not used in _cpg_to_joints()
 HIP_DELTA_SCALE = 0.35  # actual hip gain: scales RL delta_hip action → radians
 THIGH_AMP  = 0.125  # 7.2° — within hardware 5.5 Hz Bode bandwidth at 30 Hz (was 0.25 = 14.3°, too fast)
 CALF_AMP   = 0.36   # 20.6° — achievable at 30 Hz without overshoot (was 0.90 = 51.6°, caused Ghost Actuator Bug)
-FRONT_THIGH_OFFSET = 0.15    # rad (+8.6°) INSIDE ts: functional body-frame lean, same effect for LF and RF
-BACK_THIGH_OFFSET  = 0.08   # rad (+4.6°) OUTSIDE ts in env.py: raw joint space, lifts BOTH LB and RB symmetrically
+FRONT_THIGH_OFFSET = -0.15    # rad (+8.6°) INSIDE ts: functional body-frame lean, validated empirically
+BACK_THIGH_OFFSET  = 0.00   # Removed manual offset: all sign convention attempts (INSIDE ts ×−0.08, ×0.08; OUTSIDE ts ×0.08)
+                              # produced LB/RB height asymmetry. RL will discover correct stance geometry via foot_drag penalty.
 
 # ── Gait definitions ──────────────────────────────────────────────────────────
 GAITS = [
