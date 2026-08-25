@@ -878,7 +878,7 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | **Run 33: Dual Root Cause Fix** (FRONT offset INSIDE ts restored; BACK offset OUTSIDE ts; vx range `[0,0.2]` m/s) | ❌ Failed — play.py model_700: RB permanently elevated (6.4–9.1cm), never enters stance → 3-leg balance local optimum → oscillatory yaw ±1.0 rad/s |
 | **Run 34: Yaw Penalty, Zero Offset, Relative Height Fix** (`rew_scale_yaw_drift=-8`, `swing_overtime=-0.5`) | ❌ Failed — `foot_clearance` reward farming exploit discovered |
 | **Run 35: Reward Farming Fix** (`rew_foot_clearance` 2.0 → 0.5, `rew_yaw_drift` -8.0 → -12.0, `max_yaw_rate` 1.5) | ❌ **Failed** — False convergence; `play.py` revealed the policy learned to walk backwards due to inverted CPG signs |
-| **Run 36: The Great Inversion Fix** (`THIGH_SIGN`, `CALF_SIGN`, `FRONT_THIGH_OFFSET` corrected) | 🔄 **In Progress** (Iter 900+) — Beautifully stable! Ep length 599, std 0.63. Reward hovering at ~1350 (exactly the expected mathematical limit for an honest trot without reward farming). |
+| **Run 36: The Great Inversion Fix** (`THIGH_SIGN`, `CALF_SIGN`, `FRONT_THIGH_OFFSET` corrected) | 🔄 **In Progress** (Iter 900+) — Stable metrics in training (Reward ~1350, EpLen 599). Note: `play.py` evaluation at Iter 900 fails (frog-jumping/spinning) because `play.py` grants full `beta_t=1.0` authority, whereas training is still clamping noise at `0.82`. Must wait for Iter 2000+ convergence. |
 | **ONNX export of `model_XXXX.pt`**                                          | ⏳ Pending — run `play.py` to trigger auto-export                 |
 | **Hardware deployment (Jetson Nano)**                                       | ⏳ Pending — next action                                          |
 
