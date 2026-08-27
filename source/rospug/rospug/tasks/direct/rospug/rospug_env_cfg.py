@@ -32,7 +32,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 1→2: Friction DR doesn't destabilize
 # ═══════════════════════════════════════════════════════════════════════════════
 DR_STAGE: int = (
-    2  # Stage 0: Fresh retrain with hardware-bandwidth amplitudes (THIGH_AMP=0.125, CALF_AMP=0.36)
+    1  # Stage 0: Fresh retrain with hardware-bandwidth amplitudes (THIGH_AMP=0.125, CALF_AMP=0.36)
 )
 
 
@@ -82,13 +82,14 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
 
     # ── Custom parameters ──────────────────────────────────────────────────────
-    velocity_command = [0.15, 0.0, 0.0]  # [v_x, v_y, omega_yaw] m/s, rad/s
+    velocity_command = [0.30, 0.0, 0.0]  # [v_x, v_y, omega_yaw] m/s, rad/s
     # CALIBRATED: Physical max speed analysis —
-    #   max_stride = 2 × max_thigh_amp × leg_len = 2×0.375×0.12 ≈ 0.09m
-    #   at 2Hz trot → max_speed ≈ 0.18 m/s. Set to 0.15 for conservative margin.
-    #   Training range: vx ∈ [0.0, 0.20] (set in _reset_idx).
-    #   Old 0.60 m/s was 4× impossible, causing frustration dynamics and yaw spin.
-    # ⚠️  Must be within training range: vx ∈ [-0.5, 0.8]
+    #   max_stride = 2 × THIGH_AMP × leg_len = 2×0.125×0.12 ≈ 0.03m
+    #   at 2Hz trot → max_speed ≈ 0.06–0.10 m/s (hardware-limited)
+    #   Training range: vx ∈ [0.20, 0.40] with σ²=0.05 reward kernel.
+    #   Raised floor from 0.0 → 0.20: at cmd=0.15 and σ²=0.25, standing still earned 91%
+    #   of max reward. The policy rationally preferred stillness. New range forces real motion.
+    # ⚠️  Must be within training range: vx ∈ [0.20, 0.40]
     # Used as play.py eval command (training randomizes this on reset)
     action_scale = 0.5  # CPG delta scale [rad]
     ctrl_delay_range_ms = (
@@ -118,9 +119,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
     rew_scale_yaw_drift = (
         -12.0  # Run 35 fix: increased from -8.0. The policy found spinning-in-place
-               # to be profitable because foot_clearance reward earned from fast-spinning
-               # legs outweighed the yaw penalty at low wz (~-2/step at ±0.5 rad/s).
-               # At -12.0: ±0.5 rad/s costs -3.0/step, ±1.0 rad/s costs -12.0/step.
+        # to be profitable because foot_clearance reward earned from fast-spinning
+        # legs outweighed the yaw penalty at low wz (~-2/step at ±0.5 rad/s).
+        # At -12.0: ±0.5 rad/s costs -3.0/step, ±1.0 rad/s costs -12.0/step.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_rate = (
         -0.15
@@ -148,9 +149,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )  # Penalty for large excursions from nominal joint pos
     rew_scale_foot_clearance = (
         0.5  # Run 35 fix: reduced from 2.0. At 2.0 with 4 fast-swinging legs,
-             # this alone earned ~4-8/step from spinning in place, outweighing the
-             # velocity reward (+5.0). The foot_clearance reward must stay clearly
-             # subordinate to the velocity tracking reward.
+        # this alone earned ~4-8/step from spinning in place, outweighing the
+        # velocity reward (+5.0). The foot_clearance reward must stay clearly
+        # subordinate to the velocity tracking reward.
     )
     rew_scale_foot_drag = (
         -6.0
@@ -164,9 +165,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )  # Strong penalty if knee drops below 3cm above ground
     rew_scale_swing_overtime = (
         -0.5  # Penalty for any foot staying airborne > 12 consecutive steps (~400ms).
-              # At 30Hz trot (2Hz), ideal swing = ~8 steps. 12 steps = 50% tolerance.
-              # Magnitude at 20 overtime steps, foot_height=0.08m: -0.5×20×0.08 = -0.8/step.
-              # Directly targets 3-legged balance local optimum (RB permanently elevated).
+        # At 30Hz trot (2Hz), ideal swing = ~8 steps. 12 steps = 50% tolerance.
+        # Magnitude at 20 overtime steps, foot_height=0.08m: -0.5×20×0.08 = -0.8/step.
+        # Directly targets 3-legged balance local optimum (RB permanently elevated).
     )
     foot_clearance_target = (
         0.025  # Min clearance [m] above ground to earn reward (2.5 cm)

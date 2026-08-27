@@ -774,7 +774,9 @@ class RospugEnv(DirectRLEnv):
             #   at 2 Hz trot: max speed ≈ 0.09m × 2 = 0.18 m/s
             # Training on 0.60–0.80 m/s is PHYSICALLY IMPOSSIBLE for this robot, causing
             # frustration dynamics where the policy abandons velocity tracking entirely.
-            vx = torch.zeros(num_reset, device=self.device).uniform_(0.0, 0.20)
+            # Raised floor from 0.0 → 0.20 so every episode demands real forward motion.
+            # At vx=0.20 cmd with σ²=0.05, standing still earns only 30% of max velocity reward.
+            vx = torch.zeros(num_reset, device=self.device).uniform_(0.20, 0.40)
             vy = torch.zeros(num_reset, device=self.device)
             yaw = torch.zeros(num_reset, device=self.device)
 
@@ -848,7 +850,10 @@ def compute_rewards(
     lin_vel_error = torch.sum(
         torch.square(velocity_command[:, :2] - root_lin_vel_b[:, :2]), dim=1
     )
-    rew_lin_vel_xy = rew_scale_lin_vel_xy * torch.exp(-lin_vel_error / 0.25)
+    # σ²=0.05 (tightened from 0.25). At σ²=0.25, standing still with cmd=0.15 earned 91% of
+    # max reward — the policy rationally preferred stillness. At σ²=0.05, standing still earns
+    # only 64%, making forward locomotion genuinely worth pursuing.
+    rew_lin_vel_xy = rew_scale_lin_vel_xy * torch.exp(-lin_vel_error / 0.05)
 
     # Angular velocity tracking (yaw) — exponential kernel, σ²=0.25
     ang_vel_error = torch.square(velocity_command[:, 2] - root_ang_vel_b[:, 2])

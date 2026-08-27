@@ -31,7 +31,7 @@ LEG_ORDER = ['lf', 'lb', 'rf', 'rb']
 
 # Sign conventions:
 HIP_SIGN   = {'lf': +1, 'lb': -1, 'rf': +1, 'rb': -1}  # Front/Back grouping — verified by HW test (front PWM↑→LEFT, back PWM↑→RIGHT)
-THIGH_SIGN = {'lf': +1, 'lb': +1, 'rf': -1, 'rb': -1}
+THIGH_SIGN = {'lf': +1, 'lb': -1, 'rf': +1, 'rb': -1}  # Derived from HW node: LF/RF: +ctrl=FWD → need ctrl<0 during stance → ts=+1. LB/RB: -ctrl=FWD → need ctrl>0 during stance → ts=-1.
 CALF_SIGN  = {'lf': +1, 'lb': +1, 'rf': +1, 'rb': +1}
 
 # Physical output scaling (applied to the unit CPG output)
