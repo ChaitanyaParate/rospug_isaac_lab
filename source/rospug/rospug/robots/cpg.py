@@ -49,9 +49,12 @@ THIGH_AMP  = 0.125  # 7.2° — within hardware 5.5 Hz Bode bandwidth at 30 Hz (
 CALF_AMP   = 0.80   # 45.8° — hardware-validated open-loop value (visualize_gaits.py).
                     # Previously 0.90 in sim, but HW used 0.80. Aligning to 0.80 ensures
                     # RL delta_thigh actions modulate the same physical amplitude.
-FRONT_THIGH_OFFSET = -0.15    # rad (+8.6°) INSIDE ts: functional body-frame lean, validated empirically
-BACK_THIGH_OFFSET  = 0.00   # Removed manual offset: all sign convention attempts (INSIDE ts ×−0.08, ×0.08; OUTSIDE ts ×0.08)
-                              # produced LB/RB height asymmetry. RL will discover correct stance geometry via foot_drag penalty.
+FRONT_THIGH_OFFSET = 0.00    # MUST stay 0.0! The forward lean is encoded in init_state
+                               # (lf_thigh=-0.15, rf_thigh=+0.15). Applying ANY offset here
+                               # via ts*(theta+offset) CANCELS the init_state lean because
+                               # ts*offset = +0.15 for lf and -0.15 for rf, perfectly undoing
+                               # the init_state ±0.15. Validated: visualize_gaits.py also uses 0.0.
+BACK_THIGH_OFFSET  = 0.00   # Rear legs: RL discovers correct stance geometry via foot_drag penalty.
 
 # ── Gait definitions ────────────────────────────────────────────────
 # Periods from visualize_gaits.py — hardware-validated on physical ROSPug.

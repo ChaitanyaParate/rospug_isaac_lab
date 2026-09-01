@@ -200,24 +200,14 @@ class RospugEnv(DirectRLEnv):
 
         delta_thigh = safe_actions[:, :4]
         delta_hip = safe_actions[:, 4:8]
-        alpha = (safe_actions[:, 8] + 1.0) / 2.0
-
-        omega_blend = (
-            alpha * self.cpg_trot.native_omega
-            + (1.0 - alpha) * self.cpg_walk.native_omega
-        )
-        self.cpg_trot.omega[:] = omega_blend.unsqueeze(1)
-        self.cpg_walk.omega[:] = omega_blend.unsqueeze(1)
+        # Pure Trot — no gait blending. alpha is fixed at 1.0.
+        # Walk oscillator is not stepped to save compute.
 
         theta_trot = self.cpg_trot.step(dt)
-        theta_walk = self.cpg_walk.step(dt)
 
         ctrl_trot = self._cpg_to_joints(theta_trot, delta_thigh, delta_hip, 1)
-        ctrl_walk = self._cpg_to_joints(theta_walk, delta_thigh, delta_hip, 3)
 
-        target_pos = (
-            alpha.unsqueeze(1) * ctrl_trot + (1.0 - alpha.unsqueeze(1)) * ctrl_walk
-        )
+        target_pos = ctrl_trot
         target_pos += to_tensor(self.robot.data.default_joint_pos)
 
         # ── Lazy-init joint limit tensors (computed once, cached as class members) ──
@@ -316,12 +306,17 @@ class RospugEnv(DirectRLEnv):
         v = torch.abs(self.velocity_command[:, 0])
 
         if gait_id == 1:
-            dynamic_duty_factor = torch.clamp(0.50 - 0.25 * v, 0.40, 0.50)
-            # Rear calf mult calibrated to match hardware pug_rl_node.py frozen value:
+            # Trot: duty_factor from visualize_gaits.py (hardware-validated).
+            # MUST be >= 0.50: if duty < 0.50, each diagonal pair has < 50% stance,
+            # so total stance coverage = 2*duty < 1.0 → FLIGHT PHASE where all 4 legs
+            # are airborne simultaneously. At v=0.30: duty=0.425 → 120ms free-fall → 7cm drop
+            # → guaranteed collapse. Fix: floor at 0.60 to always keep >=2 legs grounded.
+            dynamic_duty_factor = torch.clamp(0.65 - 0.10 * v, 0.60, 0.65)
+            # Rear calf mult calibrated to match hardware pug_rl_node.py:
             # c_amp_rear = 1.65 rad (hardware). With CALF_AMP=0.80: mult = 1.65/0.80 = 2.0625.
             back_calf_amp_mult = 2.0625
         else:
-            dynamic_duty_factor = torch.clamp(0.75 - 0.375 * v, 0.60, 0.75)
+            dynamic_duty_factor = torch.clamp(0.75 - 0.10 * v, 0.70, 0.75)
             # Walk: rear = 0.90 rad (hardware BACK_CALF_AMP). With CALF_AMP=0.80: mult = 0.90/0.80 = 1.125.
             back_calf_amp_mult = 1.125
 
@@ -359,22 +354,16 @@ class RospugEnv(DirectRLEnv):
                 hip_base = -0.8 * roll
 
             ctrl[:, j_hip] = hs * (curr_hip_amp * theta[:, cpg_hip]) + hip_base
+
+            # Thigh: pure oscillation delta from default_joint_pos (= init_state).
+            # The forward lean (lf=-0.15, rf=+0.15 in URDF) lives ONLY in init_state.
+            # FRONT_THIGH_OFFSET MUST be 0.0 — any nonzero value inside ts*(amp*theta+offset)
+            # self-cancels: ts*offset = +0.15 for lf (ts=-1), -0.15 for rf (ts=+1),
+            # which exactly undoes the init_state ±0.15 lean, producing straight legs.
             thigh_offset = (
                 FRONT_THIGH_OFFSET if leg in ("lf", "rf") else BACK_THIGH_OFFSET
-            )
-            # FRONT legs: offset is applied INSIDE ts — the original formula.
-            # ts*(theta+offset) means the offset is in the FUNCTIONAL body-frame space,
-            # so both LF (ts=-1) and RF (ts=+1) get the SAME physical forward lean.
-            # Example: FRONT_THIGH_OFFSET=+0.15 → LF ctrl=-0.15, RF ctrl=+0.15
-            # Both joints are at their "forward lean" position. ✅
-            #
-            # BACK legs: offset is applied OUTSIDE ts — to fix left/right asymmetry.
-            # With offset INSIDE: LB gets +0.08 body-frame, RB gets -0.08 body-frame → asymmetric.
-            # With offset OUTSIDE: both LB and RB get +0.08 raw joint space → symmetric lift. ✅
-            if leg in ("lf", "rf"):
-                ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset)
-            else:  # lb, rb
-                ctrl[:, j_thigh] = ts * curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset
+            )  # Both are 0.0; kept for extensibility.
+            ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset)
 
             # Calf: swing phase folds the knee up; stance phase holds a bent position.
             # For rear legs, c_amp=1.65 gives swing clearance but also drives stance TOO DEEP,
@@ -434,7 +423,7 @@ class RospugEnv(DirectRLEnv):
                 gravity,  # 3
                 joint_pos,  # 12
                 joint_vel,  # 12
-                self.previous_actions,  # 9
+                self.previous_actions,  # 8
                 cpg_phase_sin,  # 4
                 cpg_phase_cos,  # 4
             ),
@@ -681,8 +670,9 @@ class RospugEnv(DirectRLEnv):
         # Terminate if base collapses to ground (robot is sitting/fallen — base Z < 7 cm)
         base_height = to_tensor(self.robot.data.root_pos_w)[:, 2]
         collapsed = (
-            base_height < 0.09
-        )  # 8cm floor — robot natural standing is ~10cm, this only catches true collapses
+            base_height < 0.07
+        )  # 7cm floor — lowered from 9cm. Normal stance is ~13cm; 9cm was too close
+           # to the natural low point of the gait oscillation, causing false terminations.
 
         # Retrieve knee heights for termination check
         thigh_pos_w = to_tensor(self.robot.data.body_pos_w)[

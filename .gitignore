@@ -95,3 +95,5 @@ TRAINING_PLAN.md
 *.pdf
 *.docx
 *.pt
+test*
+fix*
