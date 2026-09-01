@@ -317,10 +317,13 @@ class RospugEnv(DirectRLEnv):
 
         if gait_id == 1:
             dynamic_duty_factor = torch.clamp(0.50 - 0.25 * v, 0.40, 0.50)
+            # Rear calf mult calibrated to match hardware pug_rl_node.py frozen value:
+            # c_amp_rear = 1.65 rad (hardware). With CALF_AMP=0.80: mult = 1.65/0.80 = 2.0625.
+            back_calf_amp_mult = 2.0625
         else:
             dynamic_duty_factor = torch.clamp(0.75 - 0.375 * v, 0.60, 0.75)
-
-        base_calf_offset = CALF_AMP * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
+            # Walk: rear = 0.90 rad (hardware BACK_CALF_AMP). With CALF_AMP=0.80: mult = 0.90/0.80 = 1.125.
+            back_calf_amp_mult = 1.125
 
         pitch = torch.asin(
             -torch.clamp(
@@ -346,9 +349,8 @@ class RospugEnv(DirectRLEnv):
             curr_thigh_amp = THIGH_AMP + delta_thigh[:, i] * 0.25
             curr_hip_amp = delta_hip[:, i] * HIP_DELTA_SCALE
 
-            calf_offset = base_calf_offset.clone()
-            # Note: Hardcoded pitch correction was removed here because it interfered with swing clearance
-            # and failed to alter stance length (due to the 0.0 clamp). The RL policy handles pitch via delta_thigh.
+            c_amp = CALF_AMP if leg in ("lf", "rf") else CALF_AMP * back_calf_amp_mult
+            calf_offset = c_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
 
             hip_base = torch.zeros_like(roll)
             if leg in ("lf", "lb"):
@@ -373,12 +375,17 @@ class RospugEnv(DirectRLEnv):
                 ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset)
             else:  # lb, rb
                 ctrl[:, j_thigh] = ts * curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset
-            # Restored original hardware formula: calf is rectified — only positive (fold) during swing.
-            # During stance, theta is negative, so (CALF_AMP * theta - calf_offset) < 0, clamped to 0.
-            # This means legs are naturally STRAIGHT during ground contact (correct for this robot's geometry).
-            # calf_offset shifts the zero-crossing to achieve the desired duty factor.
+
+            # Calf: swing phase folds the knee up; stance phase holds a bent position.
+            # For rear legs, c_amp=1.65 gives swing clearance but also drives stance TOO DEEP,
+            # forcing the rear knees into the ground (physically observed in v43 hardware run).
+            # Fix: decouple swing amplitude from stance depth — rear legs cap stance at
+            # CALF_AMP (front equivalent = 0.90 rad) so swing and stance are independent.
+            # This mirrors the exact fix applied to pug_rl_node.py in hardware v43.
+            stance_amp = CALF_AMP if leg in ("lb", "rb") else c_amp
+            stance_limit = stance_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
             ctrl[:, j_calf] = cs * torch.clamp(
-                CALF_AMP * theta[:, cpg_calf] - calf_offset, min=0.0
+                c_amp * theta[:, cpg_calf] - calf_offset, min=-stance_limit
             )
 
         return ctrl

@@ -32,7 +32,8 @@ import isaaclab.envs.mdp as mdp
 #   Stage 1→2: Friction DR doesn't destabilize
 # ═══════════════════════════════════════════════════════════════════════════════
 DR_STAGE: int = (
-    1  # Stage 0: Fresh retrain with hardware-bandwidth amplitudes (THIGH_AMP=0.125, CALF_AMP=0.36)
+    0  # Stage 0: Fresh retrain — flat ground, no DR. Target: stable forward walk at vx=0.30 for full episodes.
+       # Advance to Stage 1 (friction + init noise) once mean_episode_length ~= 600.
 )
 
 

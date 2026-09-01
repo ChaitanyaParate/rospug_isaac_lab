@@ -29,10 +29,14 @@ JOINT_IDX = {
 }
 LEG_ORDER = ['lf', 'lb', 'rf', 'rb']
 
-# Sign conventions:
-HIP_SIGN   = {'lf': +1, 'lb': -1, 'rf': +1, 'rb': -1}  # Front/Back grouping — verified by HW test (front PWM↑→LEFT, back PWM↑→RIGHT)
-THIGH_SIGN = {'lf': +1, 'lb': -1, 'rf': +1, 'rb': -1}  # Derived from HW node: LF/RF: +ctrl=FWD → need ctrl<0 during stance → ts=+1. LB/RB: -ctrl=FWD → need ctrl>0 during stance → ts=-1.
-CALF_SIGN  = {'lf': +1, 'lb': +1, 'rf': +1, 'rb': +1}
+# ── Sign Conventions (authoritative source: visualize_gaits.py, verified against foot_scan) ──
+# Comment from visualize_gaits.py:
+#   THIGH: negative → forward for LF/LB; positive → forward for RF/RB
+#   CALF : negative → lift for LF/LB;    positive → lift for RF/RB
+# HIP_SIGN: front/back grouping (LF+RF share a sign, LB+RB share a sign)
+HIP_SIGN   = {'lf': +1, 'lb': -1, 'rf': +1, 'rb': -1}
+THIGH_SIGN = {'lf': -1, 'lb': -1, 'rf': +1, 'rb': +1}
+CALF_SIGN  = {'lf': -1, 'lb': -1, 'rf': +1, 'rb': +1}
 
 # Physical output scaling (applied to the unit CPG output)
 # ⚠️ HIP_AMP is DEAD CODE — it is not referenced in rospug_env.py._cpg_to_joints().
@@ -42,20 +46,27 @@ CALF_SIGN  = {'lf': +1, 'lb': +1, 'rf': +1, 'rb': +1}
 HIP_AMP        = 0.00   # DEAD CODE — not used in _cpg_to_joints()
 HIP_DELTA_SCALE = 0.35  # actual hip gain: scales RL delta_hip action → radians
 THIGH_AMP  = 0.125  # 7.2° — within hardware 5.5 Hz Bode bandwidth at 30 Hz (was 0.25 = 14.3°, too fast)
-CALF_AMP   = 0.36   # 20.6° — achievable at 30 Hz without overshoot (was 0.90 = 51.6°, caused Ghost Actuator Bug)
+CALF_AMP   = 0.80   # 45.8° — hardware-validated open-loop value (visualize_gaits.py).
+                    # Previously 0.90 in sim, but HW used 0.80. Aligning to 0.80 ensures
+                    # RL delta_thigh actions modulate the same physical amplitude.
 FRONT_THIGH_OFFSET = -0.15    # rad (+8.6°) INSIDE ts: functional body-frame lean, validated empirically
 BACK_THIGH_OFFSET  = 0.00   # Removed manual offset: all sign convention attempts (INSIDE ts ×−0.08, ×0.08; OUTSIDE ts ×0.08)
                               # produced LB/RB height asymmetry. RL will discover correct stance geometry via foot_drag penalty.
 
-# ── Gait definitions ──────────────────────────────────────────────────────────
+# ── Gait definitions ────────────────────────────────────────────────
+# Periods from visualize_gaits.py — hardware-validated on physical ROSPug.
+# 0.80s trot = 24 ctrl steps/cycle at 30Hz (safe for servo bandwidth).
+# Isaac Lab's previous 0.50s trot = only 15 steps/cycle (too fast, never HW-validated).
+# duty_factor is computed dynamically in _cpg_to_joints() based on cmd velocity,
+# so it is NOT stored here.
 GAITS = [
     {
         'name': 'Trot',   'gait_id': 1,
-        'period': 0.50,
+        'period': 0.80,   # hardware-validated (was 0.50 — too fast, 15 steps/cycle at 30Hz)
     },
     {
         'name': 'Walk',   'gait_id': 3,
-        'period': 0.72,
+        'period': 1.10,   # hardware-validated (was 0.72)
     }
 ]
 
