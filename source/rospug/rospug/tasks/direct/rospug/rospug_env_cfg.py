@@ -42,14 +42,16 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # env
     decimation = 4
     episode_length_s = 20.0
-    # CPG Action space = 9, Obs space = 53
+    # CPG Action space = 8, Obs space = 52
     # obs breakdown: vel_cmd(3) + lin_vel(3) + ang_vel(3) + grav(3)
-    #              + joint_pos_err(12) + joint_vel(12) + prev_action(9)
-    #              + cpg_sin(4) + cpg_cos(4)  = 53
+    #              + joint_pos_err(12) + joint_vel(12) + prev_action(8)
+    #              + cpg_sin(4) + cpg_cos(4)  = 52
     # Privileged obs (sim-only, critic only): true_lin_vel(3) + true_height(1)
     #              + applied_torque(12) + foot_contact(4)  = 20
-    action_space = 9
-    observation_space = 53  # actor obs — hardware-available only
+    # NOTE: was 9/53 when alpha (gait blend) was the 9th action. Dropped —
+    #       training pure Trot only; walk oscillator path removed.
+    action_space = 8   # delta_thigh(4) + delta_hip(4)
+    observation_space = 52  # actor obs — hardware-available only
     state_space = (
         20  # privileged obs — sim-only, concatenated with actor obs for critic
     )

@@ -65,9 +65,9 @@ def main():
         # reset environment
         env.reset()
         # simulate environment
-        # keep running while any visualizer is open, otherwise fall back to MAX_STEPS
-        sim = env.unwrapped.sim
         actions = torch.zeros(env.action_space.shape, device=env.unwrapped.device)
+        sim = env.unwrapped.sim
+        
         while True:
             if sim.visualizers:
                 # visualizer mode: run until the visualizer window is closed
