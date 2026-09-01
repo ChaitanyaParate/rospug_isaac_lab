@@ -317,10 +317,13 @@ class RospugEnv(DirectRLEnv):
 
         if gait_id == 1:
             dynamic_duty_factor = torch.clamp(0.50 - 0.25 * v, 0.40, 0.50)
+            # Rear calf mult calibrated to match hardware pug_rl_node.py frozen value:
+            # c_amp_rear = 1.65 rad (hardware). With CALF_AMP=0.80: mult = 1.65/0.80 = 2.0625.
+            back_calf_amp_mult = 2.0625
         else:
             dynamic_duty_factor = torch.clamp(0.75 - 0.375 * v, 0.60, 0.75)
-
-        base_calf_offset = CALF_AMP * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
+            # Walk: rear = 0.90 rad (hardware BACK_CALF_AMP). With CALF_AMP=0.80: mult = 0.90/0.80 = 1.125.
+            back_calf_amp_mult = 1.125
 
         pitch = torch.asin(
             -torch.clamp(
@@ -346,9 +349,8 @@ class RospugEnv(DirectRLEnv):
             curr_thigh_amp = THIGH_AMP + delta_thigh[:, i] * 0.25
             curr_hip_amp = delta_hip[:, i] * HIP_DELTA_SCALE
 
-            calf_offset = base_calf_offset.clone()
-            # Note: Hardcoded pitch correction was removed here because it interfered with swing clearance
-            # and failed to alter stance length (due to the 0.0 clamp). The RL policy handles pitch via delta_thigh.
+            c_amp = CALF_AMP if leg in ("lf", "rf") else CALF_AMP * back_calf_amp_mult
+            calf_offset = c_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
 
             hip_base = torch.zeros_like(roll)
             if leg in ("lf", "lb"):
@@ -373,12 +375,17 @@ class RospugEnv(DirectRLEnv):
                 ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset)
             else:  # lb, rb
                 ctrl[:, j_thigh] = ts * curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset
-            # Restored original hardware formula: calf is rectified — only positive (fold) during swing.
-            # During stance, theta is negative, so (CALF_AMP * theta - calf_offset) < 0, clamped to 0.
-            # This means legs are naturally STRAIGHT during ground contact (correct for this robot's geometry).
-            # calf_offset shifts the zero-crossing to achieve the desired duty factor.
+
+            # Calf: swing phase folds the knee up; stance phase holds a bent position.
+            # For rear legs, c_amp=1.65 gives swing clearance but also drives stance TOO DEEP,
+            # forcing the rear knees into the ground (physically observed in v43 hardware run).
+            # Fix: decouple swing amplitude from stance depth — rear legs cap stance at
+            # CALF_AMP (front equivalent = 0.90 rad) so swing and stance are independent.
+            # This mirrors the exact fix applied to pug_rl_node.py in hardware v43.
+            stance_amp = CALF_AMP if leg in ("lb", "rb") else c_amp
+            stance_limit = stance_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
             ctrl[:, j_calf] = cs * torch.clamp(
-                CALF_AMP * theta[:, cpg_calf] - calf_offset, min=0.0
+                c_amp * theta[:, cpg_calf] - calf_offset, min=-stance_limit
             )
 
         return ctrl
@@ -774,7 +781,9 @@ class RospugEnv(DirectRLEnv):
             #   at 2 Hz trot: max speed ≈ 0.09m × 2 = 0.18 m/s
             # Training on 0.60–0.80 m/s is PHYSICALLY IMPOSSIBLE for this robot, causing
             # frustration dynamics where the policy abandons velocity tracking entirely.
-            vx = torch.zeros(num_reset, device=self.device).uniform_(0.0, 0.20)
+            # Raised floor from 0.0 → 0.20 so every episode demands real forward motion.
+            # At vx=0.20 cmd with σ²=0.05, standing still earns only 30% of max velocity reward.
+            vx = torch.zeros(num_reset, device=self.device).uniform_(0.20, 0.40)
             vy = torch.zeros(num_reset, device=self.device)
             yaw = torch.zeros(num_reset, device=self.device)
 
@@ -848,7 +857,10 @@ def compute_rewards(
     lin_vel_error = torch.sum(
         torch.square(velocity_command[:, :2] - root_lin_vel_b[:, :2]), dim=1
     )
-    rew_lin_vel_xy = rew_scale_lin_vel_xy * torch.exp(-lin_vel_error / 0.25)
+    # σ²=0.05 (tightened from 0.25). At σ²=0.25, standing still with cmd=0.15 earned 91% of
+    # max reward — the policy rationally preferred stillness. At σ²=0.05, standing still earns
+    # only 64%, making forward locomotion genuinely worth pursuing.
+    rew_lin_vel_xy = rew_scale_lin_vel_xy * torch.exp(-lin_vel_error / 0.05)
 
     # Angular velocity tracking (yaw) — exponential kernel, σ²=0.25
     ang_vel_error = torch.square(velocity_command[:, 2] - root_ang_vel_b[:, 2])

@@ -8,25 +8,36 @@ import argparse
 import os
 
 class ActuatorDataset(Dataset):
-    def __init__(self, json_path, kp_proxy=9.0, kd_proxy=0.8):
+    def __init__(self, json_paths, kp_proxy=9.0, kd_proxy=0.8):
         """
-        Loads the (q_des, q_act, dq_act) tuples.
-        Since we lack hardware torque sensors, we define `torque_demand` as the 
-        proxy torque required to achieve the observed real-world acceleration, 
-        OR we can just map to the theoretical PD demand to capture friction/lag boundaries.
+        Loads the (q_des, q_act, dq_act) tuples from multiple JSON files.
         """
-        with open(json_path, 'r') as f:
-            data = json.load(f)
+        if isinstance(json_paths, str):
+            json_paths = [json_paths]
+            
+        all_q_des = []
+        all_q_act = []
+        all_dq_act = []
 
-        # CRITICAL: q_act is offset-corrected in the JSON (neutral_offsets subtracted).
-        # q_des is stored in raw absolute space. We MUST subtract the same offsets from
-        # q_des so both arrays are in the same zero-referenced coordinate frame.
-        # Without this, q_err = q_des - q_act contains a systematic ~0.41 rad hip bias.
-        offsets = np.array(data['neutral_offsets'])  # (12,) — physical rest positions
+        for json_path in json_paths:
+            with open(json_path, 'r') as f:
+                data = json.load(f)
 
-        q_des  = np.array(data['q_des']) - offsets   # (T, 12) — now offset-corrected
-        q_act  = np.array(data['q_act'])              # (T, 12) — already corrected
-        dq_act = np.array(data['dq_act'])             # (T, 12)
+            q_des  = np.array(data['q_des'])
+            
+            if 'neutral_offsets' in data:
+                offsets = np.array(data['neutral_offsets'])
+                q_des = q_des - offsets
+            q_act  = np.array(data['q_act'])              # (T, 12) — already corrected
+            dq_act = np.array(data['dq_act'])             # (T, 12)
+
+            all_q_des.append(q_des)
+            all_q_act.append(q_act)
+            all_dq_act.append(dq_act)
+
+        q_des = np.concatenate(all_q_des, axis=0)
+        q_act = np.concatenate(all_q_act, axis=0)
+        dq_act = np.concatenate(all_dq_act, axis=0)
 
         # Flatten: (T, 12) -> (T*12,) — treat every joint/timestep as independent sample
         q_des  = q_des.flatten()
@@ -80,8 +91,8 @@ class ActuatorNet(nn.Module):
 
 def train():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--data', type=str,
-        default='/home/chaitanya/rospug-cpg-rl/actuator_data/final_dataset/actuator_dataset.json')
+    parser.add_argument('--data', type=str, nargs='+',
+        default=['/home/chaitanya/rospug-cpg-rl/actuator_data/final_dataset/actuator_dataset.json'])
     parser.add_argument('--epochs', type=int, default=200)
     parser.add_argument('--batch_size', type=int, default=512)
     parser.add_argument('--lr', type=float, default=3e-4)
