@@ -9,10 +9,10 @@ Almost all CPG-RL literature (Visual CPG-RL, SYNLOCO, etc.) uses **quasi-direct-
 | Hardware Constraint     | Value                          | Impact on Sim-to-Real                                   |
 | ----------------------- | ------------------------------ | ------------------------------------------------------- |
 | Servo bandwidth (-3 dB) | **5.5 Hz**                     | CPG frequency is hard-capped; fast gaits are impossible |
-| Calf backlash           | **0.00168 rad** (8× hip/thigh) | Dominant sim-to-real gap candidate                      |
+| Calf backlash           | **0.087 rad (5°)**             | Dominant sim-to-real gap candidate (replaced initial 0.00168 rad estimate) |
 | Servo RTT (mean)        | **21 ms**                      | Effective control loop ~36–47 Hz, not 100 Hz            |
 | Stall torque            | **2.94 N·m @ 12V**             | Strict effort limit in Isaac Lab                        |
-| IMU Y-axis accel bias   | **+0.589 m/s²** (anomalous)    | Cannot trust EKF built on raw IMU                       |
+| IMU Y-axis accel bias   | **+0.730 m/s²** (anomalous)    | Cannot trust EKF built on raw IMU                       |
 
 The research goal is to **quantify and close** these gaps through a methodology that combines a **simulation parameter sweep** (varying backlash, bandwidth, and latency across a wide range in Isaac Lab) **calibrated against a single physical robot as an empirical anchor point**. This is a standard and legitimate approach: the physical hardware is used to validate the endpoints of the sweep, not to exhaustively test every configuration. Concretely:
 
@@ -26,11 +26,12 @@ Reinforcement learning locomotion pipeline for the **Hiwonder ROSpug** 12-DOF qu
 
 This is the **Isaac Sim continuation** of the [`rospug-cpg-rl`](https://github.com/ChaitanyaParate/rospug-cpg-rl) project, which trained a CPG-RL policy in MuJoCo. Here, the same CPG architecture is ported to Isaac Lab for massively-parallel GPU training at 8,192 simultaneous environments, enabling faster iteration and a higher-quality sim-to-real transfer.
 
-The policy uses the same **9-dim action space** from the original project:
+The policy uses an **8-dim action space** (updated in Run 41 — pure Trot training):
 
 - `Δthigh_amp[4]` — per-leg thigh amplitude modulation
 - `Δhip_amp[4]` — per-leg lateral hip shift
-- `α[1]` — continuous Trot↔Walk gait blending weight
+
+> ⚠️ _The original `α[1]` gait blending weight (Trot↔Walk) was **removed** in Run 41. The policy now trains exclusively on the Trot gait, eliminating the walk oscillator path for cleaner convergence._
 
 ---
 
@@ -118,7 +119,7 @@ During training runs, several issues emerged that required departing from standa
 | **Roll/Pitch Termination Threshold**          | A 25° termination limit was too lenient — the robot could develop a permanently tilted gait that technically never exceeded 25° but was visually and mechanically unstable.                                                                                                                                                                   | Tightened `max_roll_pitch` to `0.349 rad (20°)` in `rospug_env_cfg.py`. The condition is checked via projected gravity `sin(20°) ≈ 0.342` threshold on body-frame gravity X/Y components.                                                                                               |
 | **Fall Penalty Too Weak**                     | `rew_scale_terminated = -1.0` was essentially invisible: a single forward-velocity step earned `+5.0`, making fall recovery more valuable than fall prevention.                                                                                                                                                                               | Increased to `rew_scale_terminated = -200.0`. Now a single fall is catastrophically expensive, making upright stability the policy's top priority.                                                                                                                                      |
 | **Yaw Drift During Straight Walking**         | The robot learned to turn slightly (drifting left/right) even when the velocity command for yaw was perfectly zero, as it exploited the CPG asymmetry.                                                                                                                                                                                        | Added a strict `rew_scale_yaw_drift = -3.0` penalty on angular velocity Z, but only applied when `abs(cmd_yaw) < 0.01`. Also modified `_reset_idx()` to force `cmd_yaw = 0.0` in 40% of environments during training to guarantee the policy learns explicit straight-walking feedback. |
-| **GPO Iteration Estimate (Hardcoding Bug)**   | The GPO Gompertz schedule estimated the current iteration using a hardcoded `step_counter / (num_envs * 48)`. When changing `num_steps_per_env`, this would break the schedule timing.                                                                                                                                                        | Added `num_steps_per_env` to `RospugEnvCfg` and updated `rospug_env.py` to use `self.cfg.num_steps_per_env` dynamically. The GPO curve now automatically adapts to any horizon length.                                                                                                  |
+| **GPO Iteration Estimate (Spurious Division Bug)**   | The GPO Gompertz schedule estimated the current iteration using `step_counter / (num_envs * num_steps_per_env)`. Because `step_counter` increments by 1 per step (not per env batch), this erroneously divided the iteration count by 4,096, permanently pinning the schedule near `beta_min` for the entire training run. | Removed the spurious `num_envs` denominator in `rospug_env.py`. The Gompertz curve now correctly maps `t = step_counter / num_steps_per_env` to scale true iterations against $T=10800$.                                                                                                  |
 | **Horizon Length (24 vs 48 steps)**           | Previously increased to 48 steps to lengthen GAE advantage window. However, this slowed down iteration times and wasn't strictly necessary for the CPG action space which already handles temporal abstraction.                                                                                                                               | Reverted `num_steps_per_env` to 24 in `rsl_rl_ppo_cfg.py` (and env config). Returns to 98,304 transitions/iteration, enabling faster training cycles.                                                                                                                                   |
 | **Isaac Lab Alphabetical Joint Sort Bug**     | Isaac Lab resolves the regex `[".*_(joint\|thigh\|calf)"]` by sorting all matches alphabetically: `lb_calf=0, lb_joint=1, lb_thigh=2, lf_calf=3...`. The hardcoded `JOINT_IDX` in `cpg.py` assumed a per-leg grouping, so every CPG command was routed to the wrong joint — calf signals went to thighs, front-leg signals went to back legs. | Replaced static `JOINT_IDX` lookup with dynamic `self.robot.data.joint_names.index(f"{leg}_{type}")` in `rospug_env.__init__()`. The `dynamic_joint_idx` dict is built once at startup and guaranteed to match Isaac Lab's internal ordering.                                           |
 | **Calf Formula Mismatch (Real Robot vs Sim)** | Multiple attempts to fix the leg posture (flamingo, giraffe, splits) all failed because we were using a constant-offset formula `(-cs * (C + k*theta))` that forces permanent knee bend. The real hardware software uses a rectified formula where the calf is **zero during stance** (leg straight) and only folds during swing.             | Restored hardware-validated formula: `cs * clamp(CALF_AMP * theta - calf_offset, min=0.0)`. CALF_AMP restored to `0.50`, THIGH_AMP to `0.25`, matching `visualize_gaits.py`.                                                                                                            |
@@ -128,20 +129,20 @@ During training runs, several issues emerged that required departing from standa
 ## Architecture
 
 ```
-Observation o_t (53D) ──► MLP π_θ [256 → 128 → 64] ──► Latent action a_t (9D)
+Observation o_t (52D) ──► MLP π_θ [256 → 128 → 64] ──► Latent action a_t (8D)
                                                                │
                            ┌───────────────────────────────────┘
                            ▼
                    GPO Transformation: ã_t = βt · tanh(a_t / βt)
                            │
                            ▼
-                   Hopf CPG (12 oscillators, Trot ⊕ Walk blend)
+                   Hopf CPG (12 oscillators, Pure Trot)
                            │
                            ▼
                    joint_pos_target q*_t (12D)
                            │
                            ▼
-                   ImplicitActuator (kp=9.0, kd=0.8)*
+                   ActuatorNetMLP (TorchScript, Jetson Nano HTS-30HS telemetry)*
                            │
                            ▼
                    ROSpug USD (pug_v5.usd)
@@ -172,17 +173,13 @@ where $\sigma_i^{t,h,c} \in \{-1, +1\}$ are per-leg sign conventions from `visua
 
 > **Key insight:** The calf is a **rectified** oscillator — it is zero (leg straight) during stance and only folds during swing. This matches the real robot's hardware behaviour and joint geometry.
 
-**Gait blending:** Two CPG banks run in parallel (Trot `gait_id=1`, Walk `gait_id=3`). The policy blends their outputs via $\alpha$:
+**Gait blending:** ~~Removed in Run 41.~~ The policy previously blended Trot and Walk CPG banks via an `alpha` action, but this was eliminated to focus training on pure Trot. Only the Trot CPG (`gait_id=1`) is stepped. The walk oscillator (`gait_id=3`) is instantiated but not stepped during forward passes to save compute.
 
-$$q^{\ast}_t = \alpha \cdot q^{\ast}_{\text{trot}} + (1 - \alpha) \cdot q^{\ast}_{\text{walk}}, \quad \alpha = \frac{a_9 + 1}{2} \in [0, 1]$$
-
-> ⚠️ _This reintroduces discrete gait identities rather than a continuous duty-factor formulation (original design intent). See Architecture Note._
 
 ### How the Policy Controls Locomotion
 
-1. **Trot vs. Walk ($\alpha$):** Both CPGs run continuously. The 9th network output $a_9 \in [-1,1]$ is mapped to $\alpha \in [0,1]$ and linearly blends the two gait targets.
-2. **Forward/Backward ($\delta_{\text{thigh}}$):** Actions $a_{1:4}$ modulate per-leg thigh amplitude $A^t_i$. Negative $\delta_{\text{thigh}}$ during stance phase generates backward ground reaction force, propelling the body backward.
-3. **Turning ($\delta_{\text{hip}}$):** Actions $a_{5:8}$ apply asymmetric lateral hip offsets (e.g., abducting right legs, adducting left) to generate yaw torque about the body's vertical axis.
+1. **Forward thrust ($\delta_{\text{thigh}}$):** Actions $a_{1:4}$ modulate per-leg thigh amplitude $A^t_i$. Negative $\delta_{\text{thigh}}$ during stance phase generates backward ground reaction force, propelling the body forward.
+2. **Turning ($\delta_{\text{hip}}$):** Actions $a_{5:8}$ apply asymmetric lateral hip offsets (e.g., abducting right legs, adducting left) to generate yaw torque about the body's vertical axis.
 
 ---
 
@@ -216,7 +213,9 @@ where $\beta_t = a_{\text{limit}} \cdot f(t)$ is a monotonically increasing **Go
 
 $$\beta_t = \beta_{\min} + (\beta_{\max} - \beta_{\min}) \cdot e^{-e^{-k(t/T - t_0)}}$$
 
-with parameters $\beta_{\min} = 0.1$, $\beta_{\max} = 1.0$, $k = 4$, $t_0 = 0.25$, $T = 4000$ iterations.
+with parameters $\beta_{\min} = 0.1$, $\beta_{\max} = 1.0$, **$k = 45.0$, $t_0 = 0.034$**, $T = 10800$ iterations.
+
+> ⚠️ _README previously listed $k=4, t_0=0.25$. The actual values in `rospug_env.py` are $k=45.0, t_0=0.034$, giving a much faster schedule: 30% authority by iter 100, ~98% by iter 500, fully expanded (β≈1.0) by iter 1926._
 
 **Properties proven in the paper:**
 
@@ -238,7 +237,7 @@ As $\beta_t \to \beta_{\max}$, the transformation recovers standard PPO. For $|a
 | Steps/sec      | ~200k                       | **~65,000**                                                   |
 | Training time  | ~3 hours / 10M steps        | **~50 min / 196M steps**                                      |
 | Policy format  | `.zip` (Stable-Baselines3)  | `.pt` (RSL-RL / PyTorch)                                      |
-| Command scope  | Fixed forward (≤0.40 m/s)   | Randomized omnidirectional vx∈[-0.5, 0.8], vy∈[-0.3, 0.3]     |
+| Command scope  | Fixed forward (≤0.40 m/s)   | Forward only vx∈[0.20, 0.40] m/s (vy=0, yaw=0) — omnidirectional was abandoned as physically infeasible for this hardware |
 | Actuator model | Unvalidated low-pass filter | `ActuatorNetMLPCfg` (3-layer MLP, 64 neurons, soft-sign, trained on Jetson Nano HTS-30HS telemetry) |
 
 ---
@@ -339,11 +338,9 @@ rospug/
         └── __init__.py              # Task registration (Template-Rospug-Direct-v0)
 ```
 
----
+## Observation Space (52D) — Run 41+
 
-## Observation Space (53D)
-
-The observation vector $o_t \in \mathbb{R}^{53}$ is defined as:
+The observation vector $o_t \in \mathbb{R}^{52}$ is defined as:
 
 $$o_t = \left[ v^{\text{cmd}},\ v^{\text{lin}}_b,\ \omega^{\text{ang}}_b,\ g_b,\ (q - q_0),\ \dot{q},\ a_{t-1},\ \sin(\phi),\ \cos(\phi) \right]$$
 
@@ -355,11 +352,11 @@ $$o_t = \left[ v^{\text{cmd}},\ v^{\text{lin}}_b,\ \omega^{\text{ang}}_b,\ g_b,\
 | Projected gravity (body frame)        | $g_b = R_b^\top [0, 0, -1]$             | 3    | `projected_gravity_b`           |
 | Joint positions (relative to default) | $q - q_0$                               | 12   | `joint_pos - default_joint_pos` |
 | Joint velocities                      | $\dot{q}$                               | 12   | `joint_vel`                     |
-| Previous actions                      | $a_{t-1}$                               | 9    | `self.previous_actions`         |
+| Previous actions                      | $a_{t-1}$                               | **8** | `self.previous_actions` (8-dim since Run 41) |
 | CPG phase sin                         | $\sin(\phi_i)$, $i=1..4$                | 4    | `sin(atan2(y, x))`              |
 | CPG phase cos                         | $\cos(\phi_i)$, $i=1..4$                | 4    | `cos(atan2(y, x))`              |
 
-**Observation noise** is injected during training only (`num_envs >= 100`): lin_vel σ=0.02, ang_vel σ=0.01, gravity σ=0.05, joint_pos σ=0.05, joint_vel σ=0.1. Play mode (4 envs) uses raw, noise-free observations. Observation normalization is handled by a running mean/std normalizer inside the RSL-RL actor network (`obs_normalization=True`).
+**Observation noise** is injected during training only (`num_envs >= 100`): lin_vel σ=0.02, ang_vel σ=0.01, gravity σ=0.05, joint_pos σ=0.05, joint_vel σ=0.1. Play mode (64 envs) uses raw, noise-free observations. Observation normalization is handled by a running mean/std normalizer inside the RSL-RL actor network (`obs_normalization=True`).
 
 ---
 
@@ -376,7 +373,7 @@ where each term $r_k$ is defined as:
 | `lin_vel_xy`       | $+5.0$       | $\exp\!\left(-\frac{\|v^{\text{lin}}_{xy} - v^{\text{cmd}}_{xy}\|^2}{0.25}\right)$ | Track commanded XY velocity                                              |
 | `ang_vel_z`        | $+1.5$       | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{0.25}\right)$            | Track commanded yaw rate (increased 3x to stop drift)                    |
 | `yaw_drift`        | $-12.0$      | $\omega_z^2$ (only when commanded to go straight)                                  | Massive penalty to crush spin-in-place exploit                           |
-| `base_height`      | $+4.0$       | $\exp\!\left(-\frac{(h - 0.22)^2}{0.004}\right)$                                   | Maintain standing height                                                 |
+| `base_height`      | $+4.0$       | $\exp\!\left(-\frac{(h - 0.15)^2}{0.004}\right)$                                   | Maintain standing height (target: **0.15m**)                            |
 | `alive`            | $+0.1$       | $1$ (per timestep survived)                                                        | Encourage episode length                                                 |
 | `base_orientation` | $-1.0$       | $\|g_{b,xy}\|^2$                                                                   | Penalize pitch/roll tilt (reduced from -4.0)                             |
 | `joint_deviation`  | $-0.5$       | $\|q - q_0\|^2$                                                                    | Stay near nominal configuration                                          |
@@ -389,7 +386,14 @@ where each term $r_k$ is defined as:
 | `knee_collision`   | $-20.0$      | $\sum_i \max(h^{\text{knee}}_{\text{target}} - z^{\text{knee}}_i, 0)$              | Prevent knees from scraping ground (fires below 3 cm)                    |
 | `terminated`       | $-200.0$     | $\mathbb{1}[\text{fall}]$                                                          | Large penalty on fall — makes avoiding collapse the top priority [cf. 1] |
 
-**Termination condition:** Episode terminates if $\|g_{b,xy}\| > \sin(20°) \approx 0.342$ (i.e. roll or pitch exceeds **20°**, tightened from 25° to prevent wobbly-but-surviving gaits) **OR** if base height drops below **7 cm** (collapse detection) **OR** if the episode exceeds 600 steps (20 seconds at 30 Hz).
+**Termination conditions:** Episode terminates if **any** of:
+1. $\|g_{b,xy}\| > \sin(30°) \approx 0.499$ (roll or pitch exceeds **30°** — `max_roll_pitch=0.523 rad`)
+2. Base height drops below **7 cm** (collapse detection)
+3. $|\omega_z| > 1.5$ rad/s (spinning out of control — prevents spin-exploit)
+4. Any knee height drops below **2 cm** (knee-ground contact)
+5. Episode exceeds **600 steps** (20 seconds at 30 Hz timeout)
+
+> ⚠️ _Previously documented as 20°. The actual value in `rospug_env_cfg.py` is `max_roll_pitch = 0.523 rad` = **30°**. The spinning condition (1.5 rad/s) was also missing from this table._
 
 **PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Key hyperparameters: `clip_param=0.2`, `entropy_coef=0.015`, `desired_kl=0.01`, `gamma=0.99`, `lam=0.95`, `lr=3e-4`, **24 steps per env** (98,304 transitions/iter), 5 epochs, 4 mini-batches. The 24-step horizon (0.8s) balances advantage estimation while keeping iteration times fast [cf. 3].
 
@@ -883,8 +887,11 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | **Run 38: Reward Kernel Fix** (`σ²=0.05`, `vx` range `[0.20, 0.40]`) | ❌ **Failed** — `play.py` at Iter 1200 still showed wild yaw/vx oscillation and constant termination. Deep geometric trace of `pug_rl_node.py` vs Isaac Lab revealed we inverted the wrong legs! In Isaac Lab, the *Left Side* is -ctrl=FWD and the *Right Side* is +ctrl=FWD. The correct `THIGH_SIGN` for backward propulsion is `LF:-1, LB:-1, RF:+1, RB:+1`. `HIP_SIGN` was also broken; it must be `-1` for all 4 legs so they all flare OUTWARD during swing. |
 | **Run 39: Full Sign Fix from visualize_gaits.py** (`THIGH_SIGN={lf:-1,lb:-1,rf:+1,rb:+1}`, `CALF_SIGN={lf:-1,lb:-1,rf:+1,rb:+1}`, `HIP_SIGN={lf:+1,lb:-1,rf:+1,rb:-1}`) | ❌ **Superseded** — Signs were geometrically correct but `CALF_AMP=0.90` in sim vs `0.80` in hardware created a 12.5% amplitude mismatch. Rear legs not lifting (back_calf_amp_mult was 1.833 instead of the correct 2.0625). Abandoned to fix amplitude alignment before deploying a new policy. |
 | **Actuator-Net v2 Retrain** (merged 3-dataset: active sweeps 7200 steps + trot 979 steps + walk 863 steps = 108,504 joint-samples total) | ✅ **Complete** — `train_actuator_net.py` updated to accept multiple JSON paths. `neutral_offsets` correction made conditional (new trot/walk datasets pre-zero-referenced). Final val loss `0.000001`. Exported to `/home/chaitanya/rospug/actuator_net.pt` (49 KB TorchScript). Now captures both suspended-sweep dynamics AND real locomotion regimes. |
-| **Run 40: Amplitude + Actuator-Net Alignment** (`CALF_AMP=0.80`, `back_calf_amp_mult=2.0625` → rear=1.65 rad, `DR_STAGE=0`, Actuator-Net v2) | 🔄 **In Progress** — All CPG geometry, sign conventions, and amplitude constants now exactly mirror hardware `pug_rl_node.py` and `visualize_gaits.py`. Rear legs achieve 1.65 rad swing clearance matching hardware. Actuator-Net v2 captures real trot/walk friction and lag. This is the first run where sim and hardware are 1:1 identical. |
-| **ONNX export of `model_XXXX.pt`**                                          | ⏳ Pending — run `play.py` to trigger auto-export                 |
+| **Run 40: Amplitude + Actuator-Net Alignment** (`CALF_AMP=0.80`, `back_calf_amp_mult=2.0625` → rear=1.65 rad, `DR_STAGE=0`, Actuator-Net v2) | ❌ **Failed** — Immediate catastrophic collapse (`ep_len=7-8` steps). Traced to a mathematical error where `FRONT_THIGH_OFFSET = -0.15` applied inside `ts * (amp*theta + offset)` perfectly cancelled the `init_state` lean (LF/RF=-0.15/+0.15), causing straight-leg initialization. Also, `duty_factor=0.425` at `v=0.30` created a 15% flight phase (120ms free-fall) causing a 7cm drop that triggered the collapse floor. |
+| **Run 41: Kinematic Stabilization & Pure Trot** (Offset fixed, `duty_factor=0.60-0.65`, Pure Trot only) | ✅ **Done** — `FRONT_THIGH_OFFSET` set to 0.0 (lean now lives exclusively in `init_state` matching hardware `visualize_gaits.py`). `duty_factor` synced to hardware 0.65 (no flight phase). Lowered base height collapse threshold from 9cm to 7cm. Removed gait blending (action space reduced 9→8 dims) to train Pure Trot only. Open-loop `zero_agent` survives 132 steps. |
+| **DR Stage 1: Ground Friction** (0.5–1.0) | ✅ **Done** — Re-targeted friction to `calf_Link_.*`. Entropy dynamically reduced to `0.010` during fine-tuning. Successfully stabilized. Checkpoint: `logs/rsl_rl/rospug_cpg_rl/2026-09-02_15-29-02/model_6500.pt`. |
+| **DR Stage 2: Mass & Push Perturbations** | ✅ **Done** — Resumed from `model_6500.pt`. Fixed `recompute_inertia` bug. Successfully hardened against pushes and ±5% mass variation. Checkpoint: `logs/rsl_rl/rospug_cpg_rl/2026-09-02_15-47-05/model_6900.pt`. |
+| **ONNX export of `model_6900.pt`**                                          | ⏳ Pending — trigger via `play.py`                 |
 | **Hardware deployment (Jetson Nano)**                                       | ⏳ Pending — next action                                          |
 
 ---

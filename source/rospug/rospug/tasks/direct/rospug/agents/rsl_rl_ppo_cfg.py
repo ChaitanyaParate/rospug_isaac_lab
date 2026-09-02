@@ -24,8 +24,8 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     empirical_normalization = False  # Use obs_normalization in actor/critic instead
 
     # ── Observation routing (asymmetric actor/critic) ─────────────────────────
-    # actor  → sees only "policy" (53-dim, hardware-available)
-    # critic → sees "policy" + "privileged" (53 + 20 = 73-dim, sim-only)
+    # actor  → sees only "policy" (52-dim, hardware-available) — 52D since Run 41
+    # critic → sees "policy" + "privileged" (52 + 20 = 72-dim, sim-only)
     # The "privileged" key is populated in _get_observations() in rospug_env.py.
     # At deployment, only the actor is queried — the critic and privileged data
     # are discarded after training.
@@ -35,8 +35,8 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     }
 
     # ── Actor (policy) network ────────────────────────────────────────────────
-    # Input:  53-dim observation (vel_cmd + IMU + joints + CPG phases)
-    # Output: 9-dim action (4 delta_thigh + 4 delta_hip + 1 alpha_blend)
+    # Input:  52-dim observation (vel_cmd + IMU + joints + CPG phases) — 52D since Run 41
+    # Output: 8-dim action (4 delta_thigh + 4 delta_hip) — alpha blend removed in Run 41
     #
     # Architecture rationale:
     #   - [256, 128, 64]: wide first layer to capture CPG phase correlations,
@@ -73,7 +73,7 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         # Fresh training config. For fine-tuning from a checkpoint, use:
         #   clip_param=0.1, learning_rate=5e-5, entropy_coef=0.007, schedule="fixed"
         clip_param=0.2,  # Standard PPO clip for fresh training
-        entropy_coef=0.015,  # Standard exploration from scratch
+        entropy_coef=0.007,  # Reduced for fine-tuning stability (was 0.015)
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
         learning_rate=3.0e-4,  # Standard for fresh training; adaptive schedule will reduce
