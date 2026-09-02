@@ -32,8 +32,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 1→2: Friction DR doesn't destabilize
 # ═══════════════════════════════════════════════════════════════════════════════
 DR_STAGE: int = (
-    0  # Stage 0: Fresh retrain — flat ground, no DR. Target: stable forward walk at vx=0.30 for full episodes.
-       # Advance to Stage 1 (friction + init noise) once mean_episode_length ~= 600.
+    2  # Stage 2: + link mass + push perturbations (handle external forces)
 )
 
 
@@ -50,7 +49,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #              + applied_torque(12) + foot_contact(4)  = 20
     # NOTE: was 9/53 when alpha (gait blend) was the 9th action. Dropped —
     #       training pure Trot only; walk oscillator path removed.
-    action_space = 8   # delta_thigh(4) + delta_hip(4)
+    action_space = 8  # delta_thigh(4) + delta_hip(4)
     observation_space = 52  # actor obs — hardware-available only
     state_space = (
         20  # privileged obs — sim-only, concatenated with actor obs for critic
@@ -104,7 +103,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
     max_yaw_rate = 1.5  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 0
+    resume_start_iter: int = 6500
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -198,24 +197,38 @@ class RospugEnvCfg(DirectRLEnvCfg):
     @configclass
     class EventCfg:
         # ── STAGE 1: Ground friction ─────────────────────────────────────────
-        # Low-risk. Captures real-world surface variability without needing
-        # calibrated physical measurements. No blocking dependencies.
+        # Root cause of previous collapses:
+        #   Ground plane friction = 1.0 (fixed). Robot default feet friction = 1.0.
+        #   PhysX combined friction = min(foot, ground).
+        #   → Range (1.1, 1.35): min(1.1–1.35, 1.0) = always 1.0 → no-op!
+        #   → Range (0.95, 1.1): min(0.95–1.1, 1.0) = 0.95–1.0 → only 5% variation!
+        #   → Range (0.5, 1.0): min(0.5–1.0, 1.0) = 0.5–1.0 → full realistic slip range!
+        # FIX: target only the foot/calf links, range (0.5, 1.0).
+        # This captures rubber-tip-on-smooth-floor to rubber-tip-on-carpet variation.
         ground_friction: EventTerm = EventTerm(
             func=mdp.randomize_rigid_body_material,
             mode="reset",
             params={
-                "asset_cfg": SceneEntityCfg("robot"),
+                "asset_cfg": SceneEntityCfg(
+                    "robot",
+                    body_names=["calf_Link_.*"],  # Only foot contact bodies
+                ),
                 "num_buckets": 64,
                 "static_friction_range": (
-                    1.1,
-                    1.35,
+                    0.5,
+                    1.0,
                 ),
-                "dynamic_friction_range": (1.1, 1.35),
+                "dynamic_friction_range": (0.5, 1.0),
                 "restitution_range": (0.0, 0.0),
             },
         )
 
-        # (Actuator gains randomization removed: handled by Actuator-Net)
+        # ⚠️  NOTE: body_velocity_reset and joint_pos_init below are currently DEAD CODE.
+        # They run inside super()._reset_idx() via EventManager (mode='reset'), but the custom
+        # _reset_idx() then calls write_root_velocity_to_sim(default_state) and
+        # write_joint_state_to_sim(default_joint_pos) AFTER, overwriting both.
+        # Only ground_friction (material property, not state) actually persists.
+        # TODO: Move joint/vel noise into _reset_idx() directly if needed.
         body_velocity_reset: EventTerm = EventTerm(
             func=mdp.reset_root_state_uniform,
             mode="reset",
@@ -223,9 +236,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 "asset_cfg": SceneEntityCfg("robot"),
                 "pose_range": {"x": (-0.0, 0.0), "y": (-0.0, 0.0)},
                 "velocity_range": {
-                    "x": (-0.10, 0.10),
-                    "y": (-0.10, 0.10),
-                    "z": (-0.05, 0.05),
+                    "x": (-0.05, 0.05),
+                    "y": (-0.05, 0.05),
+                    "z": (-0.02, 0.02),
                 },
             },
         )
@@ -238,14 +251,13 @@ class RospugEnvCfg(DirectRLEnvCfg):
                     "robot", joint_names=[".*_(joint|thigh|calf)"]
                 ),
                 "position_range": (
-                    -0.15,
-                    0.15,
-                ),  # 1.2× THIGH_AMP=0.125 — was ±0.3 (2.4× amp, too noisy)
+                    -0.08,
+                    0.08,
+                ),  # Dead code — overwritten by custom _reset_idx.
                 "velocity_range": (
-                    -1.3,
-                    1.3,
-                ),  # Reduced from ±2.5: hardware servo bandwidth ~30 rad/s but
-                # realistic motion velocity is ≤ 1.0 rad/s at 2Hz trot.
+                    -0.5,
+                    0.5,
+                ),  # Dead code — overwritten by custom _reset_idx.
             },
         )
 
@@ -263,7 +275,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 ),  # Severely reduced for micro-tuning
                 "operation": "scale",
                 "distribution": "uniform",
-                "recompute_inertia": True,
+                "recompute_inertia": False,  # MUST BE FALSE! True discards URDF inertias!
             },
         )
 
@@ -294,7 +306,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 ),  # Severely reduced for micro-tuning
                 "operation": "scale",
                 "distribution": "uniform",
-                "recompute_inertia": True,
+                "recompute_inertia": False,  # MUST BE FALSE! True discards URDF inertias!
             },
         )
 

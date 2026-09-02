@@ -166,9 +166,7 @@ class RospugEnv(DirectRLEnv):
         # after every resume, crippling an already-trained policy.
         # Fix: add cfg.resume_start_iter as a known offset so the schedule correctly
         # positions itself at the checkpoint's true iteration.
-        t = float(self.common_step_counter) / (
-            float(self.num_envs) * float(self.cfg.num_steps_per_env)
-        ) + float(self.cfg.resume_start_iter)  # approx iter (resume-safe)
+        t = float(self.common_step_counter) / float(self.cfg.num_steps_per_env) + float(self.cfg.resume_start_iter)  # approx iter (resume-safe)
         k, t0 = 45.0, 0.034
         beta_min, beta_max = 0.1, 1.0
         f_t = math.exp(-math.exp(-k * (t / T - t0)))
