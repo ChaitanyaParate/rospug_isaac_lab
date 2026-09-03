@@ -891,8 +891,12 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | **Run 41: Kinematic Stabilization & Pure Trot** (Offset fixed, `duty_factor=0.60-0.65`, Pure Trot only) | ✅ **Done** — `FRONT_THIGH_OFFSET` set to 0.0 (lean now lives exclusively in `init_state` matching hardware `visualize_gaits.py`). `duty_factor` synced to hardware 0.65 (no flight phase). Lowered base height collapse threshold from 9cm to 7cm. Removed gait blending (action space reduced 9→8 dims) to train Pure Trot only. Open-loop `zero_agent` survives 132 steps. |
 | **DR Stage 1: Ground Friction** (0.5–1.0) | ✅ **Done** — Re-targeted friction to `calf_Link_.*`. Entropy dynamically reduced to `0.010` during fine-tuning. Successfully stabilized. Checkpoint: `logs/rsl_rl/rospug_cpg_rl/2026-09-02_15-29-02/model_6500.pt`. |
 | **DR Stage 2: Mass & Push Perturbations** | ✅ **Done** — Resumed from `model_6500.pt`. Fixed `recompute_inertia` bug. Successfully hardened against pushes and ±5% mass variation. Checkpoint: `logs/rsl_rl/rospug_cpg_rl/2026-09-02_15-47-05/model_6900.pt`. |
-| **ONNX export of `model_6900.pt`**                                          | ⏳ Pending — trigger via `play.py`                 |
-| **Hardware deployment (Jetson Nano)**                                       | ⏳ Pending — next action                                          |
+| **ONNX export of `model_6900.pt`**                                          | ✅ **Done** — Triggered via `play.py`. Exported to `exported/policy.onnx`.                 |
+| **Hardware deployment (Jetson Nano)**                                       | ❌ **Failed (v47/v48 logs)** — Policy saturated at ±1.0 to perform a "spinning exploit". Discovered 4 severe sim-to-real bugs in `pug_rl_node.py` causing the exploit: inverted roll compensation sign, phantom pitch compensation, "double EMA" observation mismatch, and halved action authority. |
+| **Run 42 (Run 36 Reboot): Spinning Exploit Mitigation (Base)** | ✅ **Done** — `rew_scale_yaw_drift` heavily increased to `-30.0` to kill the exploit. Fresh retrain from `DR_STAGE=0` initiated. `obs_stats.npz` patched to prevent zero-division on hardware. Converged successfully up to iteration 2500. |
+| **Run 42.1: Low-Entropy Fine-Tuning** | ✅ **Done** — Resumed from `model_2500.pt` with `DR_STAGE=1`. `entropy_coef` drastically reduced to `0.002`, learning rate lowered to `5e-5` (with adaptive schedule), and clip parameter tightened to `0.1` to lock in the stable gait. |
+| **ONNX export of `model_3500.pt`** | ✅ **Done** — Exported to `logs/rsl_rl/rospug_cpg_rl/2026-09-03_15-24-57/exported/policy.onnx`. |
+| **Hardware deployment (Jetson Nano)** | ⏳ **Pending** — Deploying `model_3500.pt` to hardware. |
 
 ---
 

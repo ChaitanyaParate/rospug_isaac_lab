@@ -31,9 +31,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 0→1: Policy converges (reward plateau, stable gait)
 #   Stage 1→2: Friction DR doesn't destabilize
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = (
-    2  # Stage 2: + link mass + push perturbations (handle external forces)
-)
+DR_STAGE: int = 1  # Stage 2: + link mass + push perturbations (handle external forces)
 
 
 @configclass
@@ -103,7 +101,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
     max_yaw_rate = 1.5  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 6500
+    resume_start_iter: int = 2800
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -120,10 +118,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
         1.5  # Increased to force precise heading tracking and eliminate drift
     )
     rew_scale_yaw_drift = (
-        -12.0  # Run 35 fix: increased from -8.0. The policy found spinning-in-place
-        # to be profitable because foot_clearance reward earned from fast-spinning
-        # legs outweighed the yaw penalty at low wz (~-2/step at ±0.5 rad/s).
-        # At -12.0: ±0.5 rad/s costs -3.0/step, ±1.0 rad/s costs -12.0/step.
+        -30.0  # Run 36 fix: increased from -12.0. The policy still found spinning-in-place
+        # to be profitable at iter 7000 (v47/v48 hardware tests).
+        # At -30.0: ±0.5 rad/s costs -7.5/step, ±1.0 rad/s costs -30.0/step.
+        # This will permanently kill the spinning exploit.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_rate = (
         -0.15
