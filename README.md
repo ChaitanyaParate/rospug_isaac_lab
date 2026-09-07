@@ -896,7 +896,8 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | **Run 42 (Run 36 Reboot): Spinning Exploit Mitigation (Base)** | ✅ **Done** — `rew_scale_yaw_drift` heavily increased to `-30.0` to kill the exploit. Fresh retrain from `DR_STAGE=0` initiated. `obs_stats.npz` patched to prevent zero-division on hardware. Converged successfully up to iteration 2500. |
 | **Run 42.1: Low-Entropy Fine-Tuning** | ✅ **Done** — Resumed from `model_2500.pt` with `DR_STAGE=1`. `entropy_coef` drastically reduced to `0.002`, learning rate lowered to `5e-5` (with adaptive schedule), and clip parameter tightened to `0.1` to lock in the stable gait. |
 | **ONNX export of `model_3500.pt`** | ✅ **Done** — Exported to `logs/rsl_rl/rospug_cpg_rl/2026-09-03_15-24-57/exported/policy.onnx`. |
-| **Hardware deployment (Jetson Nano)** | ⏳ **Pending** — Deploying `model_3500.pt` to hardware. |
+| **Hardware deployment (Jetson Nano)** | ✅ **Done (v49/v50 logs)** — Deployed `model_3500.pt`. The `-30.0` yaw drift penalty completely eliminated the spinning exploit, yielding the first zero-recovery-gate run! However, action saturation (policy lazily pegging at ±1.0) caused the front leg to over-extend and the rear calf servo to physically stall at the 25 Hz bus limit. |
+| **Run 43: Action Saturation & Kinematic Sync** (`rew_scale_action_l2=-0.05`, `CALF_AMP=0.56`, `HIP_DELTA_SCALE=0.28`, thigh mult=0.15) | ⏳ **Pending** — Synced the simulation kinematic bounds directly to the physical limits established in hardware run v51 to prevent servo stalls. Added an L2 penalty on raw actions to penalize boundary saturation and encourage smaller, smoother control signals. |
 
 ---
 

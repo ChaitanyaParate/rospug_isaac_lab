@@ -44,9 +44,9 @@ CALF_SIGN  = {'lf': -1, 'lb': -1, 'rf': +1, 'rb': +1}
 # Do NOT wire HIP_AMP into the formula without first resolving the sign convention
 # for the hip joint axes in the URDF.
 HIP_AMP        = 0.00   # DEAD CODE — not used in _cpg_to_joints()
-HIP_DELTA_SCALE = 0.35  # actual hip gain: scales RL delta_hip action → radians
+HIP_DELTA_SCALE = 0.28  # actual hip gain: scales RL delta_hip action → radians
 THIGH_AMP  = 0.125  # 7.2° — within hardware 5.5 Hz Bode bandwidth at 30 Hz (was 0.25 = 14.3°, too fast)
-CALF_AMP   = 0.80   # 45.8° — hardware-validated open-loop value (visualize_gaits.py).
+CALF_AMP   = 0.56   # 45.8° — hardware-validated open-loop value (visualize_gaits.py).
                     # Previously 0.90 in sim, but HW used 0.80. Aligning to 0.80 ensures
                     # RL delta_thigh actions modulate the same physical amplitude.
 FRONT_THIGH_OFFSET = 0.00    # MUST stay 0.0! The forward lean is encoded in init_state

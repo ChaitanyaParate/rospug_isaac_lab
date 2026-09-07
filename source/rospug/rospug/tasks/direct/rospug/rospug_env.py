@@ -339,7 +339,7 @@ class RospugEnv(DirectRLEnv):
             ts = THIGH_SIGN[leg]
             cs = CALF_SIGN[leg]
 
-            curr_thigh_amp = THIGH_AMP + delta_thigh[:, i] * 0.25
+            curr_thigh_amp = THIGH_AMP + delta_thigh[:, i] * 0.15
             curr_hip_amp = delta_hip[:, i] * HIP_DELTA_SCALE
 
             c_amp = CALF_AMP if leg in ("lf", "rf") else CALF_AMP * back_calf_amp_mult
@@ -595,6 +595,10 @@ class RospugEnv(DirectRLEnv):
             knee_height,
             self.swing_steps,
         )
+        
+        # L2 penalty on actions to discourage boundary saturation (±1.0)
+        total_reward += self.cfg.rew_scale_action_l2 * torch.sum(torch.square(self.actions), dim=1)
+        
         return total_reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
