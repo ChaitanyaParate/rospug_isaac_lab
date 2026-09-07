@@ -123,6 +123,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # At -30.0: ±0.5 rad/s costs -7.5/step, ±1.0 rad/s costs -30.0/step.
         # This will permanently kill the spinning exploit.
     )  # Penalty for angular velocity when commanded to go straight.
+    rew_scale_action_l2 = -0.05  # Light penalty on action magnitude to prevent ±1.0 saturation
     rew_scale_action_rate = (
         -0.15
     )  # Tuned: ~5% of velocity reward budget (was -0.5, too mild; -1.5 would overwhelm)
