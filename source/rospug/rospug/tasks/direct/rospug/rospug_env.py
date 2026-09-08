@@ -158,7 +158,7 @@ class RospugEnv(DirectRLEnv):
         # asymptotically while being structurally equivalent (same IS ratio).
         #
         # Gompertz curve: βt = β_min + (β_max - β_min) * exp(-exp(-k*(t/T - t0)))
-        #   k=45.0, t0=0.034 => Reaches 30% authority at iteration 100, and ~98% by iter 500.
+        #   k=45.0, t0=0.034 => At T=10800, reaches 34% authority at iter 300, 60% at iter 500, and 100% by iter 3000.
         T = float(self.cfg.max_iterations)  # total planned iterations
         # ⚠️ BUG-FIX (resume): common_step_counter resets to 0 when resuming from a
         # checkpoint even though the policy is already at iteration N. This caused the
@@ -179,7 +179,7 @@ class RospugEnv(DirectRLEnv):
             beta_t = beta_min + (beta_max - beta_min) * f_t
 
         # DIAGNOSTIC — prints every 100 RSL-RL iterations to verify beta schedule.
-        # Remove once confirmed: expect beta_t≈0.30 at iter 100, ≈0.98 at iter 500.
+        # Remove once confirmed: expect beta_t≈0.34 at iter 300, ≈0.60 at iter 500, and ≈0.99 at iter 1500.
         iters_per_diag = int(self.num_envs * self.cfg.num_steps_per_env * 100)
         if self.num_envs >= 100 and self.common_step_counter % iters_per_diag == 0:
             print(
