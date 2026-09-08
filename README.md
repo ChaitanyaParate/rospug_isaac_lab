@@ -897,7 +897,8 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | **Run 42.1: Low-Entropy Fine-Tuning** | ✅ **Done** — Resumed from `model_2500.pt` with `DR_STAGE=1`. `entropy_coef` drastically reduced to `0.002`, learning rate lowered to `5e-5` (with adaptive schedule), and clip parameter tightened to `0.1` to lock in the stable gait. |
 | **ONNX export of `model_3500.pt`** | ✅ **Done** — Exported to `logs/rsl_rl/rospug_cpg_rl/2026-09-03_15-24-57/exported/policy.onnx`. |
 | **Hardware deployment (Jetson Nano)** | ✅ **Done (v49/v50 logs)** — Deployed `model_3500.pt`. The `-30.0` yaw drift penalty completely eliminated the spinning exploit, yielding the first zero-recovery-gate run! However, action saturation (policy lazily pegging at ±1.0) caused the front leg to over-extend and the rear calf servo to physically stall at the 25 Hz bus limit. |
-| **Run 43: Action Saturation & Kinematic Sync** (`rew_scale_action_l2=-0.05`, `CALF_AMP=0.56`, `HIP_DELTA_SCALE=0.28`, thigh mult=0.15) | ⏳ **Pending** — Synced the simulation kinematic bounds directly to the physical limits established in hardware run v51 to prevent servo stalls. Added an L2 penalty on raw actions to penalize boundary saturation and encourage smaller, smoother control signals. |
+| **Run 42.2: Action Saturation Fix & DR Stage 2** (`rew_scale_action_l2=-0.05`, `DR_STAGE=2`, synced HW bounds) | ✅ **Done** — Synced simulation kinematic bounds to Jetson Nano v51 physical limits (`CALF_AMP=0.56`, `HIP_DELTA_SCALE=0.28`, thigh mult=0.15). Added an L2 penalty on raw actions to stop boundary saturation. Resumed from `model_3000.pt` with fine-tuning parameters (clip 0.1, entropy 0.002, lr 5e-5) and advanced to `DR_STAGE=2` (mass + push perturbations). Trained to iteration 4000. |
+| **ONNX export of `model_4000.pt`** | ✅ **Done** — Exported to `logs/rsl_rl/rospug_cpg_rl/2026-09-08_10-50-53/exported/policy.onnx` for hardware deployment. |
 
 ---
 
