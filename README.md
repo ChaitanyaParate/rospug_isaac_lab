@@ -73,7 +73,7 @@ This project is a synthesized implementation combining the critical insights fro
 | -------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Core transformation**    | $\tilde{a}_t = \beta_t \cdot \tanh(a_t / \beta_t)$ — smooth, differentiable, saturates at ±β_t              | Copied exactly, implemented in `rospug_env.py`        | None — identical formula                                                                                                                                                                        |
 | **Growth function choice** | Gompertz curve: $\beta_t = e^{-e^{-k(t-t_0)}}$ — paper proves asymptotically superior to sigmoid and linear | Copied the Gompertz functional form                   | Re-parameterized to use `β_min=0.1, β_max=1.0` range (paper uses raw alimit scaling)                                                                                                            |
-| **Growth schedule speed**  | Paper uses conservative schedule (reaches full authority at ~60–70% of training)                            | Copied concept but accelerated: `k=45.0, t0=0.034`    | Aggressive schedule: 30% authority by iter 100, ~98% by iter 500. Needed because our position-based CPG controller is safer than the paper's torque-based control                               |
+| **Growth schedule speed**  | Paper uses conservative schedule (reaches full authority at ~60–70% of training)                            | Copied concept but accelerated: `k=45.0, t0=0.034`    | Aggressive schedule: 34% authority by iter 300, 60% by iter 500, 100% by iter 3000. Needed because our position-based CPG controller is safer than the paper's torque-based control                               |
 | **Control type**           | **Torque-based**: actions are direct joint torques; safety constraints are very tight                       | —                                                     | **Position-based**: our actions modulate CPG amplitude setpoints, which are then mapped to joint position targets by the CPG oscillator. This is inherently safer, justifying a faster schedule |
 | **NaN prevention**         | Hard clamp backstop `[-a_lim, +a_lim]` after tanh                                                           | Copied — we use `torch.clamp(gpo_actions, -3.0, 3.0)` | Threshold differs (paper uses alimit, we use 3.0 rad to allow CPG modulation headroom)                                                                                                          |
 | **Play mode bypass**       | Not addressed                                                                                               | —                                                     | Added: if `num_envs < 100` (play.py), `β_t` is forced to `1.0` — full authority — since play.py `step_counter` starts at 0 and would otherwise lock the policy                                  |
@@ -215,7 +215,7 @@ $$\beta_t = \beta_{\min} + (\beta_{\max} - \beta_{\min}) \cdot e^{-e^{-k(t/T - t
 
 with parameters $\beta_{\min} = 0.1$, $\beta_{\max} = 1.0$, **$k = 45.0$, $t_0 = 0.034$**, $T = 10800$ iterations.
 
-> ⚠️ _README previously listed $k=4, t_0=0.25$. The actual values in `rospug_env.py` are $k=45.0, t_0=0.034$, giving a much faster schedule: 30% authority by iter 100, ~98% by iter 500, fully expanded (β≈1.0) by iter 1926._
+> ⚠️ _README previously listed $k=4, t_0=0.25$. The actual values in `rospug_env.py` are $k=45.0, t_0=0.034$, giving a much faster schedule: 34% authority by iter 300, 60% by iter 500, fully expanded (β≈1.0) by iter ~3000._
 
 **Properties proven in the paper:**
 
@@ -246,7 +246,7 @@ As $\beta_t \to \beta_{\max}$, the transformation recovers standard PPO. For $|a
 
 | Component           | Spec                                                                                                                                         |
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Robot**           | Hiwonder ROSpug (12-DOF quadruped, 1.65 kg)_ <br>_ _Note: Battery inclusion in this weight is ambiguous and requires physical verification._ |
+| **Robot**           | Hiwonder ROSpug (12-DOF quadruped, 1.65 kg)_ <br>_ _Note: Mass verified physically on scale 2026-09-09._ |
 | **Servos**          | 12× HTS-30HS — 2.94 N·m stall @ 12V, 10.47 rad/s no-load                                                                                     |
 | **Power**           | 11.1V 3S LiPo                                                                                                                                |
 | **Onboard compute** | Jetson Nano, Ubuntu 18.04, ROS Melodic                                                                                                       |
@@ -372,14 +372,14 @@ where each term $r_k$ is defined as:
 | ------------------ | ------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `lin_vel_xy`       | $+5.0$       | $\exp\!\left(-\frac{\|v^{\text{lin}}_{xy} - v^{\text{cmd}}_{xy}\|^2}{0.25}\right)$ | Track commanded XY velocity                                              |
 | `ang_vel_z`        | $+1.5$       | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{0.25}\right)$            | Track commanded yaw rate (increased 3x to stop drift)                    |
-| `yaw_drift`        | $-12.0$      | $\omega_z^2$ (only when commanded to go straight)                                  | Massive penalty to crush spin-in-place exploit                           |
+| `yaw_drift`        | $-30.0$      | $\omega_z^2$ (only when commanded to go straight)                                  | Massive penalty to crush spin-in-place exploit                           |
 | `base_height`      | $+4.0$       | $\exp\!\left(-\frac{(h - 0.15)^2}{0.004}\right)$                                   | Maintain standing height (target: **0.15m**)                            |
 | `alive`            | $+0.1$       | $1$ (per timestep survived)                                                        | Encourage episode length                                                 |
 | `base_orientation` | $-1.0$       | $\|g_{b,xy}\|^2$                                                                   | Penalize pitch/roll tilt (reduced from -4.0)                             |
 | `joint_deviation`  | $-0.5$       | $\|q - q_0\|^2$                                                                    | Stay near nominal configuration                                          |
 | `action_rate`      | $-0.15$      | $\|a_t - a_{t-1}\|^2$                                                              | Smooth actions between timesteps                                         |
 | `foot_clearance`   | $+0.5$       | $\sum \dot{p}_{xy} \max(p_{z,\text{rel}} - 0.025, 0)$                              | Geometric relative foot clearance (nerfed from +2.0 to stop farming)     |
-| `foot_height`      | $+0.5$       | $\sum \exp(-(\max(0, 0.05 - p_{z,\text{rel}}))^2 / 0.001)$                         | Exponential reward for lifting foot (nerfed from +3.0)                   |
+| `foot_height`      | $+0.5$       | $\sum \tanh(v^{\text{calf}}_{xy}/0.05) \cdot (1 - \exp(-p_{z,\text{rel}}/0.03))$                         | Exponential reward for lifting foot (nerfed from +3.0)                   |
 | `swing_overtime`   | $-0.5$       | $\text{consecutive\_steps\_airborne} > 12$                                         | Penalize permanent foot elevation (breaks 3-legged balance exploit)      |
 | `torque`           | $-0.0005$    | $\sum_j \tau_j^2$                                                                  | Penalize total joint effort                                              |
 | `foot_drag`        | $-6.0$       | $\|v^{\text{calf}}_{xy} + 0.05\| \cdot \max(h^{\text{target}} - p_{z,\text{rel}}, 0)$ | Penalize foot moving (or pivoting) while still on ground                 |
@@ -395,7 +395,7 @@ where each term $r_k$ is defined as:
 
 > ⚠️ _Previously documented as 20°. The actual value in `rospug_env_cfg.py` is `max_roll_pitch = 0.523 rad` = **30°**. The spinning condition (1.5 rad/s) was also missing from this table._
 
-**PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Key hyperparameters: `clip_param=0.2`, `entropy_coef=0.015`, `desired_kl=0.01`, `gamma=0.99`, `lam=0.95`, `lr=3e-4`, **24 steps per env** (98,304 transitions/iter), 5 epochs, 4 mini-batches. The 24-step horizon (0.8s) balances advantage estimation while keeping iteration times fast [cf. 3].
+**PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Key hyperparameters (fresh training): `clip_param=0.2`, `entropy_coef=0.015`, `desired_kl=0.01`, `gamma=0.99`, `lam=0.95`, `lr=3e-4`. ⚠️ *Current active config uses fine-tuning values (`clip=0.1`, `entropy=0.002`, `lr=5e-5`).* **24 steps per env** (98,304 transitions/iter), 5 epochs, 4 mini-batches. The 24-step horizon (0.8s) balances advantage estimation while keeping iteration times fast [cf. 3].
 
 ---
 
@@ -636,7 +636,7 @@ This run is a **complete fresh retrain** motivated by a hardware ↔ sim cross-c
 | Issue | Old Value | New Value | Impact |
 |---|---|---|---|
 | `THIGH_AMP` too large | `0.25 rad` (14.3°) | `0.125 rad` (7.2°) | Exceeded 5.5 Hz Bode limit — hardware couldn't follow sim commands |
-| `CALF_AMP` too large | `0.90 rad` (51.6°) | `0.36 rad` (20.6°) | Caused violent overshoot at 30 Hz — the "Ghost Actuator Bug" |
+| `CALF_AMP` too large | `0.90 rad` (51.6°) | `0.36 rad` (20.6°) | Caused violent overshoot at 30 Hz — the "Ghost Actuator Bug". *Note: Later increased to 0.56 in Run 42.2.* |
 | `HIP_SIGN` convention | Front/Back grouping | `{lf:-1, lb:-1, rf:+1, rb:+1}` | Left/Right grouping ensures symmetric outward splay during swing |
 | `position_range` noise | `±0.3 rad` | `±0.15 rad` | Was 2.4× new THIGH_AMP — robot spawned outside its gait range and immediately fell |
 | `_action_to_pwm` signs wrong | `-ctrl` for all thighs | `+ctrl` for all thighs | Hardware: right thigh needs PWM increase to swing forward |
@@ -671,7 +671,7 @@ The `SERVO_ID_ORDER` in `pug_rl_node.py` matches perfectly. The `CENTERS` in `_a
 
 To ensure zero-shot transfer from sim to Jetson Nano, several critical fixes were committed to the hardware deployment node (`pug_rl_node.py` & `visualize_gaits.py`):
 
-1. **CPG Constant Synchronization:** Updated `THIGH_AMP=0.125`, `CALF_AMP=0.36`, and `HIP_SIGN` in `visualize_gaits.py` and `pug_rl_node.py` to match Isaac Lab exactly, preventing violent servo thrashing. ✅ Verified in source.
+1. **CPG Constant Synchronization:** Updated `THIGH_AMP=0.125`, `CALF_AMP=0.36` *(Note: Since updated to 0.56 in Run 42.2)*, and `HIP_SIGN` in `visualize_gaits.py` and `pug_rl_node.py` to match Isaac Lab exactly, preventing violent servo thrashing. ✅ Verified in source.
 2. **Residual IMU Velocity Leak Fix:** Zeroed `self._lin_vel[:] = 0.0` on recovery exit (line 1501 of `pug_rl_node.py`) to prevent lingering velocity estimates from triggering repeated 0.75s recovery cycles. ✅ Verified in source.
 3. **Duty Factor Restoration:** Restored gait-dependent duty factor formula in `_cpg_to_joints`. ✅ Verified in source.
 4. **`K_ROLL` Compensation Sign Alignment:** Fixed roll compensation sign in hardware node. ✅ Verified in source.
@@ -862,7 +862,7 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | **Base height kinematic fix + kernel tightening**                    | ✅ Done (Run 22)                        |
 | Actuator-Net (data-driven motor model)                               | ✅ Done                                 |
 | ONNX policy export                                                          | ✅ Done (`2026-08-13_10-48-28/exported/policy.onnx`)               |
-| Hardware deployment (Jetson Nano, model_6500.pt)                            | 🔄 In Progress — validating on physical hardware                  |
+| Hardware deployment (Jetson Nano, model_6500.pt)                            | ❌ Superseded — validation failed (see Runs 47/48)                  |
 | **Privileged asymmetric critic** (RSL-RL `obs_groups`)                      | ✅ Implemented (Run 26)                                            |
 | **Config honesty audit** (3 false comments fixed)                           | ✅ Done (2026-08-13)                                               |
 | **GPO beta diagnostic print + resume bug fix** (`resume_start_iter` offset added) | ✅ Fixed — `common_step_counter` reset-on-resume caused 200-iter restricted-action window after every checkpoint load |

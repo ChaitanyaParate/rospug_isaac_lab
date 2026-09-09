@@ -559,7 +559,7 @@ class RospugEnv(DirectRLEnv):
         is_airborne = (relative_foot_height > 0.015).float()  # (N,4)
         self.swing_steps = (self.swing_steps + 1.0) * is_airborne
 
-        total_reward = compute_rewards(
+        rews = compute_rewards(
             self.cfg.rew_scale_alive,
             self.cfg.rew_scale_terminated,
             self.cfg.rew_scale_lin_vel_xy,
@@ -595,10 +595,34 @@ class RospugEnv(DirectRLEnv):
             knee_height,
             self.swing_steps,
         )
-        
+
         # L2 penalty on actions to discourage boundary saturation (±1.0)
-        total_reward += self.cfg.rew_scale_action_l2 * torch.sum(torch.square(self.actions), dim=1)
-        
+        rew_action_l2 = self.cfg.rew_scale_action_l2 * torch.sum(torch.square(self.actions), dim=1)
+        total_reward = rews.total + rew_action_l2
+
+        # ── Per-reward-term TensorBoard logging (M3) ─────────────────────────
+        # RSL-RL automatically logs anything placed in self.extras["log"] to
+        # TensorBoard as a scalar (mean across envs). Tag prefix "rew/" groups
+        # them under a single collapsible section in the TensorBoard sidebar.
+        self.extras["log"] = {
+            "rew/alive":           rews.alive.mean().item(),
+            "rew/termination":     rews.termination.mean().item(),
+            "rew/lin_vel_xy":      rews.lin_vel_xy.mean().item(),
+            "rew/ang_vel_z":       rews.ang_vel_z.mean().item(),
+            "rew/yaw_drift":       rews.yaw_drift.mean().item(),
+            "rew/action_rate":     rews.action_rate.mean().item(),
+            "rew/action_l2":       rew_action_l2.mean().item(),
+            "rew/torque":          rews.torque.mean().item(),
+            "rew/base_height":     rews.base_height.mean().item(),
+            "rew/base_orientation":rews.base_orientation.mean().item(),
+            "rew/joint_deviation": rews.joint_deviation.mean().item(),
+            "rew/foot_clearance":  rews.foot_clearance.mean().item(),
+            "rew/foot_drag":       rews.foot_drag.mean().item(),
+            "rew/foot_height":     rews.foot_height.mean().item(),
+            "rew/knee_collision":  rews.knee_collision.mean().item(),
+            "rew/swing_overtime":  rews.swing_overtime.mean().item(),
+        }
+
         return total_reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -783,6 +807,20 @@ class RospugEnv(DirectRLEnv):
         # else: keep self.velocity_command as set from cfg (default: [1.0, 0.0, 0.0])
 
 
+# Named container for per-term reward outputs (used by _get_rewards for TensorBoard logging).
+from collections import namedtuple
+_RewardTerms = namedtuple(
+    "_RewardTerms",
+    [
+        "total", "alive", "termination", "lin_vel_xy", "ang_vel_z",
+        "yaw_drift", "action_rate", "torque", "calf_torque",
+        "base_height", "base_orientation", "joint_deviation",
+        "foot_clearance", "foot_drag", "foot_height",
+        "knee_collision", "swing_overtime",
+    ],
+)
+
+
 def compute_rewards(
     rew_scale_alive: float,
     rew_scale_terminated: float,
@@ -818,7 +856,7 @@ def compute_rewards(
     calf_xy_speed: torch.Tensor,  # (num_envs, 4)  — XY speed of calf bodies
     knee_height: torch.Tensor,  # (num_envs, 4)  — Z height of knee joints
     swing_steps: torch.Tensor,  # (num_envs, 4)  — consecutive steps each foot has been airborne
-):
+) -> "_RewardTerms":
     rew_alive = rew_scale_alive * (1.0 - reset_terminated.float())
     rew_termination = rew_scale_terminated * reset_terminated.float()
 
@@ -946,4 +984,22 @@ def compute_rewards(
         + rew_yaw_drift
         + rew_swing_overtime
     )
-    return total_reward
+    return _RewardTerms(
+        total=total_reward,
+        alive=rew_alive,
+        termination=rew_termination,
+        lin_vel_xy=rew_lin_vel_xy,
+        ang_vel_z=rew_ang_vel_z,
+        yaw_drift=rew_yaw_drift,
+        action_rate=rew_action_rate,
+        torque=rew_torque,
+        calf_torque=rew_calf_torque,
+        base_height=rew_base_height,
+        base_orientation=rew_base_orientation,
+        joint_deviation=rew_joint_deviation,
+        foot_clearance=rew_foot_clearance,
+        foot_drag=rew_foot_drag,
+        foot_height=rew_foot_height,
+        knee_collision=rew_knee_collision,
+        swing_overtime=rew_swing_overtime,
+    )
