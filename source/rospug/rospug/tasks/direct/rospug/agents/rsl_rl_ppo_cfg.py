@@ -40,7 +40,7 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     #
     # Architecture rationale:
     #   - [256, 128, 64]: wide first layer to capture CPG phase correlations,
-    #     tapering to force compression before the 9-dim output.
+    #     tapering to force compression before the 8-dim output.
     #   - obs_normalization=True: running mean/std normalization per obs dim.
     #     CRITICAL: VecNormalize stats must be saved and loaded at deployment.
     #     The hardware node (pug_rl_node.py) must apply the same normalization.
@@ -55,10 +55,10 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     )
 
     # ── Critic (value) network ────────────────────────────────────────────────
-    # ASYMMETRIC: critic receives 73-dim input (53 actor obs + 20 privileged sim-only).
+    # ASYMMETRIC: critic receives 72-dim input (52 actor obs + 20 privileged sim-only).
     # Privileged dims: true_lin_vel(3) + true_height(1) + applied_torque(12) + foot_contact(4)
     # NOTE: hidden_dims currently identical to actor — first layer will be implicitly
-    # wider due to 73-dim input vs 53-dim actor input.
+    # wider due to 72-dim input vs 52-dim actor input.
     # TODO: Increase to [512, 256, 128] once privileged obs are confirmed wired correctly.
     critic = RslRlMLPModelCfg(
         hidden_dims=[256, 128, 64],
