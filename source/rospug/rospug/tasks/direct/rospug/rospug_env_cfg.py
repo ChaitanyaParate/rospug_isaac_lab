@@ -31,7 +31,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 0→1: Policy converges (reward plateau, stable gait)
 #   Stage 1→2: Friction DR doesn't destabilize
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 2  # Stage 2: + link mass + push perturbations (handle external forces)
+DR_STAGE: int = 1  # Stage 2: + link mass + push perturbations (handle external forces)
 
 
 @configclass
@@ -101,7 +101,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
     max_yaw_rate = 1.5  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 3000
+    resume_start_iter: int = 0
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -123,7 +123,33 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # At -30.0: ±0.5 rad/s costs -7.5/step, ±1.0 rad/s costs -30.0/step.
         # This will permanently kill the spinning exploit.
     )  # Penalty for angular velocity when commanded to go straight.
-    rew_scale_action_l2 = -0.05  # Light penalty on action magnitude to prevent ±1.0 saturation
+    rew_scale_action_l2 = -0.05  # Thigh action L2 penalty (light: thigh dims rarely saturate)
+    rew_scale_action_l2_hip = (
+        -0.25  # Hip action L2 penalty — 5× stronger than thigh.
+        # v55/v56 hardware: hip dims [lf,lb,rf,rb] saturate to ±1.0 in an
+        # oscillatory pattern (lf=+1, rf=+1, lb=-0.79, rb=-0.79) which drives
+        # servos beyond their tracking bandwidth at 24Hz.
+        # At W=-0.25: hip=±1.0 costs -0.25×4×1.0 = -1.0/step vs velocity reward ~5/step.
+        # This is 20% of velocity budget — strong enough to deter saturation
+        # without dominating forward locomotion.
+    )
+    rew_scale_action_rate_hip = (
+        -0.50  # Hip-specific action RATE penalty (step-to-step delta L2).
+        # The desync gate fires when servo tracking error exceeds 150 PWM counts
+        # for 3+ steps. Root cause: hip actions change by Δ=1.5-1.8 in one step
+        # (e.g. -0.79 → +1.00). At W=-0.50: Δhip=0.5 → -0.125/step per dim.
+        # This is ~3% of velocity budget — suppresses rapid transitions without
+        # penalising the normal ~0.1-0.2 per-step changes of smooth trot gait.
+    )
+    rew_scale_hip_asym = (
+        -1.0  # v53 hardware fix: penalise left-vs-right hip action asymmetry.
+        # Hardware runs v51-v53: lb_hip mean=-0.88, rb_hip mean=-0.92 while rf_hip22480.
+        # In Isaac Lab, rigid contact resolves these forces symmetrically 2192 no yaw in sim.
+        # On hardware, floor friction + four-bar backlash asymmetry converts the bias to
+        # ~18000b0/s yaw rate (circles). This penalty fires on |mean(lf,lb) - mean(rf,rb)|.
+        # At W=-1.0: imbalance of 1.6 (observed) 2192 -0.8/step 2192 -576 over 720 steps,
+        # comparable to ~10% of velocity reward budget.
+    )
     rew_scale_action_rate = (
         -0.15
     )  # Tuned: ~5% of velocity reward budget (was -0.5, too mild; -1.5 would overwhelm)

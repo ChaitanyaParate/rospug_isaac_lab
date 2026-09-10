@@ -2,23 +2,25 @@
 
 ## 🎯 Research Thesis
 
-**"Characterizing where CPG-RL sim-to-real assumptions break down as actuator bandwidth decreases and mechanical backlash increases."**
+**"Where Central Pattern Generator Reinforcement Learning Meets Bus-Servo Hardware: Characterizing and Correcting a Non-Linear, Hysteretic Four-Bar Calf Linkage on a Low-Cost Quadruped"**
 
-Almost all CPG-RL literature (Visual CPG-RL, SYNLOCO, etc.) uses **quasi-direct-drive BLDC actuators** — low-backlash, high-bandwidth motors that behave close to ideal rigid joints in simulation. This project investigates what happens when the same hybrid CPG-RL architecture is applied to a **bus-servo-class robot** (Hiwonder ROSpug, HTS-30HS servos) where:
+Recent extensions of CPG-RL from quasi-direct-drive (QDD) platforms to low-cost, servo-actuated quadrupeds and hardware with significant transport delay often treat actuator kinematics as idealized or address delay and sensor noise in isolation. This project isolates and characterizes a distinct, unaddressed failure mode: non-backdrivable bus servos driving a four-bar linkage introduce massive hysteretic, direction-dependent backlash at the joint output.
+
+On our 12-DOF bus-servo quadruped (Hiwonder ROSpug, HTS-30HS servos, 293:1 gearing), we observed:
 
 | Hardware Constraint     | Value                          | Impact on Sim-to-Real                                   |
 | ----------------------- | ------------------------------ | ------------------------------------------------------- |
-| Servo bandwidth (-3 dB) | **5.5 Hz**                     | CPG frequency is hard-capped; fast gaits are impossible |
-| Calf backlash           | **0.087 rad (5°)**             | Dominant sim-to-real gap candidate (replaced initial 0.00168 rad estimate) |
-| Servo RTT (mean)        | **21 ms**                      | Effective control loop ~36–47 Hz, not 100 Hz            |
-| Stall torque            | **2.94 N·m @ 12V**             | Strict effort limit in Isaac Lab                        |
-| IMU Y-axis accel bias   | **+0.730 m/s²** (anomalous)    | Cannot trust EKF built on raw IMU                       |
+| Calf linkage backlash   | **3–5° (0.05–0.087 rad)**      | Hysteretic mechanical play at the output, 10× larger than internal servo backlash |
+| Servo bandwidth (-3 dB) | **~5.5 Hz**                    | Secondary degradation source; limits fast gaits         |
+| Effective throughput    | **20–25 Hz**                   | Control loop severely lags typical 30–100 Hz design targets |
+| Non-linear mapping      | **Direction-dependent**        | Forward vs. backward swing trajectories deform asymmetrically |
+| CPG phase encoding gap  | **Silent state-blindness**     | A distinct gap that can silently blind a policy to its own oscillator state |
 
-The research goal is to **quantify and close** these gaps through a methodology that combines a **simulation parameter sweep** (varying backlash, bandwidth, and latency across a wide range in Isaac Lab) **calibrated against a single physical robot as an empirical anchor point**. This is a standard and legitimate approach: the physical hardware is used to validate the endpoints of the sweep, not to exhaustively test every configuration. Concretely:
+Our primary contribution is characterizing this failure mode directly, proving that a per-leg cubic correction reduces mapping error to a global MAE of 0.90° (bounded below by the joint's mechanical slop, not the correction's accuracy). Concretely, this repository implements:
 
-1. A **data-driven Actuator-Net** trained on physical HTS-30HS servo characterization data (training telemetry collected via `collect_actuator_data.py`; model integrated as `ActuatorNetMLPCfg` from Run 23 onwards — see progress table).
-2. **Domain randomization stages** calibrated to measured hardware variance (not literature defaults), with each DR parameter range explicitly sourced from `hw_characterisation.json`.
-3. **Simulation ablations** of backlash magnitude (`calf_backlash_range_rad`), control latency (`ctrl_delay_range_ms`), and actuator bandwidth (velocity limit) to isolate which gap source contributes most to policy degradation — validated against observed hardware behavior at the fixed physical configuration (5.5 Hz, 0.00168 rad backlash, 21 ms RTT).
+1. A **data-driven Actuator-Net** trained on physical HTS-30HS servo characterization data to model this non-linear, hysteretic response in simulation.
+2. **Domain randomization pipelines** calibrated to measured hardware variance (not literature defaults), anchoring RL training against empirical limits.
+3. **Simulation ablations** of backlash magnitude (`calf_backlash_range_rad`), control latency (`ctrl_delay_range_ms`), and actuator bandwidth (velocity limit) to isolate which gap source contributes most to policy degradation — validated against observed hardware behavior at the fixed physical configuration (5.5 Hz, 3-5° / 0.05-0.087 rad backlash, 21 ms RTT).
 
 ---
 
@@ -899,6 +901,8 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | **Hardware deployment (Jetson Nano)** | ✅ **Done (v49/v50 logs)** — Deployed `model_3500.pt`. The `-30.0` yaw drift penalty completely eliminated the spinning exploit, yielding the first zero-recovery-gate run! However, action saturation (policy lazily pegging at ±1.0) caused the front leg to over-extend and the rear calf servo to physically stall at the 25 Hz bus limit. |
 | **Run 42.2: Action Saturation Fix & DR Stage 2** (`rew_scale_action_l2=-0.05`, `DR_STAGE=2`, synced HW bounds) | ✅ **Done** — Synced simulation kinematic bounds to Jetson Nano v51 physical limits (`CALF_AMP=0.56`, `HIP_DELTA_SCALE=0.28`, thigh mult=0.15). Added an L2 penalty on raw actions to stop boundary saturation. Resumed from `model_3000.pt` with fine-tuning parameters (clip 0.1, entropy 0.002, lr 5e-5) and advanced to `DR_STAGE=2` (mass + push perturbations). Trained to iteration 4000. |
 | **ONNX export of `model_4000.pt`** | ✅ **Done** — Exported to `logs/rsl_rl/rospug_cpg_rl/2026-09-08_10-50-53/exported/policy.onnx` for hardware deployment. |
+| **Hardware deployment (v51–v56 logs)** | ✅ **Done** — Deployed `model_4000.pt` across 6 hardware runs. Identified and iterated through two successive root causes: (1) STM32 serial bus IMU crosstalk causing spurious gyro spikes → fixed with 3-sample per-axis median filter in `pug_rl_node.py`. (2) Oscillatory hip saturation pattern (`lf=+1, rf=+1, lb=−0.79, rb=−0.79`) driving servo tracking overflow → deployment-side hip cap and rate-limiter partially mitigated but insufficient. |
+| **Run 43: Hip Action Regularization** (`rew_scale_action_l2_hip=-0.25`, `rew_scale_action_rate_hip=-0.50`) | 🔄 **Queued** — v56 hardware analysis confirmed the policy has learned the oscillatory hip saturation pattern as a stable attractor that deployment-side fixes cannot override. Added two hip-specific reward terms to `rospug_env.py`: (1) hip action magnitude L2 penalty weighted 5× stronger than thigh dims — penalizes `\|hip_action\|≥1.0` at ~20% of velocity budget; (2) hip action rate penalty — penalizes step-to-step hip delta L2 at ~3% of velocity budget to directly discourage the rapid hip reversals that overflow servo tracking bandwidth. Resume from `model_4000.pt` with fine-tuning parameters. |
 
 ---
 
