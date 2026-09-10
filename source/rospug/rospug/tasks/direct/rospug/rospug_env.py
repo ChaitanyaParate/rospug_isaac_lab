@@ -599,9 +599,26 @@ class RospugEnv(DirectRLEnv):
             self.swing_steps,
         )
 
-        # L2 penalty on actions to discourage boundary saturation (±1.0)
-        rew_action_l2 = self.cfg.rew_scale_action_l2 * torch.sum(torch.square(self.actions), dim=1)
-        total_reward = rews.total + rew_action_l2
+        # ── Action magnitude penalties (hip-weighted) ────────────────────────────
+        # v56 hardware diagnosis: The oscillatory saturation pattern (lf=+1, rf=+1,
+        # lb=-0.79, rb=-0.79) lives entirely in hip action dims (indices 4-7).
+        # Thigh dims (0-3) rarely saturate. Using uniform L2 across all 8 dims
+        # dilutes the signal — the policy can satisfy the thigh terms while
+        # freely saturating hip dims. Solution: weight hips 5× more than thighs.
+        hip_actions   = self.actions[:, 4:8]  # [lf, lb, rf, rb] hip deltas
+        thigh_actions = self.actions[:, 0:4]  # thigh deltas
+        rew_action_l2_thigh = self.cfg.rew_scale_action_l2 * torch.sum(
+            torch.square(thigh_actions), dim=1
+        )
+        rew_action_l2_hip = self.cfg.rew_scale_action_l2_hip * torch.sum(
+            torch.square(hip_actions), dim=1
+        )
+        # Hip action rate penalty (step-to-step change) — targets rapid hip oscillations
+        # that generate servo tracking bursts above the desync threshold.
+        rew_action_rate_hip = self.cfg.rew_scale_action_rate_hip * torch.sum(
+            torch.square(hip_actions - self.previous_actions[:, 4:8]), dim=1
+        )
+        total_reward = rews.total + rew_action_l2_thigh + rew_action_l2_hip + rew_action_rate_hip
 
         # ── Per-reward-term TensorBoard logging (M3) ─────────────────────────
         # RSL-RL automatically logs anything placed in self.extras["log"] to
@@ -614,7 +631,9 @@ class RospugEnv(DirectRLEnv):
             "rew/ang_vel_z":       rews.ang_vel_z.mean().item(),
             "rew/yaw_drift":       rews.yaw_drift.mean().item(),
             "rew/action_rate":     rews.action_rate.mean().item(),
-            "rew/action_l2":       rew_action_l2.mean().item(),
+            "rew/action_l2_thigh": rew_action_l2_thigh.mean().item(),
+            "rew/action_l2_hip":   rew_action_l2_hip.mean().item(),
+            "rew/action_rate_hip": rew_action_rate_hip.mean().item(),
             "rew/torque":          rews.torque.mean().item(),
             "rew/base_height":     rews.base_height.mean().item(),
             "rew/base_orientation":rews.base_orientation.mean().item(),
