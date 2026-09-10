@@ -101,7 +101,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
     max_yaw_rate = 1.5  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 3000
+    resume_start_iter: int = 2000
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -123,7 +123,16 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # At -30.0: ±0.5 rad/s costs -7.5/step, ±1.0 rad/s costs -30.0/step.
         # This will permanently kill the spinning exploit.
     )  # Penalty for angular velocity when commanded to go straight.
-    rew_scale_action_l2 = -0.05  # Light penalty on action magnitude to prevent ±1.0 saturation
+    rew_scale_action_l2 = -0.05  # Light penalty on action magnitude to prevent 00b11.0 saturation
+    rew_scale_hip_asym = (
+        -1.0  # v53 hardware fix: penalise left-vs-right hip action asymmetry.
+        # Hardware runs v51-v53: lb_hip mean=-0.88, rb_hip mean=-0.92 while rf_hip22480.
+        # In Isaac Lab, rigid contact resolves these forces symmetrically 2192 no yaw in sim.
+        # On hardware, floor friction + four-bar backlash asymmetry converts the bias to
+        # ~18000b0/s yaw rate (circles). This penalty fires on |mean(lf,lb) - mean(rf,rb)|.
+        # At W=-1.0: imbalance of 1.6 (observed) 2192 -0.8/step 2192 -576 over 720 steps,
+        # comparable to ~10% of velocity reward budget.
+    )
     rew_scale_action_rate = (
         -0.15
     )  # Tuned: ~5% of velocity reward budget (was -0.5, too mild; -1.5 would overwhelm)

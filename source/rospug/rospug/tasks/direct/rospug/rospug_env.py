@@ -309,12 +309,14 @@ class RospugEnv(DirectRLEnv):
             # so total stance coverage = 2*duty < 1.0 → FLIGHT PHASE where all 4 legs
             # are airborne simultaneously. At v=0.30: duty=0.425 → 120ms free-fall → 7cm drop
             # → guaranteed collapse. Fix: floor at 0.60 to always keep >=2 legs grounded.
-            dynamic_duty_factor = torch.clamp(0.65 - 0.10 * v, 0.60, 0.65)
+            # Lower duty factor = shorter stance, longer swing → more ground clearance.
+            # Synced with pug_rl_node.py (v52).
+            dynamic_duty_factor = torch.clamp(0.60 - 0.10 * v, 0.55, 0.60)
             # Rear calf mult calibrated to match hardware pug_rl_node.py:
             # c_amp_rear = 1.65 rad (hardware). With CALF_AMP=0.80: mult = 1.65/0.80 = 2.0625.
             back_calf_amp_mult = 2.0625
         else:
-            dynamic_duty_factor = torch.clamp(0.75 - 0.10 * v, 0.70, 0.75)
+            dynamic_duty_factor = torch.clamp(0.70 - 0.10 * v, 0.65, 0.70)
             # Walk: rear = 0.90 rad (hardware BACK_CALF_AMP). With CALF_AMP=0.80: mult = 0.90/0.80 = 1.125.
             back_calf_amp_mult = 1.125
 
@@ -576,6 +578,7 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_knee_collision,
             self.cfg.rew_scale_yaw_drift,
             self.cfg.rew_scale_swing_overtime,
+            self.cfg.rew_scale_hip_asym,
             self.cfg.foot_clearance_target,
             self.cfg.knee_clearance_target,
             self.velocity_command,
@@ -621,6 +624,7 @@ class RospugEnv(DirectRLEnv):
             "rew/foot_height":     rews.foot_height.mean().item(),
             "rew/knee_collision":  rews.knee_collision.mean().item(),
             "rew/swing_overtime":  rews.swing_overtime.mean().item(),
+            "rew/hip_asym":        rews.hip_asym.mean().item(),
         }
 
         return total_reward
@@ -816,7 +820,7 @@ _RewardTerms = namedtuple(
         "yaw_drift", "action_rate", "torque", "calf_torque",
         "base_height", "base_orientation", "joint_deviation",
         "foot_clearance", "foot_drag", "foot_height",
-        "knee_collision", "swing_overtime",
+        "knee_collision", "swing_overtime", "hip_asym",
     ],
 )
 
@@ -838,6 +842,7 @@ def compute_rewards(
     rew_scale_knee_collision: float,
     rew_scale_yaw_drift: float,
     rew_scale_swing_overtime: float,
+    rew_scale_hip_asym: float,
     foot_clearance_target: float,
     knee_clearance_target: float,
     velocity_command: torch.Tensor,
@@ -966,6 +971,15 @@ def compute_rewards(
         overtime_steps * torch.clamp(foot_height, min=0.0), dim=1
     )
 
+    # ── Hip action asymmetry penalty (circles fix, v53 hardware) ──────────────
+    # actions[:, 4:8] = [lf_hip, lb_hip, rf_hip, rb_hip]
+    # Penalise |mean(left_hips) - mean(right_hips)| to discourage rear-hip bias.
+    # In sim, rigid ground resolves hip forces symmetrically; on HW, four-bar backlash
+    # converts a persistent rear-hip bias into ~180 deg/s yaw (circles).
+    left_hip_mean  = 0.5 * (actions[:, 4] + actions[:, 5])
+    right_hip_mean = 0.5 * (actions[:, 6] + actions[:, 7])
+    rew_hip_asym = rew_scale_hip_asym * torch.abs(left_hip_mean - right_hip_mean)
+
     total_reward = (
         rew_alive
         + rew_termination
@@ -983,6 +997,7 @@ def compute_rewards(
         + rew_knee_collision
         + rew_yaw_drift
         + rew_swing_overtime
+        + rew_hip_asym
     )
     return _RewardTerms(
         total=total_reward,
@@ -1002,4 +1017,5 @@ def compute_rewards(
         foot_height=rew_foot_height,
         knee_collision=rew_knee_collision,
         swing_overtime=rew_swing_overtime,
+        hip_asym=rew_hip_asym,
     )
