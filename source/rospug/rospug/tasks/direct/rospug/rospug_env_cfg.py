@@ -31,7 +31,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 0→1: Policy converges (reward plateau, stable gait)
 #   Stage 1→2: Friction DR doesn't destabilize
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 1  # Stage 2: + link mass + push perturbations (handle external forces)
+DR_STAGE: int = 2  # Stage 2: + link mass + push perturbations (handle external forces)
 
 
 @configclass
@@ -101,7 +101,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
     max_yaw_rate = 1.5  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 0
+    resume_start_iter: int = 2200
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -142,13 +142,21 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # penalising the normal ~0.1-0.2 per-step changes of smooth trot gait.
     )
     rew_scale_hip_asym = (
-        -1.0  # v53 hardware fix: penalise left-vs-right hip action asymmetry.
-        # Hardware runs v51-v53: lb_hip mean=-0.88, rb_hip mean=-0.92 while rf_hip22480.
-        # In Isaac Lab, rigid contact resolves these forces symmetrically 2192 no yaw in sim.
-        # On hardware, floor friction + four-bar backlash asymmetry converts the bias to
-        # ~18000b0/s yaw rate (circles). This penalty fires on |mean(lf,lb) - mean(rf,rb)|.
-        # At W=-1.0: imbalance of 1.6 (observed) 2192 -0.8/step 2192 -576 over 720 steps,
-        # comparable to ~10% of velocity reward budget.
+        -3.0  # v57 circles fix: increased from -1.0 → -3.0.
+        # v57 data: LF hip locked at mean=+0.884 while RF=+0.517, RB=-0.016.
+        # Left-right mean asymmetry = +0.197; at W=-1.0 this cost only -0.197/step,
+        # insufficient to overcome whatever policy gradient drives LF high.
+        # At W=-3.0: same imbalance costs -0.59/step (~12% of velocity budget),
+        # strong enough to make persistent single-leg lateral bias unprofitable.
+    )
+    rew_scale_hip_indiv = (
+        -0.15  # Fix 2 (v57 circles): per-leg individual hip abs penalty.
+        # The mean-difference asymmetry term only fires on L-R difference.
+        # If LF=+0.884 and RF=+0.517, delta=0.367 — not large. But both are individually high.
+        # This per-leg L2 penalises each hip dim independently (|lf|^2+|lb|^2+|rf|^2+|rb|^2),
+        # so LF=+0.884 adds -0.15*(0.884^2)=-0.117/step on top of the shared L2.
+        # Combined with rew_scale_action_l2_hip=-0.25, total hip L2 per dim
+        # rises to -0.40 at saturation — 60% stronger deterrent than Run 43.
     )
     rew_scale_action_rate = (
         -0.15
