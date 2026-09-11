@@ -72,11 +72,11 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         use_clipped_value_loss=True,
         # Fresh training config. For fine-tuning from a checkpoint, use:
         #   clip_param=0.1, learning_rate=5e-5, entropy_coef=0.002, schedule="fixed"
-        clip_param=0.2,
-        entropy_coef=0.01,
+        clip_param=0.1,
+        entropy_coef=0.004,
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
-        learning_rate=3.0e-4,
+        learning_rate=5.0e-5,
         schedule="adaptive",  # Adaptive KL: reduces LR if policy updates too large
         gamma=0.99,  # Discount: horizon ~100 steps at 30 Hz = 3.3s
         lam=0.95,  # GAE lambda: standard for locomotion tasks

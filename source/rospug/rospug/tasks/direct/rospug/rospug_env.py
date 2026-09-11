@@ -579,6 +579,7 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_yaw_drift,
             self.cfg.rew_scale_swing_overtime,
             self.cfg.rew_scale_hip_asym,
+            self.cfg.rew_scale_hip_indiv,
             self.cfg.foot_clearance_target,
             self.cfg.knee_clearance_target,
             self.velocity_command,
@@ -644,6 +645,7 @@ class RospugEnv(DirectRLEnv):
             "rew/knee_collision":  rews.knee_collision.mean().item(),
             "rew/swing_overtime":  rews.swing_overtime.mean().item(),
             "rew/hip_asym":        rews.hip_asym.mean().item(),
+            "rew/hip_indiv":       rews.hip_indiv.mean().item(),
         }
 
         return total_reward
@@ -839,7 +841,7 @@ _RewardTerms = namedtuple(
         "yaw_drift", "action_rate", "torque", "calf_torque",
         "base_height", "base_orientation", "joint_deviation",
         "foot_clearance", "foot_drag", "foot_height",
-        "knee_collision", "swing_overtime", "hip_asym",
+        "knee_collision", "swing_overtime", "hip_asym", "hip_indiv",
     ],
 )
 
@@ -862,6 +864,7 @@ def compute_rewards(
     rew_scale_yaw_drift: float,
     rew_scale_swing_overtime: float,
     rew_scale_hip_asym: float,
+    rew_scale_hip_indiv: float,
     foot_clearance_target: float,
     knee_clearance_target: float,
     velocity_command: torch.Tensor,
@@ -999,6 +1002,11 @@ def compute_rewards(
     right_hip_mean = 0.5 * (actions[:, 6] + actions[:, 7])
     rew_hip_asym = rew_scale_hip_asym * torch.abs(left_hip_mean - right_hip_mean)
 
+    # ── Per-leg individual hip L2 (v57 circles fix) ─────────────────────────
+    # Complements rew_hip_asym: fires on each hip dim independently so a single
+    # leg locked at ±1.0 is penalised even if left-right mean difference is small.
+    rew_hip_indiv = rew_scale_hip_indiv * torch.sum(actions[:, 4:8] ** 2, dim=1)
+
     total_reward = (
         rew_alive
         + rew_termination
@@ -1017,6 +1025,7 @@ def compute_rewards(
         + rew_yaw_drift
         + rew_swing_overtime
         + rew_hip_asym
+        + rew_hip_indiv
     )
     return _RewardTerms(
         total=total_reward,
@@ -1037,4 +1046,5 @@ def compute_rewards(
         knee_collision=rew_knee_collision,
         swing_overtime=rew_swing_overtime,
         hip_asym=rew_hip_asym,
+        hip_indiv=rew_hip_indiv,
     )
