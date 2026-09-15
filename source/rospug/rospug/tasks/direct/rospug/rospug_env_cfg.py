@@ -39,16 +39,18 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # env
     decimation = 4
     episode_length_s = 20.0
-    # CPG Action space = 8, Obs space = 52
+    # PMTG Action space = 16, Obs space = 60
+    # Policy outputs absolute amplitudes (PMTG-style) instead of residual deltas:
+    #   thigh_amp(4): sigmoid → [THIGH_AMP_MIN, THIGH_AMP_MAX] per leg
+    #   hip_signed(4): tanh   → [-HIP_AMP_MAX, +HIP_AMP_MAX]  per leg
+    #   calf_amp(4):  sigmoid → [CALF_AMP_MIN, CALF_AMP_MAX]  per leg
     # obs breakdown: vel_cmd(3) + lin_vel(3) + ang_vel(3) + grav(3)
-    #              + joint_pos_err(12) + joint_vel(12) + prev_action(8)
-    #              + cpg_sin(4) + cpg_cos(4)  = 52
+    #              + joint_pos_err(12) + joint_vel(12) + prev_action(16)
+    #              + cpg_sin(4) + cpg_cos(4)  = 60
     # Privileged obs (sim-only, critic only): true_lin_vel(3) + true_height(1)
     #              + applied_torque(12) + foot_contact(4)  = 20
-    # NOTE: was 9/53 when alpha (gait blend) was the 9th action. Dropped —
-    #       training pure Trot only; walk oscillator path removed.
-    action_space = 8  # delta_thigh(4) + delta_hip(4)
-    observation_space = 52  # actor obs — hardware-available only
+    action_space = 16  # thigh_amp(4) + hip_signed(4) + calf_amp(4)
+    observation_space = 60  # actor obs — hardware-available only
     state_space = (
         20  # privileged obs — sim-only, concatenated with actor obs for critic
     )
@@ -91,7 +93,34 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #   of max reward. The policy rationally preferred stillness. New range forces real motion.
     # ⚠️  Must be within training range: vx ∈ [0.20, 0.40]
     # Used as play.py eval command (training randomizes this on reset)
-    action_scale = 0.5  # CPG delta scale [rad]
+    action_scale = (
+        0.5  # CPG delta scale [rad] (legacy; PMTG uses per-dim sigmoid/tanh bounds)
+    )
+
+    # ── PMTG amplitude bounds ─────────────────────────────────────────────────
+    # These bounds define the physical range each leg's amplitude can take.
+    # sigmoid maps raw policy logits → (0,1) → scaled to [min, max].
+    # tanh  maps raw policy logits → (-1,1) → scaled to [-max, +max].
+    #
+    # Thigh: base was THIGH_AMP=0.125 rad ± 0.15*delta. Now the policy owns the
+    #   full range [0.06, 0.35] rad. At GPO start (beta_t=0.1), sigmoid(0)=0.5
+    #   → init amp = (0.06+0.35)/2 = 0.205 rad — a valid trot stride.
+    # Hip: same max as old HIP_DELTA_SCALE=0.20 rad. Starts near zero (tanh(0)=0).
+    # Calf (SYMMETRIC INIT): front and rear BOTH use [0.40, 0.80] rad in SIM.
+    #   sigmoid(0)=0.5 → init_amp = (0.40+0.80)/2 = 0.60 rad for ALL 4 legs.
+    #   This eliminates the asymmetric init (front=0.60 vs rear=1.025) that caused
+    #   structural forward pitch (tilt_gy > max_roll_pitch) within the first 33 steps.
+    #   Hardware mapping: pug_rl_node.py applies its own cubic polynomial per leg,
+    #   so rear legs still physically move to their 1.65-rad equivalent on hardware.
+    #   The old 1.65 in sim was a hardware-compensation artifact, not a SIM requirement.
+    pmtg_thigh_amp_min: float = 0.06  # rad — prevents degenerate flat gait
+    pmtg_thigh_amp_max: float = 0.35  # rad — hardware safe upper limit
+    pmtg_hip_amp_max: float = 0.20  # rad — max lateral hip (unchanged from delta scale)
+    pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
+    pmtg_calf_amp_max_front: float = 0.80  # rad — front calf max
+    pmtg_calf_amp_max_rear: float = (
+        0.80  # rad — rear calf max (SYMMETRIC with front in SIM)
+    )
     ctrl_delay_range_ms = (
         17.0,
         31.0,
@@ -101,7 +130,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
     max_yaw_rate = 1.5  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 2200
+    resume_start_iter: int = 2900
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -123,7 +152,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # At -30.0: ±0.5 rad/s costs -7.5/step, ±1.0 rad/s costs -30.0/step.
         # This will permanently kill the spinning exploit.
     )  # Penalty for angular velocity when commanded to go straight.
-    rew_scale_action_l2 = -0.05  # Thigh action L2 penalty (light: thigh dims rarely saturate)
+    rew_scale_action_l2 = (
+        -0.05
+    )  # Thigh action L2 penalty (light: thigh dims rarely saturate)
     rew_scale_action_l2_hip = (
         -0.25  # Hip action L2 penalty — 5× stronger than thigh.
         # v55/v56 hardware: hip dims [lf,lb,rf,rb] saturate to ±1.0 in an
@@ -141,13 +172,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # This is ~3% of velocity budget — suppresses rapid transitions without
         # penalising the normal ~0.1-0.2 per-step changes of smooth trot gait.
     )
-    rew_scale_hip_asym = (
-        -3.0  # v57 circles fix: increased from -1.0 → -3.0.
-        # v57 data: LF hip locked at mean=+0.884 while RF=+0.517, RB=-0.016.
-        # Left-right mean asymmetry = +0.197; at W=-1.0 this cost only -0.197/step,
-        # insufficient to overcome whatever policy gradient drives LF high.
-        # At W=-3.0: same imbalance costs -0.59/step (~12% of velocity budget),
-        # strong enough to make persistent single-leg lateral bias unprofitable.
+    rew_scale_action_diag_asym = (
+        -5.0  # Increased from -3.5 at iter 2600 (std=0.20, noise floor manageable ~-4.5).
+        # At iter 280 (std=0.67), -3.5 would have been ~-10/step — catastrophic.
+        # Now policy is stable (ep_len=576), safe to apply full symmetry pressure.
+        # Calf added: RF calf stuck at 0.507 rad min in v60/v61 HW.
     )
     rew_scale_hip_indiv = (
         -0.15  # Fix 2 (v57 circles): per-leg individual hip abs penalty.

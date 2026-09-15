@@ -23,10 +23,8 @@ from rospug.robots.cpg import (
     HIP_SIGN,
     THIGH_SIGN,
     CALF_SIGN,
-    THIGH_AMP,
-    HIP_AMP,
-    HIP_DELTA_SCALE,
-    CALF_AMP,
+    # NOTE: THIGH_AMP / HIP_AMP / HIP_DELTA_SCALE removed — PMTG policy outputs
+    # absolute amplitudes directly; these constants are no longer needed in sim.
     FRONT_THIGH_OFFSET,
     BACK_THIGH_OFFSET,
 )
@@ -196,14 +194,43 @@ class RospugEnv(DirectRLEnv):
         safe_actions = torch.clamp(gpo_actions, -3.0, 3.0)
         # ─────────────────────────────────────────────────────────────────────
 
-        delta_thigh = safe_actions[:, :4]
-        delta_hip = safe_actions[:, 4:8]
+        # ── PMTG decode: policy outputs absolute amplitudes ───────────────────
+        # actions[:, 0:4]  = thigh_amp logits  → sigmoid → [THIGH_MIN, THIGH_MAX]
+        # actions[:, 4:8]  = hip_signed logits → tanh    → [-HIP_MAX,  +HIP_MAX]
+        # actions[:, 8:12] = calf_amp logits   → sigmoid → [CALF_MIN,  CALF_MAX] per leg
+        #
+        # GPO init: sigmoid(0)=0.5, tanh(0)=0 at beta_t=0.1 start:
+        #   thigh_amp  ≈ (0.06+0.35)/2 = 0.205 rad  (valid trot)
+        #   hip_signed ≈ 0.0 rad                    (no lateral bias)
+        #   calf_amp   ≈ 0.60 rad front, 1.025 rad rear
+        thigh_logits = safe_actions[:, 0:4]
+        hip_logits   = safe_actions[:, 4:8]
+        calf_logits  = safe_actions[:, 8:12]
+
+        thigh_amp  = self.cfg.pmtg_thigh_amp_min + (
+            self.cfg.pmtg_thigh_amp_max - self.cfg.pmtg_thigh_amp_min
+        ) * torch.sigmoid(thigh_logits)   # (N,4) ∈ [0.06, 0.35] rad
+
+        hip_signed = self.cfg.pmtg_hip_amp_max * torch.tanh(hip_logits)  # (N,4) ∈ [-0.20, 0.20]
+
+        # Calf bounds differ front/rear to preserve validated swing/stance geometry.
+        # LEG_ORDER = [lf, lb, rf, rb] → front mask = [True, False, True, False]
+        front_calf_mask = torch.tensor([True, False, True, False], dtype=torch.bool, device=self.device)
+        calf_max = torch.where(
+            front_calf_mask,
+            torch.full((4,), self.cfg.pmtg_calf_amp_max_front, device=self.device),
+            torch.full((4,), self.cfg.pmtg_calf_amp_max_rear,  device=self.device),
+        )  # (4,) broadcast over N envs
+        calf_amp = self.cfg.pmtg_calf_amp_min + (
+            calf_max - self.cfg.pmtg_calf_amp_min
+        ) * torch.sigmoid(calf_logits)    # (N,4) ∈ [0.40, 0.80/1.65] rad
+
         # Pure Trot — no gait blending. alpha is fixed at 1.0.
         # Walk oscillator is not stepped to save compute.
 
         theta_trot = self.cpg_trot.step(dt)
 
-        ctrl_trot = self._cpg_to_joints(theta_trot, delta_thigh, delta_hip, 1)
+        ctrl_trot = self._cpg_to_joints(theta_trot, thigh_amp, hip_signed, calf_amp, 1)
 
         target_pos = ctrl_trot
         target_pos += to_tensor(self.robot.data.default_joint_pos)
@@ -295,8 +322,9 @@ class RospugEnv(DirectRLEnv):
     def _cpg_to_joints(
         self,
         theta: torch.Tensor,
-        delta_thigh: torch.Tensor,
-        delta_hip: torch.Tensor,
+        thigh_amp: torch.Tensor,
+        hip_signed: torch.Tensor,
+        calf_amp: torch.Tensor,
         gait_id: int,
     ) -> torch.Tensor:
         # ctrl is in JOINT ordering (type-grouped: all hips, all thighs, all calves)
@@ -312,13 +340,10 @@ class RospugEnv(DirectRLEnv):
             # Lower duty factor = shorter stance, longer swing → more ground clearance.
             # Synced with pug_rl_node.py (v52).
             dynamic_duty_factor = torch.clamp(0.60 - 0.10 * v, 0.55, 0.60)
-            # Rear calf mult calibrated to match hardware pug_rl_node.py:
-            # c_amp_rear = 1.65 rad (hardware). With CALF_AMP=0.80: mult = 1.65/0.80 = 2.0625.
-            back_calf_amp_mult = 2.0625
+            # NOTE: back_calf_amp_mult REMOVED — PMTG calf_amp[:,i] carries per-leg
+            # amplitude directly; the 2.0625× rear multiplier is no longer needed.
         else:
             dynamic_duty_factor = torch.clamp(0.70 - 0.10 * v, 0.65, 0.70)
-            # Walk: rear = 0.90 rad (hardware BACK_CALF_AMP). With CALF_AMP=0.80: mult = 0.90/0.80 = 1.125.
-            back_calf_amp_mult = 1.125
 
         pitch = torch.asin(
             -torch.clamp(
@@ -341,10 +366,11 @@ class RospugEnv(DirectRLEnv):
             ts = THIGH_SIGN[leg]
             cs = CALF_SIGN[leg]
 
-            curr_thigh_amp = THIGH_AMP + delta_thigh[:, i] * 0.15
-            curr_hip_amp = delta_hip[:, i] * HIP_DELTA_SCALE
+            curr_thigh_amp = thigh_amp[:, i]  # PMTG: absolute amplitude (N,) ∈ [0.06, 0.35]
+            curr_hip_amp   = hip_signed[:, i] # PMTG: signed amplitude   (N,) ∈ [-0.20, 0.20]
 
-            c_amp = CALF_AMP if leg in ("lf", "rf") else CALF_AMP * back_calf_amp_mult
+            # PMTG: calf amplitude from policy; leg order [lf=0, lb=1, rf=2, rb=3]
+            c_amp = calf_amp[:, i]            # (N,) ∈ [0.40, 0.80] front | [0.40, 1.65] rear
             calf_offset = c_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
 
             hip_base = torch.zeros_like(roll)
@@ -368,10 +394,12 @@ class RospugEnv(DirectRLEnv):
             # Calf: swing phase folds the knee up; stance phase holds a bent position.
             # For rear legs, c_amp=1.65 gives swing clearance but also drives stance TOO DEEP,
             # forcing the rear knees into the ground (physically observed in v43 hardware run).
-            # Fix: decouple swing amplitude from stance depth — rear legs cap stance at
-            # CALF_AMP (front equivalent = 0.90 rad) so swing and stance are independent.
-            # This mirrors the exact fix applied to pug_rl_node.py in hardware v43.
-            stance_amp = CALF_AMP if leg in ("lb", "rb") else c_amp
+            # Swing: rear legs use full c_amp (1.65 rad) for clearance.
+            # Stance: ALL legs capped to pmtg_calf_amp_max_front (0.80 rad) so that rear legs
+            # don't push deeper than front legs. The 2× depth mismatch (rear 0.51 rad vs
+            # front 0.25 rad at duty=0.60) caused >30° forward pitch and tilt_gy termination
+            # at ep_len=33 in play.py. Swing amplitude is unaffected by this cap.
+            stance_amp = torch.clamp(c_amp, max=self.cfg.pmtg_calf_amp_max_front)
             stance_limit = stance_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
             ctrl[:, j_calf] = cs * torch.clamp(
                 c_amp * theta[:, cpg_calf] - calf_offset, min=-stance_limit
@@ -423,7 +451,7 @@ class RospugEnv(DirectRLEnv):
                 gravity,  # 3
                 joint_pos,  # 12
                 joint_vel,  # 12
-                self.previous_actions,  # 8
+                self.previous_actions,  # 16 (PMTG: thigh_amp + hip_signed + calf_amp)
                 cpg_phase_sin,  # 4
                 cpg_phase_cos,  # 4
             ),
@@ -578,7 +606,7 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_knee_collision,
             self.cfg.rew_scale_yaw_drift,
             self.cfg.rew_scale_swing_overtime,
-            self.cfg.rew_scale_hip_asym,
+            self.cfg.rew_scale_action_diag_asym,
             self.cfg.rew_scale_hip_indiv,
             self.cfg.foot_clearance_target,
             self.cfg.knee_clearance_target,
@@ -606,8 +634,9 @@ class RospugEnv(DirectRLEnv):
         # Thigh dims (0-3) rarely saturate. Using uniform L2 across all 8 dims
         # dilutes the signal — the policy can satisfy the thigh terms while
         # freely saturating hip dims. Solution: weight hips 5× more than thighs.
-        hip_actions   = self.actions[:, 4:8]  # [lf, lb, rf, rb] hip deltas
-        thigh_actions = self.actions[:, 0:4]  # thigh deltas
+        # PMTG action dims: [0:4]=thigh_amp, [4:8]=hip_signed, [8:12]=calf_amp
+        hip_actions   = self.actions[:, 4:8]  # hip signed amplitude logits
+        thigh_actions = self.actions[:, 0:4]  # thigh amplitude logits
         rew_action_l2_thigh = self.cfg.rew_scale_action_l2 * torch.sum(
             torch.square(thigh_actions), dim=1
         )
@@ -644,7 +673,7 @@ class RospugEnv(DirectRLEnv):
             "rew/foot_height":     rews.foot_height.mean().item(),
             "rew/knee_collision":  rews.knee_collision.mean().item(),
             "rew/swing_overtime":  rews.swing_overtime.mean().item(),
-            "rew/hip_asym":        rews.hip_asym.mean().item(),
+            "rew/action_diag_asym": rews.action_diag_asym.mean().item(),
             "rew/hip_indiv":       rews.hip_indiv.mean().item(),
         }
 
@@ -841,7 +870,7 @@ _RewardTerms = namedtuple(
         "yaw_drift", "action_rate", "torque", "calf_torque",
         "base_height", "base_orientation", "joint_deviation",
         "foot_clearance", "foot_drag", "foot_height",
-        "knee_collision", "swing_overtime", "hip_asym", "hip_indiv",
+        "knee_collision", "swing_overtime", "action_diag_asym", "hip_indiv",
     ],
 )
 
@@ -863,7 +892,7 @@ def compute_rewards(
     rew_scale_knee_collision: float,
     rew_scale_yaw_drift: float,
     rew_scale_swing_overtime: float,
-    rew_scale_hip_asym: float,
+    rew_scale_action_diag_asym: float,
     rew_scale_hip_indiv: float,
     foot_clearance_target: float,
     knee_clearance_target: float,
@@ -993,14 +1022,20 @@ def compute_rewards(
         overtime_steps * torch.clamp(foot_height, min=0.0), dim=1
     )
 
-    # ── Hip action asymmetry penalty (circles fix, v53 hardware) ──────────────
-    # actions[:, 4:8] = [lf_hip, lb_hip, rf_hip, rb_hip]
-    # Penalise |mean(left_hips) - mean(right_hips)| to discourage rear-hip bias.
-    # In sim, rigid ground resolves hip forces symmetrically; on HW, four-bar backlash
-    # converts a persistent rear-hip bias into ~180 deg/s yaw (circles).
-    left_hip_mean  = 0.5 * (actions[:, 4] + actions[:, 5])
-    right_hip_mean = 0.5 * (actions[:, 6] + actions[:, 7])
-    rew_hip_asym = rew_scale_hip_asym * torch.abs(left_hip_mean - right_hip_mean)
+    # ── Diagonal Action Asymmetry Penalty ─────────────────────────────────────
+    # In a symmetric trot, diagonal legs (LF+RB and LB+RF) should move together.
+    # We penalise differences in actions within these diagonal pairs for both thigh and hip.
+    # actions[:, 0:4] = thigh [lf, lb, rf, rb]
+    # actions[:, 4:8] = hip   [lf, lb, rf, rb]
+    # actions[:, 0:4]  = thigh logits [lf, lb, rf, rb]
+    # actions[:, 4:8]  = hip   logits [lf, lb, rf, rb]
+    # actions[:, 8:12] = calf  logits [lf, lb, rf, rb]
+    thigh_diag_diff = torch.abs(actions[:, 0] - actions[:, 3]) + torch.abs(actions[:, 1] - actions[:, 2])
+    hip_diag_diff   = torch.abs(actions[:, 4] - actions[:, 7]) + torch.abs(actions[:, 5] - actions[:, 6])
+    # Calf is now included: front/rear max bounds are symmetric (both 0.80 rad since v60)
+    # so the LF+RB and LB+RF diagonal pairs have identical valid ranges — penalty is valid.
+    calf_diag_diff  = torch.abs(actions[:, 8] - actions[:, 11]) + torch.abs(actions[:, 9] - actions[:, 10])
+    rew_action_diag_asym = rew_scale_action_diag_asym * (thigh_diag_diff + hip_diag_diff + calf_diag_diff)
 
     # ── Per-leg individual hip L2 (v57 circles fix) ─────────────────────────
     # Complements rew_hip_asym: fires on each hip dim independently so a single
@@ -1024,7 +1059,7 @@ def compute_rewards(
         + rew_knee_collision
         + rew_yaw_drift
         + rew_swing_overtime
-        + rew_hip_asym
+        + rew_action_diag_asym
         + rew_hip_indiv
     )
     return _RewardTerms(
@@ -1045,6 +1080,6 @@ def compute_rewards(
         foot_height=rew_foot_height,
         knee_collision=rew_knee_collision,
         swing_overtime=rew_swing_overtime,
-        hip_asym=rew_hip_asym,
+        action_diag_asym=rew_action_diag_asym,
         hip_indiv=rew_hip_indiv,
     )

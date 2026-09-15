@@ -70,10 +70,11 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     algorithm = RslRlPpoAlgorithmCfg(
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
-        # Fresh training config. For fine-tuning from a checkpoint, use:
-        #   clip_param=0.1, learning_rate=5e-5, entropy_coef=0.002, schedule="fixed"
+        # Fine-tuning from model_2600.pt. Entropy already collapsed to std=0.20
+        # at iter 2600 with fresh params — switching to conservative params to
+        # preserve the learned gait while diag_asym=-5.0 drives calf symmetry.
         clip_param=0.1,
-        entropy_coef=0.004,
+        entropy_coef=0.006,
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
         learning_rate=5.0e-5,
