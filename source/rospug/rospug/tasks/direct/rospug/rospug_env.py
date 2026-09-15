@@ -1027,12 +1027,15 @@ def compute_rewards(
     # We penalise differences in actions within these diagonal pairs for both thigh and hip.
     # actions[:, 0:4] = thigh [lf, lb, rf, rb]
     # actions[:, 4:8] = hip   [lf, lb, rf, rb]
+    # actions[:, 0:4]  = thigh logits [lf, lb, rf, rb]
+    # actions[:, 4:8]  = hip   logits [lf, lb, rf, rb]
+    # actions[:, 8:12] = calf  logits [lf, lb, rf, rb]
     thigh_diag_diff = torch.abs(actions[:, 0] - actions[:, 3]) + torch.abs(actions[:, 1] - actions[:, 2])
     hip_diag_diff   = torch.abs(actions[:, 4] - actions[:, 7]) + torch.abs(actions[:, 5] - actions[:, 6])
-    # NOTE: calf NOT included — calf amplitude drives lift height, not yaw torque.
-    # Including calf created an irresolvable conflict when front and rear had different
-    # amplitude bounds (front max 0.80 vs rear max 1.65 → calf_lf and calf_rb can never be equal).
-    rew_action_diag_asym = rew_scale_action_diag_asym * (thigh_diag_diff + hip_diag_diff)
+    # Calf is now included: front/rear max bounds are symmetric (both 0.80 rad since v60)
+    # so the LF+RB and LB+RF diagonal pairs have identical valid ranges — penalty is valid.
+    calf_diag_diff  = torch.abs(actions[:, 8] - actions[:, 11]) + torch.abs(actions[:, 9] - actions[:, 10])
+    rew_action_diag_asym = rew_scale_action_diag_asym * (thigh_diag_diff + hip_diag_diff + calf_diag_diff)
 
     # ── Per-leg individual hip L2 (v57 circles fix) ─────────────────────────
     # Complements rew_hip_asym: fires on each hip dim independently so a single
