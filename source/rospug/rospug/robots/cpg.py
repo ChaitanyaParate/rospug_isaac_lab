@@ -39,16 +39,7 @@ THIGH_SIGN = {'lf': -1, 'lb': -1, 'rf': +1, 'rb': +1}
 CALF_SIGN  = {'lf': -1, 'lb': -1, 'rf': +1, 'rb': +1}
 
 # Physical output scaling (applied to the unit CPG output)
-# ⚠️ HIP_AMP is DEAD CODE — it is not referenced in rospug_env.py._cpg_to_joints().
-# Hip motion is 100% RL-driven via: curr_hip_amp = delta_hip * HIP_DELTA_SCALE
-# Do NOT wire HIP_AMP into the formula without first resolving the sign convention
-# for the hip joint axes in the URDF.
-HIP_AMP        = 0.00   # DEAD CODE — not used in _cpg_to_joints()
-HIP_DELTA_SCALE = 0.28  # actual hip gain: scales RL delta_hip action → radians
-THIGH_AMP  = 0.125  # 7.2° — within hardware 5.5 Hz Bode bandwidth at 30 Hz (was 0.25 = 14.3°, too fast)
-CALF_AMP   = 0.56   # 45.8° — hardware-validated open-loop value (visualize_gaits.py).
-                    # Previously 0.90 in sim, but HW used 0.80. Aligning to 0.80 ensures
-                    # RL delta_thigh actions modulate the same physical amplitude.
+# Note: THIGH_AMP, HIP_AMP, CALF_AMP, and HIP_DELTA_SCALE were removed in the PMTG 16-dim architecture update.
 FRONT_THIGH_OFFSET = 0.00    # MUST stay 0.0! The forward lean is encoded in init_state
                                # (lf_thigh=-0.15, rf_thigh=+0.15). Applying ANY offset here
                                # via ts*(theta+offset) CANCELS the init_state lean because

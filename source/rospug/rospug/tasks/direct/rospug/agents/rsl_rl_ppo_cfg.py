@@ -70,10 +70,9 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     algorithm = RslRlPpoAlgorithmCfg(
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
-        # Fresh training config. For fine-tuning from a checkpoint, use:
-        #   clip_param=0.1, learning_rate=5e-5, entropy_coef=0.002, schedule="fixed"
+        # Fresh training from scratch.
         clip_param=0.1,
-        entropy_coef=0.004,
+        entropy_coef=0.002,
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
         learning_rate=5.0e-5,
