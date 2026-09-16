@@ -70,14 +70,14 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     algorithm = RslRlPpoAlgorithmCfg(
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
-        # Fine-tuning from model_2600.pt. Entropy already collapsed to std=0.20
-        # at iter 2600 with fresh params — switching to conservative params to
-        # preserve the learned gait while diag_asym=-5.0 drives calf symmetry.
-        clip_param=0.1,
-        entropy_coef=0.006,
+        # Fresh training from scratch (v62 post-mortem: LF hip saturated +1.0 for 66%
+        # of steps — baked-in attractor from bad fine-tune prior, unfixable without
+        # retraining. Standard locomotion fresh-training hyperparameters.)
+        clip_param=0.2,
+        entropy_coef=0.015,
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
-        learning_rate=5.0e-5,
+        learning_rate=1.0e-3,
         schedule="adaptive",  # Adaptive KL: reduces LR if policy updates too large
         gamma=0.99,  # Discount: horizon ~100 steps at 30 Hz = 3.3s
         lam=0.95,  # GAE lambda: standard for locomotion tasks

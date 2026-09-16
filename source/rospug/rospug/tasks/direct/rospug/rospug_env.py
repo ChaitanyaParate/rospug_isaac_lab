@@ -156,7 +156,7 @@ class RospugEnv(DirectRLEnv):
         # asymptotically while being structurally equivalent (same IS ratio).
         #
         # Gompertz curve: βt = β_min + (β_max - β_min) * exp(-exp(-k*(t/T - t0)))
-        #   k=45.0, t0=0.034 => At T=10800, reaches 34% authority at iter 300, 60% at iter 500, and 100% by iter 3000.
+        #   k=67.5, t0=0.022 => At T=10800, reaches 34% authority at iter 200, 60% at iter 333, and 100% by iter 2000.
         T = float(self.cfg.max_iterations)  # total planned iterations
         # ⚠️ BUG-FIX (resume): common_step_counter resets to 0 when resuming from a
         # checkpoint even though the policy is already at iteration N. This caused the
@@ -164,8 +164,17 @@ class RospugEnv(DirectRLEnv):
         # after every resume, crippling an already-trained policy.
         # Fix: add cfg.resume_start_iter as a known offset so the schedule correctly
         # positions itself at the checkpoint's true iteration.
-        t = float(self.common_step_counter) / float(self.cfg.num_steps_per_env) + float(self.cfg.resume_start_iter)  # approx iter (resume-safe)
-        k, t0 = 45.0, 0.034
+        # ⚠️ GPO BUG-FIX: Make math robust against whether common_step_counter increments
+        # by 1 or by num_envs (which varies by Isaac Lab version).
+        if self.common_step_counter > 0 and self.common_step_counter % self.num_envs == 0:
+            steps_taken = float(self.common_step_counter) / float(self.num_envs)
+            iters_per_diag = int(self.num_envs * self.cfg.num_steps_per_env * 100)
+        else:
+            steps_taken = float(self.common_step_counter)
+            iters_per_diag = int(self.cfg.num_steps_per_env * 100)
+            
+        t = steps_taken / float(self.cfg.num_steps_per_env) + float(self.cfg.resume_start_iter)
+        k, t0 = 67.5, 0.022
         beta_min, beta_max = 0.1, 1.0
         f_t = math.exp(-math.exp(-k * (t / T - t0)))
 
@@ -178,7 +187,6 @@ class RospugEnv(DirectRLEnv):
 
         # DIAGNOSTIC — prints every 100 RSL-RL iterations to verify beta schedule.
         # Remove once confirmed: expect beta_t≈0.34 at iter 300, ≈0.60 at iter 500, and ≈0.99 at iter 1500.
-        iters_per_diag = int(self.num_envs * self.cfg.num_steps_per_env * 100)
         if self.num_envs >= 100 and self.common_step_counter % iters_per_diag == 0:
             print(
                 f"[GPO] step={self.common_step_counter:,} "
@@ -186,6 +194,9 @@ class RospugEnv(DirectRLEnv):
                 f"| f_t={f_t:.4f} "
                 f"| beta_t={beta_t:.4f}"
             )
+
+        # Store for TensorBoard logging in _get_rewards() (M5)
+        self._beta_t = beta_t
 
         # Smooth bounded transformation (differentiable, saturates at ±beta_t)
         gpo_actions = beta_t * torch.tanh(self.actions / beta_t)
@@ -451,7 +462,7 @@ class RospugEnv(DirectRLEnv):
                 gravity,  # 3
                 joint_pos,  # 12
                 joint_vel,  # 12
-                self.previous_actions,  # 16 (PMTG: thigh_amp + hip_signed + calf_amp)
+                self.previous_actions,  # 12 (PMTG: thigh_amp + hip_signed + calf_amp)
                 cpg_phase_sin,  # 4
                 cpg_phase_cos,  # 4
             ),
@@ -600,6 +611,7 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_base_height,
             self.cfg.rew_scale_base_orientation,
             self.cfg.rew_scale_joint_deviation,
+            self.cfg.rew_scale_joint_pos_err,
             self.cfg.rew_scale_foot_clearance,
             self.cfg.rew_scale_foot_drag,
             self.cfg.rew_scale_foot_height,
@@ -618,6 +630,7 @@ class RospugEnv(DirectRLEnv):
             to_tensor(self.robot.data.root_pos_w),
             to_tensor(self.robot.data.projected_gravity_b),
             joint_pos,
+            joint_pos_target,
             to_tensor(self.robot.data.default_joint_pos),
             self.actions,
             self.previous_actions,
@@ -668,6 +681,7 @@ class RospugEnv(DirectRLEnv):
             "rew/base_height":     rews.base_height.mean().item(),
             "rew/base_orientation":rews.base_orientation.mean().item(),
             "rew/joint_deviation": rews.joint_deviation.mean().item(),
+            "rew/joint_pos_err":   rews.joint_pos_err.mean().item(),
             "rew/foot_clearance":  rews.foot_clearance.mean().item(),
             "rew/foot_drag":       rews.foot_drag.mean().item(),
             "rew/foot_height":     rews.foot_height.mean().item(),
@@ -675,6 +689,8 @@ class RospugEnv(DirectRLEnv):
             "rew/swing_overtime":  rews.swing_overtime.mean().item(),
             "rew/action_diag_asym": rews.action_diag_asym.mean().item(),
             "rew/hip_indiv":       rews.hip_indiv.mean().item(),
+            # GPO Gompertz schedule (M5) — tracks policy action authority over training
+            "gpo/beta_t":          self._beta_t,
         }
 
         return total_reward
@@ -868,7 +884,7 @@ _RewardTerms = namedtuple(
     [
         "total", "alive", "termination", "lin_vel_xy", "ang_vel_z",
         "yaw_drift", "action_rate", "torque", "calf_torque",
-        "base_height", "base_orientation", "joint_deviation",
+        "base_height", "base_orientation", "joint_deviation", "joint_pos_err",
         "foot_clearance", "foot_drag", "foot_height",
         "knee_collision", "swing_overtime", "action_diag_asym", "hip_indiv",
     ],
@@ -886,6 +902,7 @@ def compute_rewards(
     rew_scale_base_height: float,
     rew_scale_base_orientation: float,
     rew_scale_joint_deviation: float,
+    rew_scale_joint_pos_err: float,
     rew_scale_foot_clearance: float,
     rew_scale_foot_drag: float,
     rew_scale_foot_height: float,
@@ -904,6 +921,7 @@ def compute_rewards(
     root_pos_w: torch.Tensor,  # (num_envs, 3)  — root position in world frame
     projected_gravity_b: torch.Tensor,  # (num_envs, 3)  — gravity in body frame
     joint_pos: torch.Tensor,  # (num_envs, 12) — current joint positions
+    target_joint_pos: torch.Tensor,  # (num_envs, 12) — target joint positions
     default_joint_pos: torch.Tensor,  # (num_envs, 12) — nominal joint positions
     actions: torch.Tensor,
     previous_actions: torch.Tensor,
@@ -937,6 +955,12 @@ def compute_rewards(
     joint_pos_rel = joint_pos - default_joint_pos
     rew_joint_deviation = rew_scale_joint_deviation * torch.sum(
         torch.square(joint_pos_rel), dim=1
+    )
+
+    # Joint tracking error penalty (Rule 9) — penalize commanded vs actual position error
+    # This explicitly teaches the policy about actuator lag and bandwidth constraints.
+    rew_joint_pos_err = rew_scale_joint_pos_err * torch.sum(
+        torch.square(target_joint_pos - joint_pos), dim=1
     )
 
     # Linear velocity tracking (x, y) — exponential kernel, σ²=0.25
@@ -1053,6 +1077,7 @@ def compute_rewards(
         + rew_base_height
         + rew_base_orientation
         + rew_joint_deviation
+        + rew_joint_pos_err
         + rew_foot_clearance
         + rew_foot_drag
         + rew_foot_height
@@ -1075,6 +1100,7 @@ def compute_rewards(
         base_height=rew_base_height,
         base_orientation=rew_base_orientation,
         joint_deviation=rew_joint_deviation,
+        joint_pos_err=rew_joint_pos_err,
         foot_clearance=rew_foot_clearance,
         foot_drag=rew_foot_drag,
         foot_height=rew_foot_height,
