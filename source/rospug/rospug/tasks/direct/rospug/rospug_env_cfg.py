@@ -31,7 +31,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 0→1: Policy converges (reward plateau, stable gait)
 #   Stage 1→2: Friction DR doesn't destabilize
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 2  # Stage 2: + link mass + push perturbations (handle external forces)
+DR_STAGE: int = 1  # Stage 2: + link mass + push perturbations (handle external forces)
 
 
 @configclass
@@ -39,18 +39,18 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # env
     decimation = 4
     episode_length_s = 20.0
-    # PMTG Action space = 16, Obs space = 60
+    # PMTG Action space = 12, Obs space = 56
     # Policy outputs absolute amplitudes (PMTG-style) instead of residual deltas:
     #   thigh_amp(4): sigmoid → [THIGH_AMP_MIN, THIGH_AMP_MAX] per leg
     #   hip_signed(4): tanh   → [-HIP_AMP_MAX, +HIP_AMP_MAX]  per leg
     #   calf_amp(4):  sigmoid → [CALF_AMP_MIN, CALF_AMP_MAX]  per leg
     # obs breakdown: vel_cmd(3) + lin_vel(3) + ang_vel(3) + grav(3)
-    #              + joint_pos_err(12) + joint_vel(12) + prev_action(16)
-    #              + cpg_sin(4) + cpg_cos(4)  = 60
+    #              + joint_pos_err(12) + joint_vel(12) + prev_action(12)
+    #              + cpg_sin(4) + cpg_cos(4)  = 56
     # Privileged obs (sim-only, critic only): true_lin_vel(3) + true_height(1)
     #              + applied_torque(12) + foot_contact(4)  = 20
-    action_space = 16  # thigh_amp(4) + hip_signed(4) + calf_amp(4)
-    observation_space = 60  # actor obs — hardware-available only
+    action_space = 12  # thigh_amp(4) + hip_signed(4) + calf_amp(4)
+    observation_space = 56  # actor obs — hardware-available only
     state_space = (
         20  # privileged obs — sim-only, concatenated with actor obs for critic
     )
@@ -113,8 +113,8 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #   Hardware mapping: pug_rl_node.py applies its own cubic polynomial per leg,
     #   so rear legs still physically move to their 1.65-rad equivalent on hardware.
     #   The old 1.65 in sim was a hardware-compensation artifact, not a SIM requirement.
-    pmtg_thigh_amp_min: float = 0.06  # rad — prevents degenerate flat gait
-    pmtg_thigh_amp_max: float = 0.35  # rad — hardware safe upper limit
+    pmtg_thigh_amp_min: float = 0.06
+    pmtg_thigh_amp_max: float = 0.35  # rad (20.05 deg) — hardware safe upper limit
     pmtg_hip_amp_max: float = 0.20  # rad — max lateral hip (unchanged from delta scale)
     pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
     pmtg_calf_amp_max_front: float = 0.80  # rad — front calf max
@@ -130,7 +130,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
     max_yaw_rate = 1.5  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 2900
+    resume_start_iter: int = 0
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -173,19 +173,15 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # penalising the normal ~0.1-0.2 per-step changes of smooth trot gait.
     )
     rew_scale_action_diag_asym = (
-        -5.0  # Increased from -3.5 at iter 2600 (std=0.20, noise floor manageable ~-4.5).
-        # At iter 280 (std=0.67), -3.5 would have been ~-10/step — catastrophic.
-        # Now policy is stable (ep_len=576), safe to apply full symmetry pressure.
-        # Calf added: RF calf stuck at 0.507 rad min in v60/v61 HW.
+        -2.0  # Reduced to avoid instant entropy collapse on fresh run.
     )
     rew_scale_hip_indiv = (
-        -0.15  # Fix 2 (v57 circles): per-leg individual hip abs penalty.
+        -0.5  # Increased from -0.15 (v62 post-mortem): LF hip logit saturated at +1.0
+        # for 66% of steps throughout the entire 30s run despite -0.15 penalty.
+        # At -0.5, a single hip dim at +0.884 costs -0.5*(0.884^2) = -0.39/step,
+        # making the +1.0 saturation attractor genuinely costly to maintain.
         # The mean-difference asymmetry term only fires on L-R difference.
-        # If LF=+0.884 and RF=+0.517, delta=0.367 — not large. But both are individually high.
-        # This per-leg L2 penalises each hip dim independently (|lf|^2+|lb|^2+|rf|^2+|rb|^2),
-        # so LF=+0.884 adds -0.15*(0.884^2)=-0.117/step on top of the shared L2.
-        # Combined with rew_scale_action_l2_hip=-0.25, total hip L2 per dim
-        # rises to -0.40 at saturation — 60% stronger deterrent than Run 43.
+        # This per-leg L2 penalises each hip dim independently (|lf|^2+|lb|^2+|rf|^2+|rb|^2).
     )
     rew_scale_action_rate = (
         -0.15
@@ -211,6 +207,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     rew_scale_joint_deviation = (
         -0.5
     )  # Penalty for large excursions from nominal joint pos
+    rew_scale_joint_pos_err = (
+        -0.2
+    )  # Penalty for commanded vs actual joint position tracking error (Rule 9)
     rew_scale_foot_clearance = (
         0.5  # Run 35 fix: reduced from 2.0. At 2.0 with 4 fast-swinging legs,
         # this alone earned ~4-8/step from spinning in place, outweighing the
