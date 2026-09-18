@@ -115,7 +115,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #   The old 1.65 in sim was a hardware-compensation artifact, not a SIM requirement.
     pmtg_thigh_amp_min: float = 0.06
     pmtg_thigh_amp_max: float = 0.35  # rad (20.05 deg) — hardware safe upper limit
-    pmtg_hip_amp_max: float = 0.20  # rad — max lateral hip (unchanged from delta scale)
+    pmtg_hip_amp_max: float = 0.35  # rad — max lateral hip (unchanged from delta scale)
     pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
     pmtg_calf_amp_max_front: float = 0.80  # rad — front calf max
     pmtg_calf_amp_max_rear: float = (
@@ -130,7 +130,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
     max_yaw_rate = 1.5  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 0
+    resume_start_iter: int = 2600
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -147,33 +147,16 @@ class RospugEnvCfg(DirectRLEnvCfg):
         1.5  # Increased to force precise heading tracking and eliminate drift
     )
     rew_scale_yaw_drift = (
-        -30.0  # Run 36 fix: increased from -12.0. The policy still found spinning-in-place
+        -2.0  # Run 36 fix: increased from -12.0. The policy still found spinning-in-place
         # to be profitable at iter 7000 (v47/v48 hardware tests).
         # At -30.0: ±0.5 rad/s costs -7.5/step, ±1.0 rad/s costs -30.0/step.
         # This will permanently kill the spinning exploit.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
-        -0.05
-    )  # Thigh action L2 penalty (light: thigh dims rarely saturate)
-    rew_scale_action_l2_hip = (
-        -0.25  # Hip action L2 penalty — 5× stronger than thigh.
-        # v55/v56 hardware: hip dims [lf,lb,rf,rb] saturate to ±1.0 in an
-        # oscillatory pattern (lf=+1, rf=+1, lb=-0.79, rb=-0.79) which drives
-        # servos beyond their tracking bandwidth at 24Hz.
-        # At W=-0.25: hip=±1.0 costs -0.25×4×1.0 = -1.0/step vs velocity reward ~5/step.
-        # This is 20% of velocity budget — strong enough to deter saturation
-        # without dominating forward locomotion.
-    )
-    rew_scale_action_rate_hip = (
-        -0.50  # Hip-specific action RATE penalty (step-to-step delta L2).
-        # The desync gate fires when servo tracking error exceeds 150 PWM counts
-        # for 3+ steps. Root cause: hip actions change by Δ=1.5-1.8 in one step
-        # (e.g. -0.79 → +1.00). At W=-0.50: Δhip=0.5 → -0.125/step per dim.
-        # This is ~3% of velocity budget — suppresses rapid transitions without
-        # penalising the normal ~0.1-0.2 per-step changes of smooth trot gait.
+        -0.05  # Thigh action L2 penalty (light: thigh dims rarely saturate)
     )
     rew_scale_action_diag_asym = (
-        -2.0  # Reduced to avoid instant entropy collapse on fresh run.
+        -0.08  # Reduced to avoid instant entropy collapse on fresh run.
     )
     rew_scale_hip_indiv = (
         -0.5  # Increased from -0.15 (v62 post-mortem): LF hip logit saturated at +1.0
@@ -184,7 +167,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # This per-leg L2 penalises each hip dim independently (|lf|^2+|lb|^2+|rf|^2+|rb|^2).
     )
     rew_scale_action_rate = (
-        -0.15
+        -0.015
     )  # Tuned: ~5% of velocity reward budget (was -0.5, too mild; -1.5 would overwhelm)
     # Source: proportional analysis — at ΔACTION~0.5, 9 dims: scale×9×0.25≈0.35 pts/step vs vel~5 pts/step.
     # Balances chattering suppression without dominating the velocity signal.
@@ -195,20 +178,20 @@ class RospugEnvCfg(DirectRLEnvCfg):
     calf_backlash_range_rad: tuple = (0.052, 0.087)  # (3°, 5°) physical calf slop
     rew_scale_alive = 0.1  # Decreased alive bonus
     rew_scale_terminated = -200.0  # Massive penalty for falling or collapsing
-    rew_scale_base_height = 4.0  # exp-kernel with sigma=0.004 (see rospug_env.py).
+    rew_scale_base_height = 1.0  # exp-kernel with sigma=0.004 (see rospug_env.py).
     # Gradient at 0.095m: 47% of max. Gradient at 0.14m: 97.5% of max.
     # Wide enough to provide signal across the full [0.09, 0.15]m range without
     # a dead zone. Reverted from asymmetric penalty (pure penalty always negative
     # — shifts baseline without giving a clear "stand up first" signal).
-    rew_scale_base_orientation = -1.0  # Reduced from -4.0. At tilt_gy=0.38: -4.0 gave
+    rew_scale_base_orientation = -0.8  # Reduced from -4.0. At tilt_gy=0.38: -4.0 gave
     # -0.578/step (140 pts/episode) — nearly equal to the velocity tracking reward,
     # violating the rule that regularization terms should be 10-100x SMALLER than
     # task terms. At -1.0: -0.144/step, ~3% of vel reward — correct proportion.
     rew_scale_joint_deviation = (
-        -0.5
+        -0.04
     )  # Penalty for large excursions from nominal joint pos
     rew_scale_joint_pos_err = (
-        -0.2
+        -0.10
     )  # Penalty for commanded vs actual joint position tracking error (Rule 9)
     rew_scale_foot_clearance = (
         0.5  # Run 35 fix: reduced from 2.0. At 2.0 with 4 fast-swinging legs,
@@ -217,7 +200,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # subordinate to the velocity tracking reward.
     )
     rew_scale_foot_drag = (
-        -6.0
+        -2.5
     )  # Doubled: back legs drag at near-zero speed; old -3.0 barely triggered
     rew_scale_foot_height = (
         0.5  # CRITICAL FIX: Was 3.0 (which gave up to +12/step, completely dwarfing the +5/step velocity reward).
@@ -227,7 +210,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         -20.0
     )  # Strong penalty if knee drops below 3cm above ground
     rew_scale_swing_overtime = (
-        -0.5  # Penalty for any foot staying airborne > 12 consecutive steps (~400ms).
+        -0.15  # Penalty for any foot staying airborne > 12 consecutive steps (~400ms).
         # At 30Hz trot (2Hz), ideal swing = ~8 steps. 12 steps = 50% tolerance.
         # Magnitude at 20 overtime steps, foot_height=0.08m: -0.5×20×0.08 = -0.8/step.
         # Directly targets 3-legged balance local optimum (RB permanently elevated).
@@ -245,7 +228,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # k_τ = 0.0005 / (2.94)² = 5.79e-5 per (N·m)². Matches CASE 2025 actual value.
     # Keep fixed across DR stages and frequency ablations — only the effective
     # torque magnitude changes, not this coefficient.
-    rew_scale_calf_torque = 0.0  # REMOVED: structural contradiction with CALF_AMP=0.90.
+    # rew_scale_calf_torque deleted  # REMOVED: structural contradiction with CALF_AMP=0.90.
     # Calf MUST produce high PD demand during swing by design (kp*(target-pos) is large
     # when theta folds at 0.90 rad). Penalizing this fights our own CPG design.
     # Hyperextension protection is already covered by: rew_knee_collision + URDF limits.
