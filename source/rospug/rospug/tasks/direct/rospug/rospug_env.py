@@ -607,7 +607,6 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_ang_vel_z,
             self.cfg.rew_scale_action_rate,
             self.cfg.rew_scale_torque,
-            self.cfg.rew_scale_calf_torque,
             self.cfg.rew_scale_base_height,
             self.cfg.rew_scale_base_orientation,
             self.cfg.rew_scale_joint_deviation,
@@ -620,13 +619,13 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_swing_overtime,
             self.cfg.rew_scale_action_diag_asym,
             self.cfg.rew_scale_hip_indiv,
+            self.cfg.rew_scale_action_l2,
             self.cfg.foot_clearance_target,
             self.cfg.knee_clearance_target,
             self.velocity_command,
             to_tensor(self.robot.data.root_lin_vel_b),
             to_tensor(self.robot.data.root_ang_vel_b),
             to_tensor(self.robot.data.applied_torque),
-            calf_pd_demand,
             to_tensor(self.robot.data.root_pos_w),
             to_tensor(self.robot.data.projected_gravity_b),
             joint_pos,
@@ -641,27 +640,7 @@ class RospugEnv(DirectRLEnv):
             self.swing_steps,
         )
 
-        # ── Action magnitude penalties (hip-weighted) ────────────────────────────
-        # v56 hardware diagnosis: The oscillatory saturation pattern (lf=+1, rf=+1,
-        # lb=-0.79, rb=-0.79) lives entirely in hip action dims (indices 4-7).
-        # Thigh dims (0-3) rarely saturate. Using uniform L2 across all 8 dims
-        # dilutes the signal — the policy can satisfy the thigh terms while
-        # freely saturating hip dims. Solution: weight hips 5× more than thighs.
-        # PMTG action dims: [0:4]=thigh_amp, [4:8]=hip_signed, [8:12]=calf_amp
-        hip_actions   = self.actions[:, 4:8]  # hip signed amplitude logits
-        thigh_actions = self.actions[:, 0:4]  # thigh amplitude logits
-        rew_action_l2_thigh = self.cfg.rew_scale_action_l2 * torch.sum(
-            torch.square(thigh_actions), dim=1
-        )
-        rew_action_l2_hip = self.cfg.rew_scale_action_l2_hip * torch.sum(
-            torch.square(hip_actions), dim=1
-        )
-        # Hip action rate penalty (step-to-step change) — targets rapid hip oscillations
-        # that generate servo tracking bursts above the desync threshold.
-        rew_action_rate_hip = self.cfg.rew_scale_action_rate_hip * torch.sum(
-            torch.square(hip_actions - self.previous_actions[:, 4:8]), dim=1
-        )
-        total_reward = rews.total + rew_action_l2_thigh + rew_action_l2_hip + rew_action_rate_hip
+        total_reward = rews.total
 
         # ── Per-reward-term TensorBoard logging (M3) ─────────────────────────
         # RSL-RL automatically logs anything placed in self.extras["log"] to
@@ -674,9 +653,7 @@ class RospugEnv(DirectRLEnv):
             "rew/ang_vel_z":       rews.ang_vel_z.mean().item(),
             "rew/yaw_drift":       rews.yaw_drift.mean().item(),
             "rew/action_rate":     rews.action_rate.mean().item(),
-            "rew/action_l2_thigh": rew_action_l2_thigh.mean().item(),
-            "rew/action_l2_hip":   rew_action_l2_hip.mean().item(),
-            "rew/action_rate_hip": rew_action_rate_hip.mean().item(),
+            "rew/action_l2_thigh": rews.action_l2.mean().item(),
             "rew/torque":          rews.torque.mean().item(),
             "rew/base_height":     rews.base_height.mean().item(),
             "rew/base_orientation":rews.base_orientation.mean().item(),
@@ -883,10 +860,10 @@ _RewardTerms = namedtuple(
     "_RewardTerms",
     [
         "total", "alive", "termination", "lin_vel_xy", "ang_vel_z",
-        "yaw_drift", "action_rate", "torque", "calf_torque",
+        "yaw_drift", "action_rate", "torque",
         "base_height", "base_orientation", "joint_deviation", "joint_pos_err",
         "foot_clearance", "foot_drag", "foot_height",
-        "knee_collision", "swing_overtime", "action_diag_asym", "hip_indiv",
+        "knee_collision", "swing_overtime", "action_diag_asym", "hip_indiv", "action_l2",
     ],
 )
 
@@ -898,7 +875,6 @@ def compute_rewards(
     rew_scale_ang_vel_z: float,
     rew_scale_action_rate: float,
     rew_scale_torque: float,
-    rew_scale_calf_torque: float,
     rew_scale_base_height: float,
     rew_scale_base_orientation: float,
     rew_scale_joint_deviation: float,
@@ -911,14 +887,14 @@ def compute_rewards(
     rew_scale_swing_overtime: float,
     rew_scale_action_diag_asym: float,
     rew_scale_hip_indiv: float,
+    rew_scale_action_l2: float,
     foot_clearance_target: float,
     knee_clearance_target: float,
     velocity_command: torch.Tensor,
     root_lin_vel_b: torch.Tensor,
     root_ang_vel_b: torch.Tensor,
     applied_torque: torch.Tensor,  # (num_envs, 12) — actual joint torques
-    calf_pd_demand: torch.Tensor,  # (num_envs, 4)  — unsaturated PD demand
-    root_pos_w: torch.Tensor,  # (num_envs, 3)  — root position in world frame
+    root_pos_w: torch.Tensor,  # (num_envs, 3)  — robot base position (world frame)
     projected_gravity_b: torch.Tensor,  # (num_envs, 3)  — gravity in body frame
     joint_pos: torch.Tensor,  # (num_envs, 12) — current joint positions
     target_joint_pos: torch.Tensor,  # (num_envs, 12) — target joint positions
@@ -941,7 +917,9 @@ def compute_rewards(
     # Asymmetric penalty removed: a always-negative term just shifts the baseline,
     # which in RSL-RL is equivalent to a harsher termination penalty, not a height signal.
     base_height_error = torch.square(root_pos_w[:, 2] - 0.15)
-    rew_base_height = rew_scale_base_height * torch.exp(-base_height_error / 0.004)
+    rew_base_height_raw = rew_scale_base_height * torch.exp(-base_height_error / 0.004)
+    vel_gate = torch.tanh(torch.norm(root_lin_vel_b[:, :2], dim=1) / 0.1)
+    rew_base_height = rew_base_height_raw * vel_gate
 
     # Base orientation penalty — penalize XY tilt (nose-down pitching, lateral roll)
     # Acts as a continuous gradient unlike the binary roll/pitch termination threshold.
@@ -988,23 +966,24 @@ def compute_rewards(
     )
 
     # Action rate penalty (smoothness)
+    non_hip_actions = torch.cat([actions[:, 0:4], actions[:, 8:12]], dim=1)
+    non_hip_previous_actions = torch.cat([previous_actions[:, 0:4], previous_actions[:, 8:12]], dim=1)
     rew_action_rate = rew_scale_action_rate * torch.sum(
-        torch.square(actions - previous_actions), dim=1
+        torch.square(non_hip_actions - non_hip_previous_actions), dim=1
     )
 
     # General torque penalty — L2 on all applied joint torques
     rew_torque = rew_scale_torque * torch.sum(torch.square(applied_torque), dim=1)
 
     # Calf-specific torque penalty — L2 on UNSATURATED PD demand: kp*(target-pos)
-    rew_calf_torque = rew_scale_calf_torque * torch.sum(
-        torch.square(calf_pd_demand), dim=1
-    )
+    # rew_calf_torque deleted
 
     # ── Foot clearance reward ─────────────────────────────────────────────────
     # Encourages the policy to lift feet during swing without a contact sensor.
-    rew_foot_clearance = rew_scale_foot_clearance * torch.sum(
+    rew_foot_clearance_raw = rew_scale_foot_clearance * torch.sum(
         calf_xy_speed * torch.clamp(foot_height - foot_clearance_target, min=0.0), dim=1
     )
+    rew_foot_clearance = rew_foot_clearance_raw * vel_gate
 
     # ── Foot height exponential reward ───────────────────────────────────────
     # Root cause fix for back-leg drag: the linear drag penalty is too small (~0.5% of vel reward).
@@ -1030,9 +1009,7 @@ def compute_rewards(
     # ── Knee Collision Penalty ────────────────────────────────────────────────
     # Massive penalty if the knee drops below target (e.g. 5cm), preventing "resting on knees"
     knee_scraping_amount = torch.clamp(knee_clearance_target - knee_height, min=0.0)
-    rew_knee_collision = rew_scale_knee_collision * torch.sum(
-        knee_scraping_amount, dim=1
-    )
+    rew_knee_collision = rew_scale_knee_collision * (torch.sum(knee_scraping_amount, dim=1) > 0.0).float()
 
     # ── Swing overtime penalty ────────────────────────────────────────────────
     # Penalizes any foot that stays in the air longer than MAX_SWING_STEPS consecutive steps.
@@ -1065,27 +1042,35 @@ def compute_rewards(
     # Complements rew_hip_asym: fires on each hip dim independently so a single
     # leg locked at ±1.0 is penalised even if left-right mean difference is small.
     rew_hip_indiv = rew_scale_hip_indiv * torch.sum(actions[:, 4:8] ** 2, dim=1)
+    rew_action_l2 = rew_scale_action_l2 * torch.sum(actions[:, 0:4] ** 2, dim=1)
 
+    tier3_sum = (
+        rew_action_rate
+        + rew_torque
+        + rew_base_orientation
+        + rew_joint_deviation
+        + rew_joint_pos_err
+        + rew_foot_drag
+        + rew_swing_overtime
+        + rew_action_diag_asym
+    )
+    # Rational soft-clip to bound penalties to -1.0 asymptotically without destroying the gradient.
+    # f(x) = x / (1 - x) for x <= 0.
+    tier3_clamped = tier3_sum / (1.0 - tier3_sum)
+    
     total_reward = (
         rew_alive
         + rew_termination
         + rew_lin_vel_xy
         + rew_ang_vel_z
-        + rew_action_rate
-        + rew_torque
-        + rew_calf_torque
         + rew_base_height
-        + rew_base_orientation
-        + rew_joint_deviation
-        + rew_joint_pos_err
         + rew_foot_clearance
-        + rew_foot_drag
         + rew_foot_height
         + rew_knee_collision
         + rew_yaw_drift
-        + rew_swing_overtime
-        + rew_action_diag_asym
         + rew_hip_indiv
+        + rew_action_l2
+        + tier3_clamped
     )
     return _RewardTerms(
         total=total_reward,
@@ -1096,7 +1081,6 @@ def compute_rewards(
         yaw_drift=rew_yaw_drift,
         action_rate=rew_action_rate,
         torque=rew_torque,
-        calf_torque=rew_calf_torque,
         base_height=rew_base_height,
         base_orientation=rew_base_orientation,
         joint_deviation=rew_joint_deviation,
@@ -1108,4 +1092,5 @@ def compute_rewards(
         swing_overtime=rew_swing_overtime,
         action_diag_asym=rew_action_diag_asym,
         hip_indiv=rew_hip_indiv,
+        action_l2=rew_action_l2,
     )
