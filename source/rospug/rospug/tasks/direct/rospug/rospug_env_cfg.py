@@ -115,12 +115,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #   The old 1.65 in sim was a hardware-compensation artifact, not a SIM requirement.
     pmtg_thigh_amp_min: float = 0.06
     pmtg_thigh_amp_max: float = 0.35  # rad (20.05 deg) — hardware safe upper limit
-    pmtg_hip_amp_max: float = 0.35  # rad — max lateral hip (unchanged from delta scale)
+    pmtg_hip_amp_max: float = 0.20  # rad — max lateral hip (unchanged from delta scale)
     pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
-    pmtg_calf_amp_max_front: float = 0.80  # rad — front calf max
-    pmtg_calf_amp_max_rear: float = (
-        0.80  # rad — rear calf max (SYMMETRIC with front in SIM)
-    )
+    pmtg_calf_amp_max_front: float = 0.65  # rad — front calf max
+    pmtg_calf_amp_max_rear: float = 0.65  # rad — rear calf max
     ctrl_delay_range_ms = (
         17.0,
         31.0,
@@ -130,7 +128,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
     max_yaw_rate = 1.5  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 2600
+    resume_start_iter: int = 2400
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -159,7 +157,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         -0.08  # Reduced to avoid instant entropy collapse on fresh run.
     )
     rew_scale_hip_indiv = (
-        -0.5  # Increased from -0.15 (v62 post-mortem): LF hip logit saturated at +1.0
+        -1.0  # Increased from -0.15 (v62 post-mortem): LF hip logit saturated at +1.0
         # for 66% of steps throughout the entire 30s run despite -0.15 penalty.
         # At -0.5, a single hip dim at +0.884 costs -0.5*(0.884^2) = -0.39/step,
         # making the +1.0 saturation attractor genuinely costly to maintain.
@@ -183,7 +181,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Wide enough to provide signal across the full [0.09, 0.15]m range without
     # a dead zone. Reverted from asymmetric penalty (pure penalty always negative
     # — shifts baseline without giving a clear "stand up first" signal).
-    rew_scale_base_orientation = -0.8  # Reduced from -4.0. At tilt_gy=0.38: -4.0 gave
+    rew_scale_base_orientation = -2.0  # Reduced from -4.0. At tilt_gy=0.38: -4.0 gave
     # -0.578/step (140 pts/episode) — nearly equal to the velocity tracking reward,
     # violating the rule that regularization terms should be 10-100x SMALLER than
     # task terms. At -1.0: -0.144/step, ~3% of vel reward — correct proportion.
