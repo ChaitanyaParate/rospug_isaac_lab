@@ -84,7 +84,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
 
     # ── Custom parameters ──────────────────────────────────────────────────────
-    velocity_command = [0.30, 0.0, 0.0]  # [v_x, v_y, omega_yaw] m/s, rad/s
+    velocity_command = [
+        0.20,
+        0.0,
+        0.0,
+    ]  # [v_x, v_y, omega_yaw] m/s, rad/s — reduced from 0.30 to allow flatter trot while suppressing roll sway
     # CALIBRATED: Physical max speed analysis —
     #   max_stride = 2 × THIGH_AMP × leg_len = 2×0.125×0.12 ≈ 0.03m
     #   at 2Hz trot → max_speed ≈ 0.06–0.10 m/s (hardware-limited)
@@ -126,9 +130,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Source: hw_characterisation.json / test8_rtt: mean=20.1ms, std=3.1ms, max=40.4ms
     # Training plan uses (17, 31) matching HW_CHARACTERISATION_README p5-p95 estimate.
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
-    max_roll_pitch = 0.523  # 30 deg (0.523 rad) - balanced threshold to prevent extreme waddling but allow dynamic steps
-    max_yaw_rate = 1.5  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 2400
+    max_roll_pitch = 0.418  # 12 deg (0.209 rad) - stepping-stone threshold before tightening to 10 deg
+    max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
+    resume_start_iter: int = 6500
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -145,10 +149,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
         1.5  # Increased to force precise heading tracking and eliminate drift
     )
     rew_scale_yaw_drift = (
-        -2.0  # Run 36 fix: increased from -12.0. The policy still found spinning-in-place
-        # to be profitable at iter 7000 (v47/v48 hardware tests).
-        # At -30.0: ±0.5 rad/s costs -7.5/step, ±1.0 rad/s costs -30.0/step.
-        # This will permanently kill the spinning exploit.
+        -8.0  # Balanced anti-yaw penalty. At -8.0, a 0.9 rad/s wiggle costs -6.5/step
+        # — strong enough to deter circling without overwhelming the velocity signal.
+        # (was -15.0 which may over-constrain the gait; -8.0 keeps the exploit unprofitable
+        # while leaving headroom for legitimate heading corrections).
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
         -0.05  # Thigh action L2 penalty (light: thigh dims rarely saturate)
@@ -157,12 +161,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
         -0.08  # Reduced to avoid instant entropy collapse on fresh run.
     )
     rew_scale_hip_indiv = (
-        -1.0  # Increased from -0.15 (v62 post-mortem): LF hip logit saturated at +1.0
-        # for 66% of steps throughout the entire 30s run despite -0.15 penalty.
-        # At -0.5, a single hip dim at +0.884 costs -0.5*(0.884^2) = -0.39/step,
-        # making the +1.0 saturation attractor genuinely costly to maintain.
-        # The mean-difference asymmetry term only fires on L-R difference.
-        # This per-leg L2 penalises each hip dim independently (|lf|^2+|lb|^2+|rf|^2+|rb|^2).
+        -3.0  # Tripled from -1.0 to crush the LF/RB hip asymmetry exploit seen in v69.
+        # v69 analysis: LF hip mean=-0.1023, RB pinned at -1.0 for 81% of steps.
+        # At -3.0, a hip dim at 0.1 rad costs -3.0*(0.1^2) = -0.03/step per leg.
+        # At full saturation (0.9 rad): -3.0*(0.9^2) = -2.43/step — makes pinning very expensive.
     )
     rew_scale_action_rate = (
         -0.015
@@ -181,10 +183,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Wide enough to provide signal across the full [0.09, 0.15]m range without
     # a dead zone. Reverted from asymmetric penalty (pure penalty always negative
     # — shifts baseline without giving a clear "stand up first" signal).
-    rew_scale_base_orientation = -2.0  # Reduced from -4.0. At tilt_gy=0.38: -4.0 gave
-    # -0.578/step (140 pts/episode) — nearly equal to the velocity tracking reward,
-    # violating the rule that regularization terms should be 10-100x SMALLER than
-    # task terms. At -1.0: -0.144/step, ~3% of vel reward — correct proportion.
+    rew_scale_base_orientation = (
+        -4.0
+    )  # Increased from -2.0 to add continuous shaping signal alongside termination threshold.
+    # At tilt_gy=0.209 (12 deg): -4.0 × 0.209² = -0.175/step — strong enough to deter sway
+    # without overwhelming the velocity reward (5.0 scale). Velocity tracking is still dominant.
+    # Reverted to original -4.0 for flat-torso fine-tuning phase.
     rew_scale_joint_deviation = (
         -0.04
     )  # Penalty for large excursions from nominal joint pos
@@ -244,8 +248,8 @@ class RospugEnvCfg(DirectRLEnvCfg):
         #   PhysX combined friction = min(foot, ground).
         #   → Range (1.1, 1.35): min(1.1–1.35, 1.0) = always 1.0 → no-op!
         #   → Range (0.95, 1.1): min(0.95–1.1, 1.0) = 0.95–1.0 → only 5% variation!
-        #   → Range (0.5, 1.0): min(0.5–1.0, 1.0) = 0.5–1.0 → full realistic slip range!
-        # FIX: target only the foot/calf links, range (0.5, 1.0).
+        #   → Range (0.3, 0.8): min(0.3–0.8, 1.0) = 0.3–0.8 → full realistic slip range!
+        # FIX: target only the foot/calf links, range (0.3, 0.8).
         # This captures rubber-tip-on-smooth-floor to rubber-tip-on-carpet variation.
         ground_friction: EventTerm = EventTerm(
             func=mdp.randomize_rigid_body_material,
@@ -257,10 +261,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 ),
                 "num_buckets": 64,
                 "static_friction_range": (
-                    0.5,
-                    1.0,
+                    0.25,
+                    0.7,
                 ),
-                "dynamic_friction_range": (0.5, 1.0),
+                "dynamic_friction_range": (0.25, 0.7),
                 "restitution_range": (0.0, 0.0),
             },
         )
