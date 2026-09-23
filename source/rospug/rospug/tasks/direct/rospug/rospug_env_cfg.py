@@ -132,7 +132,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.418  # 12 deg (0.209 rad) - stepping-stone threshold before tightening to 10 deg
     max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 6500
+    resume_start_iter: int = 3000
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -144,12 +144,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
 
     # Reward scales
-    rew_scale_lin_vel_xy = 5.0  # Increased velocity bonus
+    rew_scale_lin_vel_xy = 6.0  # Increased velocity bonus
     rew_scale_ang_vel_z = (
         1.5  # Increased to force precise heading tracking and eliminate drift
     )
     rew_scale_yaw_drift = (
-        -8.0  # Balanced anti-yaw penalty. At -8.0, a 0.9 rad/s wiggle costs -6.5/step
+        -4.5  # Balanced anti-yaw penalty. At -8.0, a 0.9 rad/s wiggle costs -6.5/step
         # — strong enough to deter circling without overwhelming the velocity signal.
         # (was -15.0 which may over-constrain the gait; -8.0 keeps the exploit unprofitable
         # while leaving headroom for legitimate heading corrections).

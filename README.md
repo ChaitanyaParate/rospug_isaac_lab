@@ -920,7 +920,8 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | **Run 46.1: Fine-Tuning & DR Stage 2** | ✅ **Done** — Resumed Run 46 from iteration 800 (`resume_start_iter=800`). Advanced to `DR_STAGE=2` to introduce mass variations and push perturbations. PPO hyperparameters locked into fine-tuning mode (`clip=0.1`, `entropy=0.006`, `lr=5e-5`) to harden the policy for hardware deployment. |
 | **Run 36 (v6): Tier 3 Normalizer Gradient Fix & Reward Restructure** | ✅ **Done (2026-09-18)** — Completely fresh training run (`DR_STAGE=1`, `resume_start_iter=0`). Three critical fixes applied: **(1) Rational Soft-Clip Normalizer**: replaced `torch.clamp(tier3_sum, min=-1.0)` with `tier3_sum / (1.0 - tier3_sum)` to maintain non-zero shaping gradients deep in the penalty swamp. Hard clamp was killing all gradient signal for `action_rate`, `action_diag_asym`, and `hip_indiv`, causing policy to farm the entropy bonus instead (→ `action_std` explosion to `2.9`). **(2) Duplicate Hip Penalties Removed**: deleted `rew_scale_action_rate_hip` (a second action-rate penalty outside the Tier 3 normalizer that was double-counting hip dims). **(3) Entropy Squeezed**: `entropy_coef` reduced from `0.015` to `0.005`, `desired_kl` from `0.01` to `0.005` — necessary because the soft-clip compresses the gradient magnitude for large penalty sums (e.g. at `tier3_sum=-8`, gradient = `1/(1+8)^2 ≈ 0.012`), so the entropy bonus must be weakened proportionally. Result: `action_std` collapsed from `2.9` back to `0.69`, `mean_reward` rose to `2294`, `ep_len` plateaued at `577/600`. `gpo/beta_t` fully saturated to `1.000` at iteration 2600. |
 | **Run 36 (v7): Lateral Sway Reduction** | ✅ **Done (2026-09-21 → 2026-09-22)** — Fresh training run from `resume_start_iter=0`, `DR_STAGE=1`. `play.py` inspection of Run 36 v6 revealed systematic lateral body roll of **±11°–15°** oscillating at the gait frequency. Two reward scale adjustments applied: `rew_scale_base_orientation`: `-0.8` → `-2.0`; `rew_scale_hip_indiv`: `-0.5` → `-1.0`. Trained to iteration 4600. `play.py` at `model_3300.pt` confirmed policy peak roll of **±14.3°** (±0.250 rad) — not yet below target. Key insight: the termination threshold was too wide (30°, i.e., 0.523 rad) to provide corrective pressure, allowing the structural diagonal lurch to persist. |
-| **Run 36 (v8): Flat-Torso Fine-Tuning (In Progress, 2026-09-22)** | 🏃 **In Progress** — Resumed from `model_4600.pt` (`resume_start_iter=4600`, `DR_STAGE=1`). Three-pronged attack on structural roll sway diagnosed in v7 `play.py` (mean abs roll=6.6°, peak=±14.3°, pitch=±7.9°): **(1) Termination threshold tightened**: `max_roll_pitch`: 0.523 rad (30°) → **0.209 rad (12°)** — the policy now terminates on almost every stride peak (prev peaks were 14.3°), providing a hard binary penalty to force adaptation. **(2) Orientation penalty doubled**: `rew_scale_base_orientation`: `-2.0` → **`-4.0`** — adds a strong continuous shaping signal alongside the termination; at 12° tilt costs `-0.175/step`. **(3) Velocity command reduced**: `velocity_command`: `0.30` → **`0.20 m/s`** — lower speed requires smaller swing amplitude, physically reducing the mechanical necessity for CoM sway. **(4) Friction DR tightened**: `0.5–1.0` → **`0.25–0.7`** to simulate more varied floor conditions. Goal: reduce roll to ±5°–7° while maintaining `ep_len ≥ 550`. |
+| **Run 36 (v8): Flat-Torso Fine-Tuning (In Progress, 2026-09-22)** | ✅ **Done (2026-09-22)** — Resumed from `model_4600.pt` (`resume_start_iter=4600`, `DR_STAGE=1`). Three-pronged attack on structural roll sway diagnosed in v7 `play.py` (mean abs roll=6.6°, peak=±14.3°, pitch=±7.9°): **(1) Termination threshold tightened**: `max_roll_pitch`: 0.523 rad (30°) → **0.209 rad (12°)** — the policy now terminates on almost every stride peak (prev peaks were 14.3°), providing a hard binary penalty to force adaptation. **(2) Orientation penalty doubled**: `rew_scale_base_orientation`: `-2.0` → **`-4.0`** — adds a strong continuous shaping signal alongside the termination; at 12° tilt costs `-0.175/step`. **(3) Velocity command reduced**: `velocity_command`: `0.30` → **`0.20 m/s`** — lower speed requires smaller swing amplitude, physically reducing the mechanical necessity for CoM sway. **(4) Friction DR tightened**: `0.5–1.0` → **`0.25–0.7`** to simulate more varied floor conditions. Goal: reduce roll to ±5°–7° while maintaining `ep_len ≥ 550`. |
+| **Run 36 (v9): Extreme Yaw/Asymmetry Crackdown** | ✅ **Done (2026-09-23)** — Following the memory pre-allocation fix in `collect_ve_data_isaac.py`, started a fresh training run (`resume_start_iter=0`, `DR_STAGE=1`) targeting the persistent "circling exploit" and hardware symmetry. Duty factor synced to `pug_rl_node.py` schedule (`0.70 - 0.10*v` trot). Reverted `rew_scale_hip_indiv` to `-3.0` and `rew_scale_yaw_drift` to `-4.5` (from -8.0) to prevent over-constraining the gait, while maintaining strong `action_diag_asym` penalty. Result: Exceptional performance. Reached `model_4600.pt` with peak reward of **2643**, near-zero yaw drift (`p50=0.058 rad/s`, 0 circling envs), and clean velocity tracking (`0.20 m/s` commanded). Stable 900+ step episodes in simulation. Ready for hardware validation. |
 
 
 
@@ -929,6 +930,43 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 - ~~**Dead Action Dimensions**: The environment configures `action_space = 16`, but the PMTG logic only consumes the first 12 dimensions (`actions[:, 0:12]`). The neural network outputs the last 4 dimensions, which are completely ignored by the environment but still contribute to `action_rate` and `action_l2` penalties in the reward function. This forces the policy to learn to output `0.0` for those dimensions to avoid penalties, wasting compute.~~ **Fixed**: Changed `action_space = 12` in `rospug_env_cfg.py`.
 - ~~**Adjust PMTG Output Bounds**: Plan to experiment with modifying the absolute PMTG bounds in `rospug_env_cfg.py` (e.g. `pmtg_thigh_amp_min/max`, `pmtg_calf_amp_max_front`, etc.). **Warning**: Changing these bounds breaks compatibility with existing ONNX exports like `model_4000.pt`. **Fix**: Must perform a completely fresh training run from `resume_start_iter = 0` after adjusting any of these bounds.~~ **Fixed**: Tested in Run 45, reverted to `0.06` for Run 46 to isolate tracking penalty effects.
 - ~~**Sim-to-Real Bug Fix: PMTG Zero-Span Exploitation**: Detected policy exploitation in sim where leg amplitude collapsed to 0.001 for entire steps to maximize "minimal tracking error" reward while violating actuator bandwidth. Fixed by **(1)** adding `rew_scale_joint_pos_err` penalty (Phase 1) to force tracking, **(2)** advancing to DR Stage 2 (Phase 2) to add mass/push variance to break exploitation, and **(3)** further tightening `pmtg_thigh_amp_max` from 0.90 to 0.80 to force higher swing amplitude (Run 47).~~ **Fixed**
+
+- **[ ] Per-Leg RL-Controlled Duty Factor** _(future experiment — requires full fresh training run)_
+
+  Currently `dynamic_duty_factor` is a **global scalar** shared across all 4 legs (`rospug_env.py:353`), computed purely from forward velocity command: `clamp(0.70 - 0.10 * |vx|, 0.65, 0.70)`. Duty factor geometrically shifts the calf zero-crossing and stance clip threshold — it does **not** change the oscillator speed.
+
+  Allowing RL to independently modulate `d_f` per leg enables active pitch/roll trimming, terrain adaptation, and differential turning via asymmetric stance duration.
+
+  **Implementation Plan:**
+
+  Expand action space from **12 → 16 dims**:
+  ```
+  actions[:, 0:4]   = thigh_amp logits  → sigmoid → [0.06, 0.35] rad
+  actions[:, 4:8]   = hip_signed logits → tanh    → [-0.20, 0.20] rad
+  actions[:, 8:12]  = calf_amp logits   → sigmoid → [0.40, 0.80] rad
+  actions[:, 12:16] = duty_factor delta logits     → residual on velocity schedule
+  ```
+
+  Use **residual control** so the exploit-safe velocity schedule stays as the baseline:
+  ```python
+  base_df = torch.clamp(0.70 - 0.10 * v, 0.65, 0.70).unsqueeze(1)  # (N, 1) broadcast
+  df_delta = 0.08 * torch.tanh(safe_actions[:, 12:16])              # (N, 4) in [-0.08, +0.08]
+  per_leg_duty_factor = torch.clamp(base_df + df_delta, min=0.55, max=0.78)
+  # HARD FLOOR 0.55: ensures 2*d_f >= 1.10 > 1.0, preventing any flight phase
+  ```
+  Then in `_cpg_to_joints`, replace the shared scalar with per-leg indexing `per_leg_duty_factor[:, i]`.
+
+  **Benefits:**
+  1. **Pitch trimming** — give front legs higher `d_f` (~0.72) and rear lower (~0.65) to balance COM-induced nose-dive without wasting thigh torque.
+  2. **Terrain adaptation** — extend stance for a leg that loses traction or steps into a dip.
+  3. **Differential turning** — inside legs increase `d_f`, outside legs decrease it, producing a natural pivot with minimal lateral hip scrubbing.
+
+  **Trade-offs and Caveats:**
+  - **Trot symmetry constraint**: Diagonal pairs (LF+RB, LB+RF) must move in sync. Uncoordinated `d_f` creates 3-leg or 1-leg ground contact and erratic rolling. Add penalty: `|df_LF - df_RB| + |df_LB - df_RF|`.
+  - **Partial redundancy with `calf_amp`**: Policy already implicitly adapts stance depth via calf amplitude. True uplift of per-leg `d_f` may be marginal if calf DR is already wide.
+  - **Checkpoint incompatibility**: Action space change (12 → 16) requires a completely fresh run from `resume_start_iter = 0`. Cannot hot-resume any 12-dim checkpoint.
+  - **Hardware node update required**: `pug_rl_node.py` must unpack all 16 actions and apply per-leg `dynamic_duty_factor` in its own CPG-to-joints loop.
+
 
 ---
 
