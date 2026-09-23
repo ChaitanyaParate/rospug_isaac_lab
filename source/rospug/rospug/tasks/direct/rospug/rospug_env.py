@@ -347,14 +347,14 @@ class RospugEnv(DirectRLEnv):
             # MUST be >= 0.50: if duty < 0.50, each diagonal pair has < 50% stance,
             # so total stance coverage = 2*duty < 1.0 → FLIGHT PHASE where all 4 legs
             # are airborne simultaneously. At v=0.30: duty=0.425 → 120ms free-fall → 7cm drop
-            # → guaranteed collapse. Fix: floor at 0.60 to always keep >=2 legs grounded.
-            # Lower duty factor = shorter stance, longer swing → more ground clearance.
-            # Synced with pug_rl_node.py (v52).
-            dynamic_duty_factor = torch.clamp(0.60 - 0.10 * v, 0.55, 0.60)
+            # → guaranteed collapse.
+            # Synced with pug_rl_node.py (v52: 0.65 - 0.70 for trot, less air time).
+            # Higher duty factor = longer stance, shorter swing → more stable ground contact.
+            dynamic_duty_factor = torch.clamp(0.70 - 0.10 * v, 0.65, 0.70)
             # NOTE: back_calf_amp_mult REMOVED — PMTG calf_amp[:,i] carries per-leg
             # amplitude directly; the 2.0625× rear multiplier is no longer needed.
         else:
-            dynamic_duty_factor = torch.clamp(0.70 - 0.10 * v, 0.65, 0.70)
+            dynamic_duty_factor = torch.clamp(0.80 - 0.10 * v, 0.75, 0.80)
 
         pitch = torch.asin(
             -torch.clamp(
