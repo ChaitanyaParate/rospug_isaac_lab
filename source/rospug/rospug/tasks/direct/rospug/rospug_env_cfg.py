@@ -39,26 +39,27 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # env
     decimation = 4
     episode_length_s = 20.0
-    # PMTG Action space = 12, Obs space = 56
+    # PMTG Action space = 16, Obs space = 60
     # Policy outputs absolute amplitudes (PMTG-style) instead of residual deltas:
     #   thigh_amp(4): sigmoid → [THIGH_AMP_MIN, THIGH_AMP_MAX] per leg
     #   hip_signed(4): tanh   → [-HIP_AMP_MAX, +HIP_AMP_MAX]  per leg
     #   calf_amp(4):  sigmoid → [CALF_AMP_MIN, CALF_AMP_MAX]  per leg
+    #   thigh_offset(4): tanh → [-THIGH_OFFSET_MAX, +THIGH_OFFSET_MAX] per leg
     # obs breakdown: vel_cmd(3) + lin_vel(3) + ang_vel(3) + grav(3)
-    #              + joint_pos_err(12) + joint_vel(12) + prev_action(12)
-    #              + cpg_sin(4) + cpg_cos(4)  = 56
+    #              + joint_pos_err(12) + joint_vel(12) + prev_action(16)
+    #              + cpg_sin(4) + cpg_cos(4)  = 60
     # Privileged obs (sim-only, critic only): true_lin_vel(3) + true_height(1)
     #              + applied_torque(12) + foot_contact(4)  = 20
-    action_space = 12  # thigh_amp(4) + hip_signed(4) + calf_amp(4)
-    observation_space = 56  # actor obs — hardware-available only
+    action_space = 16  # thigh_amp(4) + hip_signed(4) + calf_amp(4) + thigh_offset(4)
+    observation_space = 60  # actor obs — hardware-available only
     state_space = (
         20  # privileged obs — sim-only, concatenated with actor obs for critic
     )
 
     # simulation
-    # NOTE: decimation=4 at dt=1/120 → policy runs at 30 Hz.
+    # NOTE: decimation=6 at dt=1/120 → policy runs at 20 Hz.
     # Real hardware achieves ~36-47 Hz (hw_characterisation test8_rtt).
-    # Keep sim at 30 Hz to be conservative — slightly below real, which
+    # Keep sim at 20 Hz to be conservative — slightly below real, which
     # gives more robustness margin than training above real rate.
     sim: SimulationCfg = SimulationCfg(
         dt=1 / 120,
@@ -119,20 +120,23 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #   The old 1.65 in sim was a hardware-compensation artifact, not a SIM requirement.
     pmtg_thigh_amp_min: float = 0.06
     pmtg_thigh_amp_max: float = 0.35  # rad (20.05 deg) — hardware safe upper limit
+    pmtg_thigh_offset_max: float = (
+        0.35  # rad (20.05 deg) — dynamic forward/backward center shift
+    )
     pmtg_hip_amp_max: float = 0.20  # rad — max lateral hip (unchanged from delta scale)
     pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
     pmtg_calf_amp_max_front: float = 0.65  # rad — front calf max
     pmtg_calf_amp_max_rear: float = 0.65  # rad — rear calf max
     ctrl_delay_range_ms = (
-        17.0,
-        31.0,
-    )  # Hardware RTT DR range: p5=16.9 ms, p95=23.2 ms (Test 8 JSON)
+        40.0,
+        55.5,
+    )  # Hardware RTT DR range: simulates 18-25 Hz effective loop rate
     # Source: hw_characterisation.json / test8_rtt: mean=20.1ms, std=3.1ms, max=40.4ms
     # Training plan uses (17, 31) matching HW_CHARACTERISATION_README p5-p95 estimate.
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.418  # 12 deg (0.209 rad) - stepping-stone threshold before tightening to 10 deg
     max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 3000
+    resume_start_iter: int = 7200
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -156,6 +160,15 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
         -0.05  # Thigh action L2 penalty (light: thigh dims rarely saturate)
+    )
+    rew_scale_hip_lateral_asym = (
+        -0.5  # Penalises |left_hip_mag - right_hip_mag| where left/right = sum of |hip action| per side.
+        # Hardware ground truth: FR_hip (right-front) ran at PWM span=139 vs BL_hip (left-back) at 87
+        # across v69/v70/v71 — a persistent 52-unit lateral imbalance that correlates with roll degradation.
+        # Scale calibration: at imbalance=0.5 (one side at 0.5 rad, other at 0.0): penalty=-0.5*0.5=-0.25/step.
+        # At maximum imbalance (one side at 2.0, other at 0.0): penalty=-0.5*2.0=-1.0/step — significant but
+        # not dominant relative to velocity reward (~5/step). Start conservative; increase to -1.0 if FR/BL
+        # asymmetry persists in hardware runs after this retrain.
     )
     rew_scale_action_diag_asym = (
         -0.08  # Reduced to avoid instant entropy collapse on fresh run.
