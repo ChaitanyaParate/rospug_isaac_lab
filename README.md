@@ -28,12 +28,14 @@ Reinforcement learning locomotion pipeline for the **Hiwonder ROSpug** 12-DOF qu
 
 This is the **Isaac Sim continuation** of the [`rospug-cpg-rl`](https://github.com/ChaitanyaParate/rospug-cpg-rl) project, which trained a CPG-RL policy in MuJoCo. Here, the same CPG architecture is ported to Isaac Lab for massively-parallel GPU training at 8,192 simultaneous environments, enabling faster iteration and a higher-quality sim-to-real transfer.
 
-The policy uses an **8-dim action space** (updated in Run 41 — pure Trot training):
+The policy uses a **16-dim action space** (updated for dynamic posture control):
 
 - `Δthigh_amp[4]` — per-leg thigh amplitude modulation
 - `Δhip_amp[4]` — per-leg lateral hip shift
+- `Δcalf_amp[4]` — per-leg calf amplitude modulation
+- `Δthigh_offset[4]` — per-leg dynamic thigh offset (forward/backward balance)
 
-> ⚠️ _The original `α[1]` gait blending weight (Trot↔Walk) was **removed** in Run 41. The policy now trains exclusively on the Trot gait, eliminating the walk oscillator path for cleaner convergence._
+> ⚠️ _The original hardcoded URDF lean was removed. The robot now dynamically balances itself using the 4 `thigh_offset` actions, eliminating saturation limits and drastically improving robustness._
 
 ---
 
@@ -340,9 +342,9 @@ rospug/
         └── __init__.py              # Task registration (Template-Rospug-Direct-v0)
 ```
 
-## Observation Space (52D) — Run 41+
+## Observation Space (60D) — 16-dim PMTG
 
-The observation vector $o_t \in \mathbb{R}^{52}$ is defined as:
+The observation vector $o_t \in \mathbb{R}^{60}$ is defined as:
 
 $$o_t = \left[ v^{\text{cmd}},\ v^{\text{lin}}_b,\ \omega^{\text{ang}}_b,\ g_b,\ (q - q_0),\ \dot{q},\ a_{t-1},\ \sin(\phi),\ \cos(\phi) \right]$$
 
@@ -354,7 +356,7 @@ $$o_t = \left[ v^{\text{cmd}},\ v^{\text{lin}}_b,\ \omega^{\text{ang}}_b,\ g_b,\
 | Projected gravity (body frame)        | $g_b = R_b^\top [0, 0, -1]$             | 3    | `projected_gravity_b`           |
 | Joint positions (relative to default) | $q - q_0$                               | 12   | `joint_pos - default_joint_pos` |
 | Joint velocities                      | $\dot{q}$                               | 12   | `joint_vel`                     |
-| Previous actions                      | $a_{t-1}$                               | **8** | `self.previous_actions` (8-dim since Run 41) |
+| Previous actions                      | $a_{t-1}$                               | **16** | `self.previous_actions` (16-dim PMTG) |
 | CPG phase sin                         | $\sin(\phi_i)$, $i=1..4$                | 4    | `sin(atan2(y, x))`              |
 | CPG phase cos                         | $\cos(\phi_i)$, $i=1..4$                | 4    | `cos(atan2(y, x))`              |
 

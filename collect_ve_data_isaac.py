@@ -61,9 +61,9 @@ from rospug.tasks.direct.rospug.agents.rsl_rl_ppo_cfg import PPORunnerCfg
 from isaaclab.envs import DirectRLEnvCfg
 
 # ---- Constants -----------------------------------------------------------
-# VE input: obs[6:56] (exclude cmd_vel[0:3] and lin_vel[3:6] - that's what we estimate)
-OBS_VE_SLICE = slice(6, 56)
-OBS_VE_DIM   = 50   # ang_vel(3) + gravity(3) + joint_pos(12) + joint_vel(12) + prev_act(12) + cpg_phase(8)
+# VE input: obs[6:60] (exclude cmd_vel[0:3] and lin_vel[3:6] - that's what we estimate)
+OBS_VE_SLICE = slice(6, 60)
+OBS_VE_DIM   = 54   # ang_vel(3) + gravity(3) + joint_pos(12) + joint_vel(12) + prev_act(16) + cpg_phase(8)
 LABEL_DIM    = 3    # vx, vy, vz
 
 

@@ -217,6 +217,7 @@ class RospugEnv(DirectRLEnv):
         thigh_logits = safe_actions[:, 0:4]
         hip_logits   = safe_actions[:, 4:8]
         calf_logits  = safe_actions[:, 8:12]
+        thigh_offset_logits = safe_actions[:, 12:16]
 
         thigh_amp  = self.cfg.pmtg_thigh_amp_min + (
             self.cfg.pmtg_thigh_amp_max - self.cfg.pmtg_thigh_amp_min
@@ -235,13 +236,15 @@ class RospugEnv(DirectRLEnv):
         calf_amp = self.cfg.pmtg_calf_amp_min + (
             calf_max - self.cfg.pmtg_calf_amp_min
         ) * torch.sigmoid(calf_logits)    # (N,4) ∈ [0.40, 0.80/1.65] rad
+        
+        thigh_offset = self.cfg.pmtg_thigh_offset_max * torch.tanh(thigh_offset_logits)  # (N,4) ∈ [-MAX, +MAX]
 
         # Pure Trot — no gait blending. alpha is fixed at 1.0.
         # Walk oscillator is not stepped to save compute.
 
         theta_trot = self.cpg_trot.step(dt)
 
-        ctrl_trot = self._cpg_to_joints(theta_trot, thigh_amp, hip_signed, calf_amp, 1)
+        ctrl_trot = self._cpg_to_joints(theta_trot, thigh_amp, hip_signed, calf_amp, thigh_offset, 1)
 
         target_pos = ctrl_trot
         target_pos += to_tensor(self.robot.data.default_joint_pos)
@@ -336,6 +339,7 @@ class RospugEnv(DirectRLEnv):
         thigh_amp: torch.Tensor,
         hip_signed: torch.Tensor,
         calf_amp: torch.Tensor,
+        thigh_offset: torch.Tensor,
         gait_id: int,
     ) -> torch.Tensor:
         # ctrl is in JOINT ordering (type-grouped: all hips, all thighs, all calves)
@@ -397,10 +401,8 @@ class RospugEnv(DirectRLEnv):
             # FRONT_THIGH_OFFSET MUST be 0.0 — any nonzero value inside ts*(amp*theta+offset)
             # self-cancels: ts*offset = +0.15 for lf (ts=-1), -0.15 for rf (ts=+1),
             # which exactly undoes the init_state ±0.15 lean, producing straight legs.
-            thigh_offset = (
-                FRONT_THIGH_OFFSET if leg in ("lf", "rf") else BACK_THIGH_OFFSET
-            )  # Both are 0.0; kept for extensibility.
-            ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + thigh_offset)
+            curr_thigh_offset = thigh_offset[:, i]
+            ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + curr_thigh_offset)
 
             # Calf: swing phase folds the knee up; stance phase holds a bent position.
             # For rear legs, c_amp=1.65 gives swing clearance but also drives stance TOO DEEP,
@@ -619,6 +621,7 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_swing_overtime,
             self.cfg.rew_scale_action_diag_asym,
             self.cfg.rew_scale_hip_indiv,
+            self.cfg.rew_scale_hip_lateral_asym,
             self.cfg.rew_scale_action_l2,
             self.cfg.foot_clearance_target,
             self.cfg.knee_clearance_target,
@@ -665,7 +668,8 @@ class RospugEnv(DirectRLEnv):
             "rew/knee_collision":  rews.knee_collision.mean().item(),
             "rew/swing_overtime":  rews.swing_overtime.mean().item(),
             "rew/action_diag_asym": rews.action_diag_asym.mean().item(),
-            "rew/hip_indiv":       rews.hip_indiv.mean().item(),
+            "rew/hip_indiv":          rews.hip_indiv.mean().item(),
+            "rew/hip_lateral_asym":   rews.hip_lateral_asym.mean().item(),
             # GPO Gompertz schedule (M5) — tracks policy action authority over training
             "gpo/beta_t":          self._beta_t,
         }
@@ -813,8 +817,8 @@ class RospugEnv(DirectRLEnv):
         self.env_delay_steps[env_ids] = torch.randint(min_steps, max_steps + 1, (len(env_ids),), device=self.device)
 
         # Reset action history buffer with default pose
-        default_pos = to_tensor(self.robot.data.default_joint_pos)[env_ids]
-        self.action_history[env_ids] = default_pos.unsqueeze(1).expand(-1, self.max_delay_steps, -1)
+        default_joint_targets = torch.zeros(len(env_ids), 12, device=self.device)
+        self.action_history[env_ids] = default_joint_targets.unsqueeze(1).expand(-1, self.max_delay_steps, -1)
         self.action_history_idx[env_ids] = 0
 
         # Sample calf backlash per-env (uniform in [lo, hi] rad) and zero deadband state
@@ -864,6 +868,7 @@ _RewardTerms = namedtuple(
         "base_height", "base_orientation", "joint_deviation", "joint_pos_err",
         "foot_clearance", "foot_drag", "foot_height",
         "knee_collision", "swing_overtime", "action_diag_asym", "hip_indiv", "action_l2",
+        "hip_lateral_asym",
     ],
 )
 
@@ -887,6 +892,7 @@ def compute_rewards(
     rew_scale_swing_overtime: float,
     rew_scale_action_diag_asym: float,
     rew_scale_hip_indiv: float,
+    rew_scale_hip_lateral_asym: float,
     rew_scale_action_l2: float,
     foot_clearance_target: float,
     knee_clearance_target: float,
@@ -966,8 +972,9 @@ def compute_rewards(
     )
 
     # Action rate penalty (smoothness)
-    non_hip_actions = torch.cat([actions[:, 0:4], actions[:, 8:12]], dim=1)
-    non_hip_previous_actions = torch.cat([previous_actions[:, 0:4], previous_actions[:, 8:12]], dim=1)
+    # Excludes hips (handled by separate penalty or ignored) but MUST include thigh_amp, calf_amp, and thigh_offset.
+    non_hip_actions = torch.cat([actions[:, 0:4], actions[:, 8:12], actions[:, 12:16]], dim=1)
+    non_hip_previous_actions = torch.cat([previous_actions[:, 0:4], previous_actions[:, 8:12], previous_actions[:, 12:16]], dim=1)
     rew_action_rate = rew_scale_action_rate * torch.sum(
         torch.square(non_hip_actions - non_hip_previous_actions), dim=1
     )
@@ -1031,18 +1038,35 @@ def compute_rewards(
     # actions[:, 0:4]  = thigh logits [lf, lb, rf, rb]
     # actions[:, 4:8]  = hip   logits [lf, lb, rf, rb]
     # actions[:, 8:12] = calf  logits [lf, lb, rf, rb]
+    # actions[:, 12:16]= offset logits [lf, lb, rf, rb]
     thigh_diag_diff = torch.abs(actions[:, 0] - actions[:, 3]) + torch.abs(actions[:, 1] - actions[:, 2])
     hip_diag_diff   = torch.abs(actions[:, 4] - actions[:, 7]) + torch.abs(actions[:, 5] - actions[:, 6])
-    # Calf is now included: front/rear max bounds are symmetric (both 0.80 rad since v60)
-    # so the LF+RB and LB+RF diagonal pairs have identical valid ranges — penalty is valid.
     calf_diag_diff  = torch.abs(actions[:, 8] - actions[:, 11]) + torch.abs(actions[:, 9] - actions[:, 10])
-    rew_action_diag_asym = rew_scale_action_diag_asym * (thigh_diag_diff + hip_diag_diff + calf_diag_diff)
+    offset_diag_diff = torch.abs(actions[:, 12] - actions[:, 15]) + torch.abs(actions[:, 13] - actions[:, 14])
+    
+    rew_action_diag_asym = rew_scale_action_diag_asym * (thigh_diag_diff + hip_diag_diff + calf_diag_diff + offset_diag_diff)
 
     # ── Per-leg individual hip L2 (v57 circles fix) ─────────────────────────
     # Complements rew_hip_asym: fires on each hip dim independently so a single
     # leg locked at ±1.0 is penalised even if left-right mean difference is small.
     rew_hip_indiv = rew_scale_hip_indiv * torch.sum(actions[:, 4:8] ** 2, dim=1)
-    rew_action_l2 = rew_scale_action_l2 * torch.sum(actions[:, 0:4] ** 2, dim=1)
+
+    # ── Hip Lateral Span Asymmetry Penalty ────────────────────────────────────
+    # Penalises imbalance between the total hip excursion on the LEFT legs vs RIGHT legs.
+    # actions[:, 4:8] = hip logits [lf, lb, rf, rb] (indices 4=LF, 5=LB, 6=RF, 7=RB).
+    # left_total  = |LF_hip| + |LB_hip|   (policy dims 4 & 5)
+    # right_total = |RF_hip| + |RB_hip|   (policy dims 6 & 7)
+    # Hardware motivation: FR_hip (right-front) ran at max PWM span=139 while
+    # BL_hip (left-back) was pinned at span=87 across v69, v70, v71. The 52-unit diagonal
+    # mismatch directly drives sustained roll asymmetry observed in all three runs.
+    left_hip_mag  = torch.abs(actions[:, 4]) + torch.abs(actions[:, 5])   # LF + LB
+    right_hip_mag = torch.abs(actions[:, 6]) + torch.abs(actions[:, 7])   # RF + RB
+    rew_hip_lateral_asym = rew_scale_hip_lateral_asym * torch.abs(left_hip_mag - right_hip_mag)
+
+    # Penalize extreme action outputs (encourages the policy to stay near 0 unless needed)
+    rew_action_l2 = rew_scale_action_l2 * torch.sum(
+        actions[:, 0:4] ** 2 + actions[:, 12:16] ** 2, dim=1
+    )
 
     tier3_sum = (
         rew_action_rate
@@ -1069,6 +1093,7 @@ def compute_rewards(
         + rew_knee_collision
         + rew_yaw_drift
         + rew_hip_indiv
+        + rew_hip_lateral_asym
         + rew_action_l2
         + tier3_clamped
     )
@@ -1092,5 +1117,6 @@ def compute_rewards(
         swing_overtime=rew_swing_overtime,
         action_diag_asym=rew_action_diag_asym,
         hip_indiv=rew_hip_indiv,
+        hip_lateral_asym=rew_hip_lateral_asym,
         action_l2=rew_action_l2,
     )

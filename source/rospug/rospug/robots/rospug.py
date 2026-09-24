@@ -23,8 +23,8 @@ ROSPUG_CONFIG = ArticulationCfg(
             # Do NOT use hardware neutral_offsets here — those are servo horn misalignments
             # specific to the physical robot. We apply those in pug_rl_node.py.
             ".*_calf": 0.0,
-            "lf_thigh": -0.15,
-            "rf_thigh": 0.15,
+            "lf_thigh": 0.0,
+            "rf_thigh": 0.0,
             "lb_thigh": 0.0,
             "rb_thigh": 0.0,
             ".*_joint": 0.0,
