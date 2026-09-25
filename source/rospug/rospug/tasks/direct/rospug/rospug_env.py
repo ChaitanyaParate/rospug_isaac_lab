@@ -464,7 +464,7 @@ class RospugEnv(DirectRLEnv):
                 gravity,  # 3
                 joint_pos,  # 12
                 joint_vel,  # 12
-                self.previous_actions,  # 12 (PMTG: thigh_amp + hip_signed + calf_amp)
+                self.previous_actions,  # 16 (PMTG: thigh_amp + hip_signed + calf_amp + thigh_offset)
                 cpg_phase_sin,  # 4
                 cpg_phase_cos,  # 4
             ),

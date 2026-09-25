@@ -109,9 +109,11 @@ def main():
         maxlen=HIST_LEN,
     )
 
-    # Pre-allocate numpy arrays to prevent 10GB+ OOM memory spikes during concatenate
-    X = np.zeros((N_STEPS, HIST_LEN * OBS_VE_DIM), dtype=np.float32)
-    Y = np.zeros((N_STEPS, LABEL_DIM), dtype=np.float32)
+    # Pre-allocate memory-mapped numpy arrays to prevent OOM on 1M+ steps (writes directly to disk)
+    x_path = os.path.join(args_cli.output, "X_train.npy")
+    y_path = os.path.join(args_cli.output, "Y_train.npy")
+    X = np.lib.format.open_memmap(x_path, mode='w+', dtype=np.float32, shape=(N_STEPS, HIST_LEN * OBS_VE_DIM))
+    Y = np.lib.format.open_memmap(y_path, mode='w+', dtype=np.float32, shape=(N_STEPS, LABEL_DIM))
     collected = 0
 
     with torch.inference_mode():
@@ -143,10 +145,9 @@ def main():
             if collected % (N_ENVS * 500) == 0:
                 print(f"  {collected:,} / {N_STEPS:,}  ({100*collected/N_STEPS:.1f}%)")
 
-    x_path = os.path.join(args_cli.output, "X_train.npy")
-    y_path = os.path.join(args_cli.output, "Y_train.npy")
-    np.save(x_path, X)
-    np.save(y_path, Y)
+    # Flush memory-mapped files to disk
+    X.flush()
+    Y.flush()
 
     print(f"\n[VE Collector] Saved X={X.shape} -> {x_path}")
     print(f"[VE Collector] Saved Y={Y.shape} -> {y_path}")
