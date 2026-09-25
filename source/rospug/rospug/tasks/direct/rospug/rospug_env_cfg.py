@@ -136,7 +136,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.418  # 12 deg (0.209 rad) - stepping-stone threshold before tightening to 10 deg
     max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 7200
+    resume_start_iter: int = 9500
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -159,7 +159,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # while leaving headroom for legitimate heading corrections).
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
-        -0.05  # Thigh action L2 penalty (light: thigh dims rarely saturate)
+        -0.20  # v74 fix: 4x increase from -0.05.
+        # v74 hardware data: RB thigh_offset (dim15) pinned at raw=-0.936 for 84% of steps;
+        # LF thigh_amp (dim0) at raw=-0.761. At -0.05, RB offset costs -0.05*(0.936^2)=-0.044/step -- trivial.
+        # At -0.20, cost = -0.20*(0.936^2) = -0.175/step per saturated dim -- comparable to orientation penalty.
+        # This makes the backward-bias exploit clearly unprofitable without blocking legitimate offsets.
+        # NOTE: rew_action_l2 covers actions[:,0:4] (thigh_amp) + actions[:,12:16] (thigh_offset) only.
     )
     rew_scale_hip_lateral_asym = (
         -0.5  # Penalises |left_hip_mag - right_hip_mag| where left/right = sum of |hip action| per side.
@@ -171,7 +176,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # asymmetry persists in hardware runs after this retrain.
     )
     rew_scale_action_diag_asym = (
-        -0.08  # Reduced to avoid instant entropy collapse on fresh run.
+        -0.25  # v74 fix: 3x increase from -0.08.
+        # v74 hardware data: offset_diag_diff = |LF_off - RB_off| + |LB_off - RF_off|
+        #   = |(-0.065) - (-0.252)| + |(-0.219) - (+0.065)| ~= 0.187 + 0.284 = 0.47
+        # At -0.08: penalty = -0.08 * 0.47 = -0.038/step -- negligible.
+        # At -0.25: penalty = -0.25 * 0.47 = -0.118/step -- meaningful deterrent.
+        # Also deters front-rear polarization (all rear legs backward, all front forward).
     )
     rew_scale_hip_indiv = (
         -3.0  # Tripled from -1.0 to crush the LF/RB hip asymmetry exploit seen in v69.

@@ -72,8 +72,8 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         use_clipped_value_loss=True,
         # Squeezed entropy (the Tier 3 normalizer crushes the shaping gradient deep in the swamp,
         # so we must weaken the entropy bonus to prevent the policy from favoring pure noise).
-        clip_param=0.2,
-        entropy_coef=0.0001,  # Halved again: std stuck at 1.0 after 600 iters at 0.001
+        clip_param=0.1,
+        entropy_coef=0.00001,  # Halved again: std stuck at 1.0 after 600 iters at 0.001
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
         learning_rate=5.0e-5,
