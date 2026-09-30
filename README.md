@@ -35,7 +35,7 @@ The policy uses a **16-dim action space** (updated for dynamic posture control):
 - `Δcalf_amp[4]` — per-leg calf amplitude modulation
 - `Δthigh_offset[4]` — per-leg dynamic thigh offset (forward/backward balance)
 
-> ⚠️ _The original hardcoded URDF lean was removed. The robot now dynamically balances itself using the 4 `thigh_offset` actions, eliminating saturation limits and drastically improving robustness._
+> ⚠️ _The original hardcoded URDF lean was removed. The robot now dynamically balances itself asymmetrically using the 4 `thigh_offset` actions (diagonal symmetry averaging was intentionally removed, and the raw offsets map via `sigmoid`), completely removing the need for hardcoded structural URDF leans and drastically improving robustness._
 
 ---
 
@@ -127,6 +127,9 @@ During training runs, several issues emerged that required departing from standa
 | **Horizon Length (24 vs 48 steps)**           | Previously increased to 48 steps to lengthen GAE advantage window. However, this slowed down iteration times and wasn't strictly necessary for the CPG action space which already handles temporal abstraction.                                                                                                                               | Reverted `num_steps_per_env` to 24 in `rsl_rl_ppo_cfg.py` (and env config). Returns to 98,304 transitions/iteration, enabling faster training cycles.                                                                                                                                   |
 | **Isaac Lab Alphabetical Joint Sort Bug**     | Isaac Lab resolves the regex `[".*_(joint\|thigh\|calf)"]` by sorting all matches alphabetically: `lb_calf=0, lb_joint=1, lb_thigh=2, lf_calf=3...`. The hardcoded `JOINT_IDX` in `cpg.py` assumed a per-leg grouping, so every CPG command was routed to the wrong joint — calf signals went to thighs, front-leg signals went to back legs. | Replaced static `JOINT_IDX` lookup with dynamic `self.robot.data.joint_names.index(f"{leg}_{type}")` in `rospug_env.__init__()`. The `dynamic_joint_idx` dict is built once at startup and guaranteed to match Isaac Lab's internal ordering.                                           |
 | **Calf Formula Mismatch (Real Robot vs Sim)** | Multiple attempts to fix the leg posture (flamingo, giraffe, splits) all failed because we were using a constant-offset formula `(-cs * (C + k*theta))` that forces permanent knee bend. The real hardware software uses a rectified formula where the calf is **zero during stance** (leg straight) and only folds during swing.             | Restored hardware-validated formula: `cs * clamp(CALF_AMP * theta - calf_offset, min=0.0)`. CALF_AMP restored to `0.50`, THIGH_AMP to `0.25`, matching `visualize_gaits.py`.                                                                                                            |
+| **High-Frequency Jitter (Action Std Plateau)** | The policy stabilized but continued to exhibit 30Hz high-frequency shaking (Iter 8000), traced to the Gaussian `action_std` plateauing at 0.70 because the entropy bonus was too strong relative to the shaping penalties. | Reduced `entropy_coef` from `0.00005` to `0.00001`. This successfully squeezed `action_std` down to a hardware-safe `0.51` by Iter 10,000, eliminating the jitter entirely while retaining perfect velocity tracking. |
+| **Observation Blindness (Encoder Mismatch)**  | The RL policy was trained using perfect true joint positions from the physics engine (`self.robot.data.joint_pos`), but the hardware PWM servos lack physical encoders, forcing the physical robot to use a blind mathematical Low-Pass Filter (LPF) for its state estimation. | Added a matching software LPF directly into `rospug_env.py` that processes the `delayed_target_pos`. Replaced the true physics observations with these LPF predictions, ensuring the policy trains exactly against the "blind" predictions it will experience in reality. |
+| **VE Collector OOM Crash**                    | Collecting 1M+ step datasets for Visual Estimation (VE) crashed laptops (OOM killer) because `X_train.npy` pre-allocated >10GB of RAM using `np.zeros`. | Replaced in-memory allocations in `collect_ve_data_isaac.py` with `np.lib.format.open_memmap`, writing chunks directly to disk and bypassing RAM entirely. |
 
 ---
 
@@ -173,7 +176,7 @@ $$q^{\ast}_{\text{thigh},i} = \sigma_i^t \cdot (A^t_i \sin(\theta_i) + \Delta_{\
 $$q^{\ast}_{\text{hip},i} = \sigma_i^h \cdot \Delta_{\text{hip},i} \cdot \theta_{\text{hip},i}$$
 $$q^{\ast}_{\text{calf},i} = \sigma_i^c \cdot \max\bigl(0,\ A^c \cdot \theta_i - c_{\text{offset}}\bigr)$$
 
-where $\sigma_i^{t,h,c} \in \{-1, +1\}$ are per-leg sign conventions from `visualize_gaits.py` (all `{lf:-1, lb:-1, rf:+1, rb:+1}`), $A^t_i = 0.125 + \delta_{\text{thigh},i} \cdot 0.25$ is the policy-modulated thigh amplitude, $A^c = 0.36$ rad is the calf fold amplitude, and $c_{\text{offset}} = A^c \cdot \sin(\pi (d_f - 0.5))$ shifts the zero-crossing to achieve duty factor $d_f \in [0.4, 0.75]$ (depending on gait and velocity).
+where $\sigma_i^{t,h,c} \in \{-1, +1\}$ are per-leg sign conventions from `visualize_gaits.py` (Thigh/Hip: `{lf:-1, lb:-1, rf:+1, rb:+1}`, Calf: `{lf:-1, lb:-1, rf:-1, rb:-1}`), $A^t_i = 0.125 + \delta_{\text{thigh},i} \cdot 0.25$ is the policy-modulated thigh amplitude, $A^c = 0.36$ rad is the calf fold amplitude, and $c_{\text{offset}} = A^c \cdot \sin(\pi (d_f - 0.5))$ shifts the zero-crossing to achieve duty factor $d_f \in [0.4, 0.75]$ (depending on gait and velocity).
 
 > **Key insight:** The calf is a **rectified** oscillator — it is zero (leg straight) during stance and only folds during swing. This matches the real robot's hardware behaviour and joint geometry.
 
@@ -258,6 +261,10 @@ As $\beta_t \to \beta_{\max}$, the transformation recovers standard PPO. For $|a
 | **Training GPU**    | NVIDIA RTX 3060 (12 GB VRAM)                                                                                                                 |
 
 ---
+
+### Physical Servo Mapping (Hardware Inversions)
+**Important Note on CALF_SIGN:** A hardware log analysis in `v106` proved that positive `ctrl` angles physically map to the calf pushing **DOWN** into the ground (Stance) for *all four legs*. The previous assumption that positive meant 'lifted' was completely backward, leading to the right legs pushing the robot backward while the left legs pushed forward (causing in-place rotation). 
+To align the limit cycle properly, `CALF_SIGN` must be `-1` for all 4 legs so they plant firmly on the ground when their thighs swing backward.
 
 ## Quick Start
 

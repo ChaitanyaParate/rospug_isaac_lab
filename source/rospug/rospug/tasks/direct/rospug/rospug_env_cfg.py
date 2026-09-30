@@ -121,7 +121,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     pmtg_thigh_amp_min: float = 0.06
     pmtg_thigh_amp_max: float = 0.35  # rad (20.05 deg) — hardware safe upper limit
     pmtg_thigh_offset_max: float = (
-        0.35  # rad (20.05 deg) — dynamic forward/backward center shift
+        0.20  # rad (11.46 deg) — dynamic forward/backward center shift
     )
     pmtg_hip_amp_max: float = 0.20  # rad — max lateral hip (unchanged from delta scale)
     pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
@@ -136,7 +136,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.418  # 12 deg (0.209 rad) - stepping-stone threshold before tightening to 10 deg
     max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 9500
+    resume_start_iter: int = 0
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
