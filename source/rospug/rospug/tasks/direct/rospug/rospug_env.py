@@ -67,6 +67,12 @@ class RospugEnv(DirectRLEnv):
         self.action_history_idx = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.env_delay_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
 
+        # ── Software LPF for observation feedback (matches pug_rl_node.py) ─────
+        self.obs_joint_pos = torch.zeros(self.num_envs, 12, device=self.device)
+        self.obs_joint_vel = torch.zeros(self.num_envs, 12, device=self.device)
+        self.actuator_tau = 0.04
+        self.lpf_alpha = (self.cfg.sim.dt * self.cfg.decimation) / (self.actuator_tau + (self.cfg.sim.dt * self.cfg.decimation))
+
         # ── Calf backlash (four-bar linkage hysteresis) ───────────────────────
         # Physical deadband: 3°–5° (0.052–0.087 rad) per hw_characterisation_angles.json Test 13.
         # Per-env sampled on reset. Deadband prevents sim from rewarding precision the hardware
@@ -237,7 +243,7 @@ class RospugEnv(DirectRLEnv):
             calf_max - self.cfg.pmtg_calf_amp_min
         ) * torch.sigmoid(calf_logits)    # (N,4) ∈ [0.40, 0.80/1.65] rad
         
-        thigh_offset = self.cfg.pmtg_thigh_offset_max * torch.tanh(thigh_offset_logits)  # (N,4) ∈ [-MAX, +MAX]
+        thigh_offset = self.cfg.pmtg_thigh_offset_max * torch.sigmoid(thigh_offset_logits)  # (N,4) ∈ [0.0, +MAX]
 
         # Pure Trot — no gait blending. alpha is fixed at 1.0.
         # Walk oscillator is not stepped to save compute.
@@ -327,6 +333,12 @@ class RospugEnv(DirectRLEnv):
         # Read from history buffer with delay
         read_idx = (self.action_history_idx - self.env_delay_steps) % self.max_delay_steps
         delayed_target_pos = self.action_history[env_indices, read_idx]
+
+        # ── Update software LPF observation state ──
+        rel_ctrl = delayed_target_pos - to_tensor(self.robot.data.default_joint_pos)
+        new_pos = (1.0 - self.lpf_alpha) * self.obs_joint_pos + self.lpf_alpha * rel_ctrl
+        self.obs_joint_vel = (new_pos - self.obs_joint_pos) / (self.cfg.sim.dt * self.cfg.decimation)
+        self.obs_joint_pos = new_pos
 
         # Advance ring buffer index
         self.action_history_idx = (self.action_history_idx + 1) % self.max_delay_steps
@@ -440,21 +452,16 @@ class RospugEnv(DirectRLEnv):
             gravity = to_tensor(
                 self.robot.data.projected_gravity_b
             ) + 0.05 * torch.randn_like(to_tensor(self.robot.data.projected_gravity_b))
-            joint_pos = (
-                to_tensor(self.robot.data.joint_pos)
-                - to_tensor(self.robot.data.default_joint_pos)
-            ) + 0.05 * torch.randn(self.num_envs, 12, device=self.device)
-            joint_vel = to_tensor(self.robot.data.joint_vel) + 0.10 * torch.randn_like(
-                to_tensor(self.robot.data.joint_vel)
-            )
+            # Use software LPF predictions instead of true simulated physics state
+            joint_pos = self.obs_joint_pos + 0.05 * torch.randn(self.num_envs, 12, device=self.device)
+            joint_vel = self.obs_joint_vel + 0.10 * torch.randn(self.num_envs, 12, device=self.device)
         else:
             lin_vel = to_tensor(self.robot.data.root_lin_vel_b)
             ang_vel = to_tensor(self.robot.data.root_ang_vel_b)
             gravity = to_tensor(self.robot.data.projected_gravity_b)
-            joint_pos = to_tensor(self.robot.data.joint_pos) - to_tensor(
-                self.robot.data.default_joint_pos
-            )
-            joint_vel = to_tensor(self.robot.data.joint_vel)
+            # Use software LPF predictions instead of true simulated physics state
+            joint_pos = self.obs_joint_pos.clone()
+            joint_vel = self.obs_joint_vel.clone()
 
         obs = torch.cat(
             (
@@ -828,6 +835,10 @@ class RospugEnv(DirectRLEnv):
         )
         self.calf_last_pos[env_ids] = 0.0
         self.calf_last_dir[env_ids] = 0.0
+
+        # Reset software LPF state
+        self.obs_joint_pos[env_ids] = 0.0
+        self.obs_joint_vel[env_ids] = 0.0
 
         # Record base height at episode start (for Bug-1 verification).
         # All envs in env_ids have just been written with default_root_state,
