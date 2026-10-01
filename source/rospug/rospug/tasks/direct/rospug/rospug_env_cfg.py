@@ -136,7 +136,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
     max_roll_pitch = 0.418  # 12 deg (0.209 rad) - stepping-stone threshold before tightening to 10 deg
     max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 0
+    resume_start_iter: int = 7500
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.

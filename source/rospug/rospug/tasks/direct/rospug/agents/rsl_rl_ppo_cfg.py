@@ -70,16 +70,15 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     algorithm = RslRlPpoAlgorithmCfg(
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
-        # Squeezed entropy (the Tier 3 normalizer crushes the shaping gradient deep in the swamp,
-        # so we must weaken the entropy bonus to prevent the policy from favoring pure noise).
-        clip_param=0.2,
-        entropy_coef=0.002,  # Standard default for early exploration
+        # Fine-tuning: aggressively squeeze entropy to force deterministic exploitation.
+        clip_param=0.05,
+        entropy_coef=0.0001,  # Near-zero for final gait sharpening
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
-        learning_rate=3.0e-4,
+        learning_rate=1.0e-5, # Ultra-low LR to preserve existing balance
         schedule="adaptive",  # Adaptive KL: reduces LR if policy updates too large
         gamma=0.99,  # Discount: horizon ~100 steps at 30 Hz = 3.3s
         lam=0.95,  # GAE lambda: standard for locomotion tasks
-        desired_kl=0.005,  # Target KL for adaptive schedule
+        desired_kl=0.002,  # Tight KL target to prevent destructive updates
         max_grad_norm=1.0,
     )
