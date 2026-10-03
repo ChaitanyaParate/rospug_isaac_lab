@@ -26,7 +26,7 @@ Our primary contribution is characterizing this failure mode directly, proving t
 
 Reinforcement learning locomotion pipeline for the **Hiwonder ROSpug** 12-DOF quadruped robot, running in **NVIDIA Isaac Lab (Isaac Sim 6.0.1)**.
 
-This is the **Isaac Sim continuation** of the [`rospug-cpg-rl`](https://github.com/ChaitanyaParate/rospug-cpg-rl) project, which trained a CPG-RL policy in MuJoCo. Here, the same CPG architecture is ported to Isaac Lab for massively-parallel GPU training at 8,192 simultaneous environments, enabling faster iteration and a higher-quality sim-to-real transfer.
+This is the **Isaac Sim continuation** of the [`rospug-cpg-rl`](https://github.com/ChaitanyaParate/rospug-cpg-rl) project, which trained a CPG-RL policy in MuJoCo. Here, the same CPG architecture is ported to Isaac Lab for massively-parallel GPU training at 4,096 simultaneous environments, enabling faster iteration and a higher-quality sim-to-real transfer.
 
 The policy uses a **16-dim action space** (updated for dynamic posture control):
 
@@ -128,7 +128,7 @@ During training runs, several issues emerged that required departing from standa
 | **Isaac Lab Alphabetical Joint Sort Bug**     | Isaac Lab resolves the regex `[".*_(joint\|thigh\|calf)"]` by sorting all matches alphabetically: `lb_calf=0, lb_joint=1, lb_thigh=2, lf_calf=3...`. The hardcoded `JOINT_IDX` in `cpg.py` assumed a per-leg grouping, so every CPG command was routed to the wrong joint — calf signals went to thighs, front-leg signals went to back legs. | Replaced static `JOINT_IDX` lookup with dynamic `self.robot.data.joint_names.index(f"{leg}_{type}")` in `rospug_env.__init__()`. The `dynamic_joint_idx` dict is built once at startup and guaranteed to match Isaac Lab's internal ordering.                                           |
 | **Calf Formula Mismatch (Real Robot vs Sim)** | Multiple attempts to fix the leg posture (flamingo, giraffe, splits) all failed because we were using a constant-offset formula `(-cs * (C + k*theta))` that forces permanent knee bend. The real hardware software uses a rectified formula where the calf is **zero during stance** (leg straight) and only folds during swing.             | Restored hardware-validated formula: `cs * clamp(CALF_AMP * theta - calf_offset, min=0.0)`. CALF_AMP restored to `0.50`, THIGH_AMP to `0.25`, matching `visualize_gaits.py`.                                                                                                            |
 | **High-Frequency Jitter (Action Std Plateau)** | The policy stabilized but continued to exhibit 30Hz high-frequency shaking (Iter 8000), traced to the Gaussian `action_std` plateauing at 0.70 because the entropy bonus was too strong relative to the shaping penalties. | Reduced `entropy_coef` from `0.00005` to `0.00001`. This successfully squeezed `action_std` down to a hardware-safe `0.51` by Iter 10,000, eliminating the jitter entirely while retaining perfect velocity tracking. |
-| **Observation Blindness (Encoder Mismatch)**  | The RL policy was trained using perfect true joint positions from the physics engine (`self.robot.data.joint_pos`), but the hardware PWM servos lack physical encoders, forcing the physical robot to use a blind mathematical Low-Pass Filter (LPF) for its state estimation. | Added a matching software LPF directly into `rospug_env.py` that processes the `delayed_target_pos`. Replaced the true physics observations with these LPF predictions, ensuring the policy trains exactly against the "blind" predictions it will experience in reality. |
+| **Observation Blindness (Encoder Mismatch)**  | The RL policy was trained using perfect true joint positions from the physics engine (`self.robot.data.joint_pos`), but the hardware PWM servos lack physical encoders, forcing the physical robot to use a mathematical Software Actuator Model (an Exponential Moving Average derived from a continuous first-order $H(s)$ transfer function) for its state estimation. | Added a matching EMA Software Actuator Model directly into `rospug_env.py` that processes the `delayed_target_pos`. Replaced the true physics observations with these EMA predictions, ensuring the policy trains exactly against the "blind" predictions it will experience in reality. |
 | **VE Collector OOM Crash**                    | Collecting 1M+ step datasets for Visual Estimation (VE) crashed laptops (OOM killer) because `X_train.npy` pre-allocated >10GB of RAM using `np.zeros`. | Replaced in-memory allocations in `collect_ve_data_isaac.py` with `np.lib.format.open_memmap`, writing chunks directly to disk and bypassing RAM entirely. |
 
 ---
@@ -136,7 +136,7 @@ During training runs, several issues emerged that required departing from standa
 ## Architecture
 
 ```
-Observation o_t (52D) ──► MLP π_θ [256 → 128 → 64] ──► Latent action a_t (8D)
+Observation o_t (60D) ──► MLP π_θ [256 → 128 → 64] ──► Latent action a_t (16D)
                                                                │
                            ┌───────────────────────────────────┘
                            ▼
@@ -172,11 +172,11 @@ where $r_i = \sqrt{x_i^2 + y_i^2}$ is the oscillator amplitude, $\mu$ is the tar
 
 The **joint position target** is computed from the CPG phase $\theta_i = \text{atan2}(y_i, x_i)$:
 
-$$q^{\ast}_{\text{thigh},i} = \sigma_i^t \cdot (A^t_i \sin(\theta_i) + \Delta_{\text{thigh}})$$
-$$q^{\ast}_{\text{hip},i} = \sigma_i^h \cdot \Delta_{\text{hip},i} \cdot \theta_{\text{hip},i}$$
-$$q^{\ast}_{\text{calf},i} = \sigma_i^c \cdot \max\bigl(0,\ A^c \cdot \theta_i - c_{\text{offset}}\bigr)$$
+$$q^{\ast}_{\text{thigh},i} = \sigma_i^t \cdot (A^t_i \sin(\theta_i) + \Delta_{\text{thigh},i})$$
+$$q^{\ast}_{\text{hip},i} = \sigma_i^h \cdot A^h_i \cdot \theta_{\text{hip},i} + \text{roll}_{\text{comp}}$$
+$$q^{\ast}_{\text{calf},i} = \sigma_i^c \cdot \max\bigl(-L_{\text{stance}},\ A^c_i \cdot \theta_i - c_{\text{offset}}\bigr)$$
 
-where $\sigma_i^{t,h,c} \in \{-1, +1\}$ are per-leg sign conventions from `visualize_gaits.py` (Thigh/Hip: `{lf:-1, lb:-1, rf:+1, rb:+1}`, Calf: `{lf:-1, lb:-1, rf:-1, rb:-1}`), $A^t_i = 0.125 + \delta_{\text{thigh},i} \cdot 0.25$ is the policy-modulated thigh amplitude, $A^c = 0.36$ rad is the calf fold amplitude, and $c_{\text{offset}} = A^c \cdot \sin(\pi (d_f - 0.5))$ shifts the zero-crossing to achieve duty factor $d_f \in [0.4, 0.75]$ (depending on gait and velocity).
+where $\sigma_i^{t,h,c} \in \{-1, +1\}$ are per-leg sign conventions from `visualize_gaits.py` (Thigh/Hip: `{lf:-1, lb:-1, rf:+1, rb:+1}`, Calf: `{lf:-1, lb:-1, rf:+1, rb:+1}`). The 16-dim PMTG action space outputs $A^t_i$ (thigh amplitude), $A^h_i$ (hip signed amplitude), $A^c_i$ (calf amplitude), and $\Delta_{\text{thigh},i}$ (dynamic thigh offset). The calf formula uses $c_{\text{offset}} = A^c_i \cdot \sin(\pi (d_f - 0.5))$ and a stance limit $L_{\text{stance}} = \min(A^c_i, A^c_{\max}) \cdot \sin(\pi (d_f - 0.5))$ to achieve dynamic duty factor $d_f$ (derived from commanded velocity).
 
 > **Key insight:** The calf is a **rectified** oscillator — it is zero (leg straight) during stance and only folds during swing. This matches the real robot's hardware behaviour and joint geometry.
 
@@ -220,9 +220,9 @@ where $\beta_t = a_{\text{limit}} \cdot f(t)$ is a monotonically increasing **Go
 
 $$\beta_t = \beta_{\min} + (\beta_{\max} - \beta_{\min}) \cdot e^{-e^{-k(t/T - t_0)}}$$
 
-with parameters $\beta_{\min} = 0.1$, $\beta_{\max} = 1.0$, **$k = 45.0$, $t_0 = 0.034$**, $T = 10800$ iterations.
+with parameters $\beta_{\min} = 0.1$, $\beta_{\max} = 1.0$, **$k = 67.5$, $t_0 = 0.022$**, $T = 10800$ iterations.
 
-> ⚠️ _README previously listed $k=4, t_0=0.25$. The actual values in `rospug_env.py` are $k=45.0, t_0=0.034$, giving a much faster schedule: 34% authority by iter 300, 60% by iter 500, fully expanded (β≈1.0) by iter ~3000._
+> ⚠️ _README previously listed $k=45.0, t_0=0.034$. The current active values in `rospug_env.py` are $k=67.5, t_0=0.022$, giving a significantly faster schedule: 60% authority by iter 300, fully expanded (β≈1.0) by iter ~1500._
 
 **Properties proven in the paper:**
 
@@ -240,7 +240,7 @@ As $\beta_t \to \beta_{\max}$, the transformation recovers standard PPO. For $|a
 | Feature        | MuJoCo (rospug-cpg-rl)      | Isaac Lab (this repo)                                         |
 | -------------- | --------------------------- | ------------------------------------------------------------- |
 | Simulator      | MuJoCo / MJX                | NVIDIA Isaac Sim (PhysX 5)                                    |
-| Parallel envs  | 64 (MJX on Kaggle T4)       | **8,192** (RTX 3060)                                          |
+| Parallel envs  | 64 (MJX on Kaggle T4)       | **4,096** (RTX 3060)                                          |
 | Steps/sec      | ~200k                       | **~65,000**                                                   |
 | Training time  | ~3 hours / 10M steps        | **~50 min / 196M steps**                                      |
 | Policy format  | `.zip` (Stable-Baselines3)  | `.pt` (RSL-RL / PyTorch)                                      |
@@ -259,6 +259,22 @@ As $\beta_t \to \beta_{\max}$, the transformation recovers standard PPO. For $|a
 | **Onboard compute** | Jetson Nano, Ubuntu 18.04, ROS Melodic                                                                                                       |
 | **USD asset**       | `/home/chaitanya/robots/pug_v5.usd`                                                                                                          |
 | **Training GPU**    | NVIDIA RTX 3060 (12 GB VRAM)                                                                                                                 |
+
+---
+
+## Sim-to-Real Gap Table
+
+The following table documents **known discrepancies** between the Isaac Lab training environment and the `pug_rl_node.py` hardware deployment. These gaps are not bugs — they represent intentional safety adaptations or legacy drift. They are catalogued here to guide future sim-alignment work.
+
+| # | Gap | Training (Isaac Lab) | Deployment (`pug_rl_node.py`) | Impact / Rationale |
+|---|-----|----------------------|-------------------------------|--------------------|
+| ~~G1~~ | ~~**Control Rate**~~ | ~~**30 Hz** (`decimation=4`, `dt=1/120`)~~ | ~~**20 Hz** (`ctrl_hz` ROS param default)~~ | ✅ **Aligned (20 Hz)**. Both simulation (`decimation=6`) and hardware launch files now natively run the policy at 20 Hz. |
+| ~~G2~~ | ~~**Trot Duty Factor**~~ | ~~`clamp(0.70 − 0.10·\|vx\|, 0.65, 0.70)`~~ | ~~`clamp(0.65 − 0.10·\|vx\|, 0.60, 0.65)`~~ | ✅ **Aligned**. Hardware deployment now perfectly mirrors the `0.70 − 0.10·|vx|` training formula. |
+| ~~G3~~ | ~~**GPO Transform at Eval**~~ | ~~`β·tanh(a/β)` at β=1 → `tanh(a)`~~ | ~~`np.clip(action, -1.0, 1.0)`~~ | ✅ **Aligned**. Replaced manual clip bounds in hardware with proper `np.tanh(action)`. |
+| ~~G4~~ | ~~**Roll Stabilization Gain**~~ | ~~`K_ROLL = 0.8` — hips apply `±0.8·roll`~~ | ~~`K_ROLL = 0.15` — hips apply `±0.15·roll`, clipped to `±0.15 rad`~~ | ✅ **Aligned**. Hardware now unleashes full `K_ROLL = 0.8` (clipped to ±0.8 rad) to match policy expectations. |
+| ~~G5~~ | ~~**Command Delay DR**~~ | ~~40.0–55.5 ms randomized in sim~~ | ~~Measured 20.1 ms mean, p5–p95 = 16.9–23.2 ms~~ | ✅ **Aligned**. Training now correctly randomizes over the empirical `16.9–23.2 ms` hardware range since the 20Hz loop step handles the rest. |
+
+> ✅ **Sim-to-Real Alignment Complete:** The critical policy mismatch gaps between Isaac Lab training and physical ROS deployment have been successfully synchronized across both repositories.
 
 ---
 
@@ -381,14 +397,14 @@ where each term $r_k$ is defined as:
 
 | Term               | Weight $w_k$ | Formula $r_k$                                                                      | Purpose                                                                  |
 | ------------------ | ------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `lin_vel_xy`       | $+5.0$       | $\exp\!\left(-\frac{\|v^{\text{lin}}_{xy} - v^{\text{cmd}}_{xy}\|^2}{0.25}\right)$ | Track commanded XY velocity                                              |
+| `lin_vel_xy`       | $+6.0$       | $\exp\!\left(-\frac{\|v^{\text{lin}}_{xy} - v^{\text{cmd}}_{xy}\|^2}{0.05}\right)$ | Track commanded XY velocity                                              |
 | `ang_vel_z`        | $+1.5$       | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{0.25}\right)$            | Track commanded yaw rate (increased 3x to stop drift)                    |
 | `base_height`      | $+1.0$       | $\tanh\left(\frac{v_x}{0.1}\right) \cdot \exp\!\left(-\frac{(h - 0.15)^2}{0.004}\right)$ | Maintain standing height (gated by velocity to kill static exploit)      |
 | `alive`            | $+0.1$       | $1$ (per timestep survived)                                                        | Encourage episode length                                                 |
 | `foot_height`      | $+0.5$       | $\sum \tanh(v^{\text{calf}}_{xy}/0.05) \cdot (1 - \exp(-p_{z,\text{rel}}/0.03))$ | Exponential reward for lifting foot                                      |
 | `foot_clearance`   | $+0.5$       | $\tanh\left(\frac{v_x}{0.1}\right) \sum \dot{p}_{xy} \max(p_{z,\text{rel}} - 0.025, 0)$ | Geometric foot clearance (gated by velocity to kill CPG exploit)         |
 | `foot_drag`        | $-2.5$       | $\|v^{\text{calf}}_{xy} + 0.05\| \cdot \max(h^{\text{target}} - p_{z,\text{rel}}, 0)$ | Penalize foot moving (or pivoting) while still on ground                 |
-| `base_orientation` | $-0.8$       | $\|g_{b,xy}\|^2$                                                                   | Penalize pitch/roll tilt (reduced from -4.0 to leave tier margin)        |
+| `base_orientation` | $-4.0$       | $\|g_{b,xy}\|^2$                                                                   | Penalize pitch/roll tilt (reduced from -4.0 to leave tier margin)        |
 | `action_rate`      | $-0.015$     | $\|a_t - a_{t-1}\|^2$                                                              | Smooth actions between timesteps (only applied to non-hip dims)          |
 | `joint_deviation`  | $-0.04$      | $\|q - q_0\|^2$                                                                    | Stay near nominal configuration                                          |
 | `joint_pos_err`    | $-0.10$      | $\|q_{cmd} - q\|^2$                                                                | Penalize commanded vs actual position tracking error                     |
@@ -396,7 +412,7 @@ where each term $r_k$ is defined as:
 | `action_diag_asym` | $-0.08$      | $\sum |a_{\text{diag}} - a_{\text{diag}}|$                                         | Penalize diagonal asymmetric actions                                     |
 | `swing_overtime`   | $-0.15$      | $\max(\text{consecutive\_steps\_airborne} - 12, 0) \cdot z_{foot}$                 | Penalize permanent foot elevation (continuous to teach foot-lowering)    |
 | `torque`           | $-0.0005$    | $\sum_j \tau_j^2$                                                                  | Penalize total joint effort                                              |
-| `yaw_drift`        | $-2.0$       | $\omega_z^2$ (only when commanded to go straight)                                  | Quadratic penalty to crush spin-in-place exploit                         |
+| `yaw_drift`        | $-4.5$       | $\omega_z^2$ (only when commanded to go straight)                                  | Quadratic penalty to crush spin-in-place exploit                         |
 | `hip_indiv`        | $-0.50$      | $\|a_{\text{hip}}\|^2$                                                              | Hip action L2 penalty (exception: 5x stronger than thigh)                |
 | `knee_collision`   | $-20.0$      | $\mathbb{1}[\exists i : z^{\text{knee}}_i < h^{\text{knee}}_{target}]$                  | Hard wall: prevent knees from scraping ground (fires below 3 cm)         |
 | `terminated`       | $-200.0$     | $\mathbb{1}[\text{fall}]$                                                          | Large penalty on fall — makes avoiding collapse the top priority         |
@@ -404,15 +420,15 @@ where each term $r_k$ is defined as:
 > ⚠️ **Tier 3 Normalizer:** All continuous Tier 3 regularization terms (`action_rate`, `torque`, `base_orientation`, `joint_deviation`, `joint_pos_err`, `foot_drag`, `swing_overtime`, `action_diag_asym`) are summed and passed through a rational soft-clip: `f(x) = x / (1 - x)`. This asymptotically bounds the maximum total penalty to `-1.0` (20% of task budget) per step without destroying the gradient, ensuring the policy isn't trapped in a compounding penalty zone (the "Stumble Swamp") while still maintaining a learning signal to improve.
 
 **Termination conditions:** Episode terminates if **any** of:
-1. $\|g_{b,xy}\| > \sin(30°) \approx 0.499$ (roll or pitch exceeds **30°** — `max_roll_pitch=0.523 rad`)
+1. $\|g_{b,xy}\| > \sin(24°) \approx 0.407$ (roll or pitch exceeds **24°** — `max_roll_pitch=0.418 rad`)
 2. Base height drops below **7 cm** (collapse detection)
 3. $|\omega_z| > 1.5$ rad/s (spinning out of control — prevents spin-exploit)
 4. Any knee height drops below **2 cm** (knee-ground contact)
 5. Episode exceeds **600 steps** (20 seconds at 30 Hz timeout)
 
-> ⚠️ _Previously documented as 20°. The actual value in `rospug_env_cfg.py` is `max_roll_pitch = 0.523 rad` = **30°**. The spinning condition (1.5 rad/s) was also missing from this table._
+> ⚠️ _Previously documented as 30°. The actual value in `rospug_env_cfg.py` is `max_roll_pitch = 0.418 rad` = **~24°**._
 
-**PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Key hyperparameters (fresh training): `clip_param=0.2`, `entropy_coef=0.015`, `desired_kl=0.01`, `gamma=0.99`, `lam=0.95`, `lr=3e-4`. ⚠️ *Current active config uses fine-tuning values (`clip=0.1`, `entropy=0.002`, `lr=5e-5`).* **24 steps per env** (98,304 transitions/iter), 5 epochs, 4 mini-batches. The 24-step horizon (0.8s) balances advantage estimation while keeping iteration times fast [cf. 3].
+**PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Key hyperparameters (fresh training): `clip_param=0.2`, `entropy_coef=0.015`, `desired_kl=0.01`, `gamma=0.99`, `lam=0.95`, `lr=3e-4`. ⚠️ *Current active config uses fine-tuning values (`clip=0.05`, `entropy=0.0001`, `lr=1e-5`, `desired_kl=0.002`).* **24 steps per env** (98,304 transitions/iter), 5 epochs, 4 mini-batches. The 24-step horizon (0.8s) balances advantage estimation while keeping iteration times fast [cf. 3].
 
 ---
 
@@ -936,7 +952,7 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 
 ## Known Issues / TODOs
 
-- ~~**Dead Action Dimensions**: The environment configures `action_space = 16`, but the PMTG logic only consumes the first 12 dimensions (`actions[:, 0:12]`). The neural network outputs the last 4 dimensions, which are completely ignored by the environment but still contribute to `action_rate` and `action_l2` penalties in the reward function. This forces the policy to learn to output `0.0` for those dimensions to avoid penalties, wasting compute.~~ **Fixed**: Changed `action_space = 12` in `rospug_env_cfg.py`.
+- ~~**Dead Action Dimensions**: The environment configures `action_space = 16`, but the PMTG logic only consumes the first 12 dimensions (`actions[:, 0:12]`). The neural network outputs the last 4 dimensions, which are completely ignored by the environment but still contribute to `action_rate` and `action_l2` penalties in the reward function. This forces the policy to learn to output `0.0` for those dimensions to avoid penalties, wasting compute.~~ **Fixed**: The active PMTG config correctly utilizes the full 16-action state space.
 - ~~**Adjust PMTG Output Bounds**: Plan to experiment with modifying the absolute PMTG bounds in `rospug_env_cfg.py` (e.g. `pmtg_thigh_amp_min/max`, `pmtg_calf_amp_max_front`, etc.). **Warning**: Changing these bounds breaks compatibility with existing ONNX exports like `model_4000.pt`. **Fix**: Must perform a completely fresh training run from `resume_start_iter = 0` after adjusting any of these bounds.~~ **Fixed**: Tested in Run 45, reverted to `0.06` for Run 46 to isolate tracking penalty effects.
 - ~~**Sim-to-Real Bug Fix: PMTG Zero-Span Exploitation**: Detected policy exploitation in sim where leg amplitude collapsed to 0.001 for entire steps to maximize "minimal tracking error" reward while violating actuator bandwidth. Fixed by **(1)** adding `rew_scale_joint_pos_err` penalty (Phase 1) to force tracking, **(2)** advancing to DR Stage 2 (Phase 2) to add mass/push variance to break exploitation, and **(3)** further tightening `pmtg_thigh_amp_max` from 0.90 to 0.80 to force higher swing amplitude (Run 47).~~ **Fixed**
 
