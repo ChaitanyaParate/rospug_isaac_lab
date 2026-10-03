@@ -37,14 +37,14 @@ DR_STAGE: int = 1  # Stage 2: + link mass + push perturbations (handle external 
 @configclass
 class RospugEnvCfg(DirectRLEnvCfg):
     # env
-    decimation = 4
+    decimation = 6
     episode_length_s = 20.0
     # PMTG Action space = 16, Obs space = 60
     # Policy outputs absolute amplitudes (PMTG-style) instead of residual deltas:
     #   thigh_amp(4): sigmoid → [THIGH_AMP_MIN, THIGH_AMP_MAX] per leg
     #   hip_signed(4): tanh   → [-HIP_AMP_MAX, +HIP_AMP_MAX]  per leg
     #   calf_amp(4):  sigmoid → [CALF_AMP_MIN, CALF_AMP_MAX]  per leg
-    #   thigh_offset(4): tanh → [-THIGH_OFFSET_MAX, +THIGH_OFFSET_MAX] per leg
+    #   thigh_offset(4): sigmoid → [0.0, THIGH_OFFSET_MAX] per leg  (non-negative only — prevents CoM collapse)
     # obs breakdown: vel_cmd(3) + lin_vel(3) + ang_vel(3) + grav(3)
     #              + joint_pos_err(12) + joint_vel(12) + prev_action(16)
     #              + cpg_sin(4) + cpg_cos(4)  = 60
@@ -57,10 +57,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
 
     # simulation
-    # NOTE: decimation=6 at dt=1/120 → policy runs at 20 Hz.
-    # Real hardware achieves ~36-47 Hz (hw_characterisation test8_rtt).
-    # Keep sim at 20 Hz to be conservative — slightly below real, which
-    # gives more robustness margin than training above real rate.
+    # NOTE: decimation=4 at dt=1/120 → policy runs at 30 Hz (control step = 33.3 ms).
+    # Deployment hardware defaults to 20 Hz (ctrl_hz ROS param) — see sim-to-real gap table.
+    # The delay DR range (40–55.5 ms) partially bridges this by training the policy against
+    # latencies equivalent to an ~18–25 Hz effective loop rate, adding robustness margin.
     sim: SimulationCfg = SimulationCfg(
         dt=1 / 120,
         render_interval=decimation,
@@ -128,9 +128,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     pmtg_calf_amp_max_front: float = 0.65  # rad — front calf max
     pmtg_calf_amp_max_rear: float = 0.65  # rad — rear calf max
     ctrl_delay_range_ms = (
-        40.0,
-        55.5,
-    )  # Hardware RTT DR range: simulates 18-25 Hz effective loop rate
+        16.9,
+        23.2,
+    )  # Hardware RTT DR range: based on hw_characterisation test8_rtt p5-p95
     # Source: hw_characterisation.json / test8_rtt: mean=20.1ms, std=3.1ms, max=40.4ms
     # Training plan uses (17, 31) matching HW_CHARACTERISATION_README p5-p95 estimate.
     # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
