@@ -59,11 +59,12 @@ class RospugEnv(DirectRLEnv):
         self.swing_steps = torch.zeros(self.num_envs, 4, device=self.device)
 
         # Hardware control delay randomization buffer
-        self.dt_ms = self.cfg.sim.dt * 1000.0
-        self.max_delay_steps = int(math.ceil(self.cfg.ctrl_delay_range_ms[1] / self.dt_ms))
-        if self.max_delay_steps < 1:
-            self.max_delay_steps = 1
-        self.action_history = torch.zeros(self.num_envs, self.max_delay_steps, 12, device=self.device)
+        # IMPORTANT: the ring buffer advances once per CONTROL step, so delay_steps must be
+        # measured in control-step units (not physics substep units).
+        # control_dt_ms = sim.dt * decimation * 1000 = (1/120) * 6 * 1000 = 50 ms at 20 Hz.
+        self.ctrl_dt_ms = self.cfg.sim.dt * self.cfg.decimation * 1000.0
+        self.max_delay_steps = max(1, int(math.ceil(self.cfg.ctrl_delay_range_ms[1] / self.ctrl_dt_ms)))
+        self.action_history = torch.zeros(self.num_envs, self.max_delay_steps + 1, 12, device=self.device)
         self.action_history_idx = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.env_delay_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
 
@@ -147,7 +148,10 @@ class RospugEnv(DirectRLEnv):
         self.actions = actions.clone()
 
     def _apply_action(self) -> None:
-        dt = self.cfg.sim.dt
+        dt = self.cfg.sim.dt * self.cfg.decimation  # Full control-step dt (e.g. 1/120 × 6 = 1/20 s at 20 Hz)
+        # CRITICAL: _apply_action() is called ONCE per control step (after decimation physics sub-steps).
+        # The CPG must advance by the full control-step duration, not just one physics sub-step.
+        # Bug: using sim.dt alone = 1/120 s caused the CPG to run at 120 Hz (6× too fast at decimation=6).
 
         # ── GPO: Growing Policy Optimization action transformation ───────────
         # Reference: "GPO: Growing Policy Optimization for Legged Robot"
@@ -330,8 +334,9 @@ class RospugEnv(DirectRLEnv):
         env_indices = torch.arange(self.num_envs, device=self.device)
         self.action_history[env_indices, self.action_history_idx] = target_pos
 
-        # Read from history buffer with delay
-        read_idx = (self.action_history_idx - self.env_delay_steps) % self.max_delay_steps
+        # Read from history buffer with delay (modulo = allocated capacity = max_delay_steps + 1)
+        buf_cap = self.max_delay_steps + 1
+        read_idx = (self.action_history_idx - self.env_delay_steps) % buf_cap
         delayed_target_pos = self.action_history[env_indices, read_idx]
 
         # ── Update software LPF observation state ──
@@ -340,8 +345,8 @@ class RospugEnv(DirectRLEnv):
         self.obs_joint_vel = (new_pos - self.obs_joint_pos) / (self.cfg.sim.dt * self.cfg.decimation)
         self.obs_joint_pos = new_pos
 
-        # Advance ring buffer index
-        self.action_history_idx = (self.action_history_idx + 1) % self.max_delay_steps
+        # Advance ring buffer index (modulo = allocated capacity = max_delay_steps + 1)
+        self.action_history_idx = (self.action_history_idx + 1) % (self.max_delay_steps + 1)
 
         self.robot.set_joint_position_target(delayed_target_pos)
 
@@ -366,7 +371,7 @@ class RospugEnv(DirectRLEnv):
             # → guaranteed collapse.
             # Synced with pug_rl_node.py (v52: 0.65 - 0.70 for trot, less air time).
             # Higher duty factor = longer stance, shorter swing → more stable ground contact.
-            dynamic_duty_factor = torch.clamp(0.70 - 0.10 * v, 0.65, 0.70)
+            dynamic_duty_factor = torch.clamp(0.65 - 0.10 * v, 0.60, 0.65)
             # NOTE: back_calf_amp_mult REMOVED — PMTG calf_amp[:,i] carries per-leg
             # amplitude directly; the 2.0625× rear multiplier is no longer needed.
         else:
@@ -565,7 +570,7 @@ class RospugEnv(DirectRLEnv):
         knee_height = thigh_pos_w[:, :, 2]  # (N,4) physical knee Z heights
 
         # ── Play.py diagnostic: print per-leg foot heights ───────────────────
-        if self.num_envs < 100 and self.common_step_counter % 30 == 0:
+        if self.num_envs < 100 and self.common_step_counter % 11 == 0:
             # calf_body_indices order: find_bodies returns alphabetical
             # → [lb_calf, lf_calf, rb_calf, rf_calf] (index 0,1,2,3)
             body_names = [self.robot.data.body_names[i] for i in self.calf_body_indices]
@@ -680,6 +685,20 @@ class RospugEnv(DirectRLEnv):
             # GPO Gompertz schedule (M5) — tracks policy action authority over training
             "gpo/beta_t":          self._beta_t,
         }
+
+        # Compute diagnostic metrics for moving feet
+        max_rel_h = relative_foot_height.max().item()
+        moving_mask = calf_xy_speed > 0.10
+        if moving_mask.any():
+            mean_clearance = relative_foot_height[moving_mask].mean().item()
+            frac_above_target = (relative_foot_height[moving_mask] > self.cfg.foot_clearance_target).float().mean().item()
+        else:
+            mean_clearance = 0.0
+            frac_above_target = 0.0
+            
+        self.extras["log"]["metrics/max_foot_height"] = max_rel_h
+        self.extras["log"]["metrics/moving_foot_clearance"] = mean_clearance
+        self.extras["log"]["metrics/frac_feet_above_target"] = frac_above_target
 
         return total_reward
 
@@ -818,9 +837,9 @@ class RospugEnv(DirectRLEnv):
         self.previous_actions[env_ids] = 0.0
         self.swing_steps[env_ids] = 0.0
 
-        # Sample delay steps for the reset environments
-        min_steps = int(math.floor(self.cfg.ctrl_delay_range_ms[0] / self.dt_ms))
-        max_steps = int(math.ceil(self.cfg.ctrl_delay_range_ms[1] / self.dt_ms))
+        # Sample delay steps for the reset environments (in CONTROL-step units)
+        min_steps = int(math.floor(self.cfg.ctrl_delay_range_ms[0] / self.ctrl_dt_ms))
+        max_steps = int(math.ceil(self.cfg.ctrl_delay_range_ms[1] / self.ctrl_dt_ms))
         self.env_delay_steps[env_ids] = torch.randint(min_steps, max_steps + 1, (len(env_ids),), device=self.device)
 
         # Reset action history buffer with default pose
@@ -996,33 +1015,25 @@ def compute_rewards(
     # Calf-specific torque penalty — L2 on UNSATURATED PD demand: kp*(target-pos)
     # rew_calf_torque deleted
 
-    # ── Foot clearance reward ─────────────────────────────────────────────────
-    # Encourages the policy to lift feet during swing without a contact sensor.
-    rew_foot_clearance_raw = rew_scale_foot_clearance * torch.sum(
-        calf_xy_speed * torch.clamp(foot_height - foot_clearance_target, min=0.0), dim=1
-    )
-    rew_foot_clearance = rew_foot_clearance_raw * vel_gate
-
-    # ── Foot height exponential reward ───────────────────────────────────────
-    # Root cause fix for back-leg drag: the linear drag penalty is too small (~0.5% of vel reward).
-    # This exponential reward makes foot lifting genuinely valuable (~60% of vel reward at peak).
-    # Formula: scale * sum( swing_weight * (1 - exp(-foot_height / sigma)) )
-    # swing_weight = tanh(calf_xy_speed / 0.05) — soft gate, fires proportionally to swing speed
-    # sigma = 0.03m (3cm) — reaches 63% of max reward at 3cm clearance, saturates above 8cm
-    sigma = 0.03
-    swing_weight = torch.tanh(calf_xy_speed / 0.05)  
+    # ── Foot clearance & drag (Normalized zero-sum formulation) ───────────────
+    # ≈0 for a planted foot; ≈1 once it moves appreciably.
+    swing_gate = torch.tanh(calf_xy_speed / 0.10)
+    
+    # 0 = ground-level, 1 = target clearance or above.
+    clearance_fraction = torch.clamp(foot_height / foot_clearance_target, 0.0, 1.0)
+    
+    # Reward a moving foot that achieves clearance; no incentive above target.
     rew_foot_height = rew_scale_foot_height * torch.sum(
-        swing_weight * (1.0 - torch.exp(-torch.clamp(foot_height, min=0.0) / sigma)),
-        dim=1,
+        swing_gate * clearance_fraction, dim=1
     )
-
-    # Penalizes feet that are (a) near the ground AND (b) moving slowly — catches the
-    # back-leg planted-and-pivoting failure mode that the moving-foot-only version missed.
-    foot_too_low = torch.clamp(foot_clearance_target - foot_height, min=0.0)
-    # Use (spd + 0.05) so the penalty also fires on stationary dragging feet, not just fast ones.
+    
+    # Directly penalize horizontal movement near the ground.
     rew_foot_drag = rew_scale_foot_drag * torch.sum(
-        (calf_xy_speed + 0.05) * foot_too_low, dim=1
+        swing_gate * (1.0 - clearance_fraction), dim=1
     )
+    
+    # Disable old clearance term to prevent mixing unnormalized signals
+    rew_foot_clearance = torch.zeros_like(rew_foot_height)
 
     # ── Knee Collision Penalty ────────────────────────────────────────────────
     # Massive penalty if the knee drops below target (e.g. 5cm), preventing "resting on knees"
@@ -1080,16 +1091,17 @@ def compute_rewards(
     )
 
     tier3_sum = (
-        rew_action_rate
-        + rew_torque
+        rew_torque
         + rew_base_orientation
         + rew_joint_deviation
         + rew_joint_pos_err
-        + rew_foot_drag
         + rew_swing_overtime
-        + rew_action_diag_asym
+        # NOTE: rew_action_rate, rew_action_diag_asym, and rew_foot_drag are NOT in tier3.
+        # They are behavioral shaping signals that need an uncapped gradient.
+        # When tier3_sum reaches -21, soft-clip gradient = 0.002 — the policy
+        # is blind to worsening chattering. Apply both directly in total_reward.
     )
-    # Rational soft-clip to bound penalties to -1.0 asymptotically without destroying the gradient.
+    # Rational soft-clip to bound catastrophic penalties to -1.0 asymptotically.
     # f(x) = x / (1 - x) for x <= 0.
     tier3_clamped = tier3_sum / (1.0 - tier3_sum)
     
@@ -1101,11 +1113,14 @@ def compute_rewards(
         + rew_base_height
         + rew_foot_clearance
         + rew_foot_height
+        + rew_foot_drag          # direct, uncapped — anti-slide
         + rew_knee_collision
         + rew_yaw_drift
         + rew_hip_indiv
         + rew_hip_lateral_asym
         + rew_action_l2
+        + rew_action_rate        # direct, uncapped — must be visible to policy
+        + rew_action_diag_asym   # direct, uncapped — must be visible to policy
         + tier3_clamped
     )
     return _RewardTerms(

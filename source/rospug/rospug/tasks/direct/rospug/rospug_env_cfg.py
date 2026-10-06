@@ -57,10 +57,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
 
     # simulation
-    # NOTE: decimation=4 at dt=1/120 → policy runs at 30 Hz (control step = 33.3 ms).
-    # Deployment hardware defaults to 20 Hz (ctrl_hz ROS param) — see sim-to-real gap table.
-    # The delay DR range (40–55.5 ms) partially bridges this by training the policy against
-    # latencies equivalent to an ~18–25 Hz effective loop rate, adding robustness margin.
+    # NOTE: decimation=6 at dt=1/120 → policy runs at 20 Hz (control step = 50 ms).
+    # Matches hardware deployment default (ctrl_hz=20 in pug_rl_hw.launch).
+    # The delay DR range (16.9–23.2 ms) is calibrated directly to measured hardware RTT.
     sim: SimulationCfg = SimulationCfg(
         dt=1 / 120,
         render_interval=decimation,
@@ -125,18 +124,21 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
     pmtg_hip_amp_max: float = 0.20  # rad — max lateral hip (unchanged from delta scale)
     pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
-    pmtg_calf_amp_max_front: float = 0.65  # rad — front calf max
-    pmtg_calf_amp_max_rear: float = 0.65  # rad — rear calf max
+    pmtg_calf_amp_max_front: float = 1.20  # rad — increased to reach physical joint limits
+    pmtg_calf_amp_max_rear: float = 1.20  # rad — increased to reach physical joint limits
     ctrl_delay_range_ms = (
-        16.9,
-        23.2,
-    )  # Hardware RTT DR range: based on hw_characterisation test8_rtt p5-p95
-    # Source: hw_characterisation.json / test8_rtt: mean=20.1ms, std=3.1ms, max=40.4ms
-    # Training plan uses (17, 31) matching HW_CHARACTERISATION_README p5-p95 estimate.
-    # Max spike (40.4 ms) is included via max_delay_steps buffer but not trained against.
+        25.0,
+        50.0,
+    )  # Hardware RTT DR range: p5 (25ms) to measured max spike (40.4ms) + margin.
+    # Source: hw_characterisation.json test8_rtt: mean=20.1ms, std=3.1ms, max=40.4ms.
+    # IMPORTANT: Keep the upper bound at 50ms (= 1 full 20Hz control step), NOT tightened
+    # to the p95 (23.2ms). The wider range forces the policy to pre-commit to foot lifts
+    # and use proactive, higher-amplitude motions to hedge against delayed observations.
+    # When narrowed to (16.9, 23.2ms), the policy degrades to reactive flat shuffling
+    # because near-perfect observations make minimal-amplitude corrections sufficient.
     max_roll_pitch = 0.418  # 12 deg (0.209 rad) - stepping-stone threshold before tightening to 10 deg
     max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 7500
+    resume_start_iter: int = 0
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -159,11 +161,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # while leaving headroom for legitimate heading corrections).
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
-        -0.20  # v74 fix: 4x increase from -0.05.
-        # v74 hardware data: RB thigh_offset (dim15) pinned at raw=-0.936 for 84% of steps;
-        # LF thigh_amp (dim0) at raw=-0.761. At -0.05, RB offset costs -0.05*(0.936^2)=-0.044/step -- trivial.
-        # At -0.20, cost = -0.20*(0.936^2) = -0.175/step per saturated dim -- comparable to orientation penalty.
-        # This makes the backward-bias exploit clearly unprofitable without blocking legitimate offsets.
+        -0.10  # Fresh training value. The -0.20 (v74) is for fine-tuning only — at that scale during
+        # early training (iter <1000), the policy freezes all thigh actions near zero to avoid
+        # penalties, killing locomotion and causing guaranteed falls. Restore to -0.20 at iter ~3000+
+        # once a stable gait is established.
         # NOTE: rew_action_l2 covers actions[:,0:4] (thigh_amp) + actions[:,12:16] (thigh_offset) only.
     )
     rew_scale_hip_lateral_asym = (
@@ -176,12 +177,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # asymmetry persists in hardware runs after this retrain.
     )
     rew_scale_action_diag_asym = (
-        -0.25  # v74 fix: 3x increase from -0.08.
-        # v74 hardware data: offset_diag_diff = |LF_off - RB_off| + |LB_off - RF_off|
-        #   = |(-0.065) - (-0.252)| + |(-0.219) - (+0.065)| ~= 0.187 + 0.284 = 0.47
-        # At -0.08: penalty = -0.08 * 0.47 = -0.038/step -- negligible.
-        # At -0.25: penalty = -0.25 * 0.47 = -0.118/step -- meaningful deterrent.
-        # Also deters front-rear polarization (all rear legs backward, all front forward).
+        -0.10  # Reduced from -0.25. At iter 1504 it was the single largest penalty (-4.47/step,
+        # raw signal ~17.9). This overconstrained the policy: the penalty was so large it
+        # prevented legitimate asymmetric balance corrections, forcing rapid symmetric
+        # oscillations (chattering) instead. At -0.10 it still deters gross polarisation
+        # but allows the policy to use asymmetric actions for active stabilisation.
     )
     rew_scale_hip_indiv = (
         -3.0  # Tripled from -1.0 to crush the LF/RB hip asymmetry exploit seen in v69.
@@ -190,10 +190,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # At full saturation (0.9 rad): -3.0*(0.9^2) = -2.43/step — makes pinning very expensive.
     )
     rew_scale_action_rate = (
-        -0.015
-    )  # Tuned: ~5% of velocity reward budget (was -0.5, too mild; -1.5 would overwhelm)
-    # Source: proportional analysis — at ΔACTION~0.5, 9 dims: scale×9×0.25≈0.35 pts/step vs vel~5 pts/step.
-    # Balances chattering suppression without dominating the velocity signal.
+        -0.05  # Applied DIRECTLY (not via tier3 soft-clip). At raw signal ~188/step this
+        # gives ~-9.4/step — expensive enough to deter chattering without dominating
+        # the +6.0 velocity reward. Was -0.10 (gave -18.8/step, too dominant) and
+        # -0.015 (gave -2.35/step, essentially free to chatter due to tier3 saturation).
+    )
 
     # ── Calf linkage backlash (four-bar hysteresis, Test 13) ─────────────────
     # Physical deadband: 3°–5° (0.052–0.087 rad) measured from hw_characterisation_angles.json.
@@ -225,23 +226,25 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # subordinate to the velocity tracking reward.
     )
     rew_scale_foot_drag = (
-        -2.5
-    )  # Doubled: back legs drag at near-zero speed; old -3.0 barely triggered
+        -0.75  # Unified anti-slide penalty (normalized via clearance_fraction)
+    )
     rew_scale_foot_height = (
-        0.5  # CRITICAL FIX: Was 3.0 (which gave up to +12/step, completely dwarfing the +5/step velocity reward).
-        # Now maxes out at +2.0/step for all 4 feet, keeping velocity tracking (+5.0) as the primary goal.
+        0.75  # Unified anti-slide reward (normalized via clearance_fraction)
     )
     rew_scale_knee_collision = (
         -20.0
     )  # Strong penalty if knee drops below 3cm above ground
     rew_scale_swing_overtime = (
-        -0.15  # Penalty for any foot staying airborne > 12 consecutive steps (~400ms).
-        # At 30Hz trot (2Hz), ideal swing = ~8 steps. 12 steps = 50% tolerance.
-        # Magnitude at 20 overtime steps, foot_height=0.08m: -0.5×20×0.08 = -0.8/step.
+        -0.15  # Penalty for any foot staying airborne > 12 consecutive steps.
+        # At 20 Hz: 12 steps = 600 ms. At 2 Hz trot, ideal swing = ~8 steps (400 ms).
+        # 12 steps = 50% tolerance above ideal before penalty fires.
+        # Magnitude at 20 overtime steps, foot_height=0.08m: -0.15×20×0.08 = -0.24/step.
         # Directly targets 3-legged balance local optimum (RB permanently elevated).
     )
     foot_clearance_target = (
-        0.025  # Min clearance [m] above ground to earn reward (2.5 cm)
+        0.012  # Relative clearance [m] above the lowest foot to earn max reward (1.2 cm).
+        # Physical CPG/linkage caps maximum clearance to ~1.5cm.
+        # Used for the normalized zero-sum foot height/drag objective.
     )
     knee_clearance_target = (
         0.03  # Min clearance [m] for knees to prevent scraping (3 cm)
