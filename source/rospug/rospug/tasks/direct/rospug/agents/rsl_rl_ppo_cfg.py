@@ -16,7 +16,7 @@ from isaaclab_rl.rsl_rl import (
 class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     # ── Runner ────────────────────────────────────────────────────────────────
     # 24 steps × 4096 envs = 98,304 transitions per iteration.
-    # At ~30 Hz policy rate, 24 steps = 0.8 s of experience per env per iter.
+    # At ~20 Hz policy rate, 24 steps = 1.2 s of experience per env per iter.
     num_steps_per_env = 24
     max_iterations = 10800  # Full training budget (Runs 24/25 used this)
     save_interval = 100
@@ -24,8 +24,8 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     empirical_normalization = False  # Use obs_normalization in actor/critic instead
 
     # ── Observation routing (asymmetric actor/critic) ─────────────────────────
-    # actor  → sees only "policy" (52-dim, hardware-available) — 52D since Run 41
-    # critic → sees "policy" + "privileged" (52 + 20 = 72-dim, sim-only)
+    # actor  → sees only "policy" (60-dim, hardware-available)
+    # critic → sees "policy" + "privileged" (60 + 20 = 80-dim, sim-only)
     # The "privileged" key is populated in _get_observations() in rospug_env.py.
     # At deployment, only the actor is queried — the critic and privileged data
     # are discarded after training.
@@ -35,8 +35,8 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     }
 
     # ── Actor (policy) network ────────────────────────────────────────────────
-    # Input:  52-dim observation (vel_cmd + IMU + joints + CPG phases) — 52D since Run 41
-    # Output: 8-dim action (4 delta_thigh + 4 delta_hip) — alpha blend removed in Run 41
+    # Input:  60-dim observation (vel_cmd + IMU + joint_pos_err + joint_vel + prev_action + CPG phases)
+    # Output: 16-dim action (thigh_amp×4 + hip_signed×4 + calf_amp×4 + thigh_offset×4)
     #
     # Architecture rationale:
     #   - [256, 128, 64]: wide first layer to capture CPG phase correlations,
@@ -70,15 +70,16 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     algorithm = RslRlPpoAlgorithmCfg(
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
-        # Fine-tuning: aggressively squeeze entropy to force deterministic exploitation.
-        clip_param=0.05,
-        entropy_coef=0.0001,  # Near-zero for final gait sharpening
+        # Fresh training: wide exploration budget — GPO bounds physical actions early,
+        # so entropy must stay high long enough to unlock the full action range by iter ~500.
+        clip_param=0.2,
+        entropy_coef=0.005,
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
-        learning_rate=1.0e-5, # Ultra-low LR to preserve existing balance
+        learning_rate=3.0e-4,
         schedule="adaptive",  # Adaptive KL: reduces LR if policy updates too large
-        gamma=0.99,  # Discount: horizon ~100 steps at 30 Hz = 3.3s
+        gamma=0.99,  # Discount: horizon ~100 steps at 20 Hz = 5s
         lam=0.95,  # GAE lambda: standard for locomotion tasks
-        desired_kl=0.002,  # Tight KL target to prevent destructive updates
+        desired_kl=0.002,
         max_grad_norm=1.0,
     )
