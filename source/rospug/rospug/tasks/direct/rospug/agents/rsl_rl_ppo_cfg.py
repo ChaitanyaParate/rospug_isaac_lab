@@ -72,6 +72,7 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         use_clipped_value_loss=True,
         # Fresh training: wide exploration budget — GPO bounds physical actions early,
         # so entropy must stay high long enough to unlock the full action range by iter ~500.
+        # High-stepping pass: restore exploration budget so policy can break out of the shuffle
         clip_param=0.2,
         entropy_coef=0.005,
         num_learning_epochs=5,

@@ -429,7 +429,9 @@ class RospugEnv(DirectRLEnv):
             # don't push deeper than front legs. The 2× depth mismatch (rear 0.51 rad vs
             # front 0.25 rad at duty=0.60) caused >30° forward pitch and tilt_gy termination
             # at ep_len=33 in play.py. Swing amplitude is unaffected by this cap.
-            stance_amp = torch.clamp(c_amp, max=self.cfg.pmtg_calf_amp_max_front)
+            # CRITICAL FIX: Hardcapped to 0.80 rad regardless of action space limits, 
+            # so the policy can command massive 1.55 rad swings without crouching the stance legs into the floor!
+            stance_amp = torch.clamp(c_amp, max=0.80)
             stance_limit = stance_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
             ctrl[:, j_calf] = cs * torch.clamp(
                 c_amp * theta[:, cpg_calf] - calf_offset, min=-stance_limit
@@ -1019,17 +1021,20 @@ def compute_rewards(
     # ≈0 for a planted foot; ≈1 once it moves appreciably.
     swing_gate = torch.tanh(calf_xy_speed / 0.10)
     
-    # 0 = ground-level, 1 = target clearance or above.
-    clearance_fraction = torch.clamp(foot_height / foot_clearance_target, 0.0, 1.0)
+    # Used for drag penalty: 0 = ground, 1 = at or above target (prevents penalty turning into reward)
+    drag_clearance_fraction = torch.clamp(foot_height / foot_clearance_target, 0.0, 1.0)
     
-    # Reward a moving foot that achieves clearance; no incentive above target.
+    # Used for height reward: allows policy to earn bonus up to 1.5x target (3.75cm)
+    height_fraction = torch.clamp(foot_height / foot_clearance_target, 0.0, 1.5)
+    
+    # Reward a moving foot that achieves clearance, incentivizing up to 1.5x target
     rew_foot_height = rew_scale_foot_height * torch.sum(
-        swing_gate * clearance_fraction, dim=1
+        swing_gate * height_fraction, dim=1
     )
     
-    # Directly penalize horizontal movement near the ground.
+    # Directly penalize horizontal movement near the ground
     rew_foot_drag = rew_scale_foot_drag * torch.sum(
-        swing_gate * (1.0 - clearance_fraction), dim=1
+        swing_gate * (1.0 - drag_clearance_fraction), dim=1
     )
     
     # Disable old clearance term to prevent mixing unnormalized signals

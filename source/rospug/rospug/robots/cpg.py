@@ -59,7 +59,7 @@ GAITS = [
     {
         "name": "Trot",
         "gait_id": 1,
-        "period": 0.80,  # hardware-validated (was 0.50 — too fast, 15 steps/cycle at 30Hz)
+        "period": 1.40,  # 1.40s provides ~10 control steps for swing at 20Hz
     },
     {
         "name": "Walk",
