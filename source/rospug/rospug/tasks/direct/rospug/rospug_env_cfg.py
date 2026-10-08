@@ -124,8 +124,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
     pmtg_hip_amp_max: float = 0.20  # rad — max lateral hip (unchanged from delta scale)
     pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
-    pmtg_calf_amp_max_front: float = 1.20  # rad — increased to reach physical joint limits
-    pmtg_calf_amp_max_rear: float = 1.20  # rad — increased to reach physical joint limits
+    pmtg_calf_amp_max_front: float = (
+        1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
+    )
+    pmtg_calf_amp_max_rear: float = (
+        1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
+    )
     ctrl_delay_range_ms = (
         25.0,
         50.0,
@@ -138,7 +142,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # because near-perfect observations make minimal-amplitude corrections sufficient.
     max_roll_pitch = 0.418  # 12 deg (0.209 rad) - stepping-stone threshold before tightening to 10 deg
     max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 0
+    resume_start_iter: int = 9800
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -226,7 +230,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # subordinate to the velocity tracking reward.
     )
     rew_scale_foot_drag = (
-        -0.75  # Unified anti-slide penalty (normalized via clearance_fraction)
+        -2.00  # Cranked heavily to force the policy out of its 1.3cm shuffle optimum.
+        # Now, failing to lift the foot high enough will massively tank the reward,
+        # forcing the policy to find a new equilibrium that prioritizes physical height.
     )
     rew_scale_foot_height = (
         0.75  # Unified anti-slide reward (normalized via clearance_fraction)
@@ -242,8 +248,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # Directly targets 3-legged balance local optimum (RB permanently elevated).
     )
     foot_clearance_target = (
-        0.012  # Relative clearance [m] above the lowest foot to earn max reward (1.2 cm).
-        # Physical CPG/linkage caps maximum clearance to ~1.5cm.
+        0.025  # Relative clearance [m] above the lowest foot to earn max reward (2.5 cm).
+        # Lowered from 3.0cm: policy was stuck at ~2.3cm avg with 3.0cm target causing flat
+        # gradient. 2.5cm is within reliable reach of the 1.55rad calf amp bounds.
+        # Physical CPG/linkage caps maximum clearance to ~3.2cm.
         # Used for the normalized zero-sum foot height/drag objective.
     )
     knee_clearance_target = (

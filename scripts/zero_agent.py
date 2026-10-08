@@ -65,7 +65,7 @@ def main():
         # reset environment
         env.reset()
         # simulate environment
-        actions = torch.zeros(env.action_space.shape, device=env.unwrapped.device)
+        actions = torch.ones(env.action_space.shape, device=env.unwrapped.device)
         sim = env.unwrapped.sim
         
         while True:
