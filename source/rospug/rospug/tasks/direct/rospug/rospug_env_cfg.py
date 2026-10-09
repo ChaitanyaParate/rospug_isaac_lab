@@ -123,6 +123,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         0.20  # rad (11.46 deg) — dynamic forward/backward center shift
     )
     pmtg_hip_amp_max: float = 0.20  # rad — max lateral hip (unchanged from delta scale)
+    pmtg_hip_command_limit: float = 0.15  # rad — match deployment's physical ±36-PWM cap
     pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
     pmtg_calf_amp_max_front: float = (
         1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
@@ -130,6 +131,13 @@ class RospugEnvCfg(DirectRLEnvCfg):
     pmtg_calf_amp_max_rear: float = (
         1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
     )
+    # Bound stance knee flexion independently of swing amplitude: high swing
+    # amplitudes should not crouch the robot or drive knees into the ground.
+    pmtg_calf_stance_amp_max: float = 0.50  # rad; conservative pending hardware clearance validation
+    # Bound the opposite (swing/lift) side separately; front legs were over-lifting
+    # in hardware despite using lower calf amplitudes than the rear legs.
+    pmtg_calf_swing_ctrl_limit_front: float = 0.28  # rad; v124 trims peak lift, not stance
+    pmtg_calf_swing_ctrl_limit_rear: float = 0.28  # rad; match front lift limit
     ctrl_delay_range_ms = (
         25.0,
         50.0,
@@ -140,7 +148,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # and use proactive, higher-amplitude motions to hedge against delayed observations.
     # When narrowed to (16.9, 23.2ms), the policy degrades to reactive flat shuffling
     # because near-perfect observations make minimal-amplitude corrections sufficient.
-    max_roll_pitch = 0.418  # 12 deg (0.209 rad) - stepping-stone threshold before tightening to 10 deg
+    max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
     max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
     resume_start_iter: int = 9800
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
@@ -212,9 +220,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # a dead zone. Reverted from asymmetric penalty (pure penalty always negative
     # — shifts baseline without giving a clear "stand up first" signal).
     rew_scale_base_orientation = (
-        -4.0
-    )  # Increased from -2.0 to add continuous shaping signal alongside termination threshold.
-    # At tilt_gy=0.209 (12 deg): -4.0 × 0.209² = -0.175/step — strong enough to deter sway
+        -8.0
+    )  # Stronger continuous shaping to discourage roll/pitch before termination.
+    # At tilt_gy=0.209 (12 deg): -8.0 × 0.209² = -0.35/step — deter sway
     # without overwhelming the velocity reward (5.0 scale). Velocity tracking is still dominant.
     # Reverted to original -4.0 for flat-torso fine-tuning phase.
     rew_scale_joint_deviation = (
