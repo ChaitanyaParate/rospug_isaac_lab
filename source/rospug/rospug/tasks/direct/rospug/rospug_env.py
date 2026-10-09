@@ -364,14 +364,14 @@ class RospugEnv(DirectRLEnv):
         v = torch.abs(self.velocity_command[:, 0])
 
         if gait_id == 1:
-            # Trot: duty_factor from visualize_gaits.py (hardware-validated).
+            # Trot: longer support phase to reduce time spent airborne.
             # MUST be >= 0.50: if duty < 0.50, each diagonal pair has < 50% stance,
             # so total stance coverage = 2*duty < 1.0 → FLIGHT PHASE where all 4 legs
             # are airborne simultaneously. At v=0.30: duty=0.425 → 120ms free-fall → 7cm drop
             # → guaranteed collapse.
             # Synced with pug_rl_node.py (v52: 0.65 - 0.70 for trot, less air time).
             # Higher duty factor = longer stance, shorter swing → more stable ground contact.
-            dynamic_duty_factor = torch.clamp(0.65 - 0.10 * v, 0.60, 0.65)
+            dynamic_duty_factor = torch.clamp(0.70 - 0.10 * v, 0.65, 0.70)
             # NOTE: back_calf_amp_mult REMOVED — PMTG calf_amp[:,i] carries per-leg
             # amplitude directly; the 2.0625× rear multiplier is no longer needed.
         else:
@@ -407,11 +407,16 @@ class RospugEnv(DirectRLEnv):
 
             hip_base = torch.zeros_like(roll)
             if leg in ("lf", "lb"):
-                hip_base = 0.8 * roll
+                # Match the standalone hardware CPG roll-compensation gain.
+                hip_base = 0.4 * roll
             else:
-                hip_base = -0.8 * roll
+                hip_base = -0.4 * roll
 
-            ctrl[:, j_hip] = hs * (curr_hip_amp * theta[:, cpg_hip]) + hip_base
+            ctrl[:, j_hip] = torch.clamp(
+                hs * (curr_hip_amp * theta[:, cpg_hip]) + hip_base,
+                -self.cfg.pmtg_hip_command_limit,
+                self.cfg.pmtg_hip_command_limit,
+            )
 
             # Thigh: pure oscillation delta from default_joint_pos (= init_state).
             # The forward lean (lf=-0.15, rf=+0.15 in URDF) lives ONLY in init_state.
@@ -425,16 +430,19 @@ class RospugEnv(DirectRLEnv):
             # For rear legs, c_amp=1.65 gives swing clearance but also drives stance TOO DEEP,
             # forcing the rear knees into the ground (physically observed in v43 hardware run).
             # Swing: rear legs use full c_amp (1.65 rad) for clearance.
-            # Stance: ALL legs capped to pmtg_calf_amp_max_front (0.80 rad) so that rear legs
-            # don't push deeper than front legs. The 2× depth mismatch (rear 0.51 rad vs
-            # front 0.25 rad at duty=0.60) caused >30° forward pitch and tilt_gy termination
-            # at ep_len=33 in play.py. Swing amplitude is unaffected by this cap.
-            # CRITICAL FIX: Hardcapped to 0.80 rad regardless of action space limits, 
-            # so the policy can command massive 1.55 rad swings without crouching the stance legs into the floor!
-            stance_amp = torch.clamp(c_amp, max=0.80)
+            # Positive calf phase is swing/lift; negative phase is stance/support.
+            # Bound those sides independently to limit front over-lift and rear
+            # knee strikes without coupling either limit to the learned c_amp.
+            stance_amp = torch.clamp(c_amp, max=self.cfg.pmtg_calf_stance_amp_max)
             stance_limit = stance_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
+            swing_limit = (
+                self.cfg.pmtg_calf_swing_ctrl_limit_front
+                if leg in ("lf", "rf")
+                else self.cfg.pmtg_calf_swing_ctrl_limit_rear
+            )
+            calf_wave = c_amp * theta[:, cpg_calf] - calf_offset
             ctrl[:, j_calf] = cs * torch.clamp(
-                c_amp * theta[:, cpg_calf] - calf_offset, min=-stance_limit
+                calf_wave, min=-stance_limit, max=swing_limit
             )
 
         return ctrl
