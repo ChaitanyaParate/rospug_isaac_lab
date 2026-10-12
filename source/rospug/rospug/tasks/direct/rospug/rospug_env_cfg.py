@@ -29,9 +29,9 @@ import isaaclab.envs.mdp as mdp
 #
 # ⚠️  DO NOT advance stages until:
 #   Stage 0→1: Policy converges (reward plateau, stable gait)
-#   Stage 1→2: Friction DR doesn't destabilize
+#   Stage 1→2: Friction DR is stable; Stage 2 adds mild mass/CoM/leg-mass variation.
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 1  # Stage 2: + link mass + push perturbations (handle external forces)
+DR_STAGE: int = 1  # Stage 1: ground friction. Stage 2 adds mild base/leg mass and ±5 mm CoM.
 
 
 @configclass
@@ -89,10 +89,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
         0.0,
         0.0,
     ]  # [v_x, v_y, omega_yaw] m/s, rad/s — reduced from 0.30 to allow flatter trot while suppressing roll sway
-    # CALIBRATED: Physical max speed analysis —
-    #   max_stride = 2 × THIGH_AMP × leg_len = 2×0.125×0.12 ≈ 0.03m
-    #   at 2Hz trot → max_speed ≈ 0.06–0.10 m/s (hardware-limited)
-    #   Training range: vx ∈ [0.20, 0.40] with σ²=0.05 reward kernel.
+    # Current Trot period is 1.90 s (~0.53 Hz), not the older 2 Hz estimate.
+    # Training range: vx ∈ [0.20, 0.40] with σ²=0.05 reward kernel; validate
+    # achievable speed from measured simulation/hardware rather than the old estimate.
     #   Raised floor from 0.0 → 0.20: at cmd=0.15 and σ²=0.25, standing still earned 91%
     #   of max reward. The policy rationally preferred stillness. New range forces real motion.
     # ⚠️  Must be within training range: vx ∈ [0.20, 0.40]
@@ -150,7 +149,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # because near-perfect observations make minimal-amplitude corrections sufficient.
     max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
     max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 9800
+    resume_start_iter: int = 0
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -249,11 +248,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
         -20.0
     )  # Strong penalty if knee drops below 3cm above ground
     rew_scale_swing_overtime = (
-        -0.15  # Penalty for any foot staying airborne > 12 consecutive steps.
-        # At 20 Hz: 12 steps = 600 ms. At 2 Hz trot, ideal swing = ~8 steps (400 ms).
-        # 12 steps = 50% tolerance above ideal before penalty fires.
-        # Magnitude at 20 overtime steps, foot_height=0.08m: -0.15×20×0.08 = -0.24/step.
-        # Directly targets 3-legged balance local optimum (RB permanently elevated).
+        -0.15  # Penalty after the current nominal trot swing plus ~50% headroom.
+        # At vx=0.20–0.40 m/s, the updated duty formula gives ~10.3–11.0 swing steps;
+        # threshold 17 leaves roughly 55–65% headroom.
+        # The actual penalty still depends on measured foot height/contact duration.
+        # Directly targets the 3-legged balance local optimum (one foot held aloft).
     )
     foot_clearance_target = (
         0.025  # Relative clearance [m] above the lowest foot to earn max reward (2.5 cm).
@@ -351,7 +350,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
 
         # ── STAGE 2a: Link mass and CoM ───────────────────────────────────────
         # base_link mass distributed appropriately (fixed during URDF refinement).
-        # base_mass range: 0.8 to 1.3 (Matches CASE 2025 paper)
+        # Stage 2 base mass scale is intentionally mild: 0.98–1.05 of nominal.
         base_mass: EventTerm = EventTerm(
             func=mdp.randomize_rigid_body_mass,
             mode="reset",
@@ -360,14 +359,15 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 "mass_distribution_params": (
                     0.98,
                     1.05,
-                ),  # Severely reduced for micro-tuning
+                ),  # Mild per-episode variation
                 "operation": "scale",
                 "distribution": "uniform",
                 "recompute_inertia": False,  # MUST BE FALSE! True discards URDF inertias!
             },
         )
 
-        # Shift the Center of Mass by up to ±2cm in X/Y/Z
+        # Stage 2 only: modest per-episode CoM offset, up to ±5 mm on each axis.
+        # This models small assembly/battery imbalance without a large destabilizing shift.
         base_com: EventTerm = EventTerm(
             func=mdp.randomize_rigid_body_com,
             mode="reset",
@@ -391,15 +391,15 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 "mass_distribution_params": (
                     0.98,
                     1.05,
-                ),  # Severely reduced for micro-tuning
+                ),  # Mild per-episode variation
                 "operation": "scale",
                 "distribution": "uniform",
                 "recompute_inertia": False,  # MUST BE FALSE! True discards URDF inertias!
             },
         )
 
-        # ── STAGE 2b: Push perturbations ─────────────────────────────────────
-        # Add only AFTER stable base locomotion is confirmed.
+        # ── STAGE 2b: Push perturbations (currently disabled by zero ranges) ──
+        # Set nonzero ranges only after stable base locomotion is confirmed.
         push_robot: EventTerm = EventTerm(
             func=mdp.push_by_setting_velocity,
             mode="interval",

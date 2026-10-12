@@ -1,5 +1,9 @@
 # ROSpug — Isaac Lab Training Pipeline
 
+> **Current configuration (2026-10):** Fresh runs use `resume_start_iter=0`; the actor has 60 observations and 16 PMTG actions, while the critic has 80 inputs (60 policy + 20 privileged). Control is 20 Hz, trot period is 1.90 s, duty factor is `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)`, foot-clearance target is 2.5 cm, and swing-overtime starts after 17 control steps. At 0.2–0.4 m/s, nominal swing is about 10.3–11.0 policy steps. `DR_STAGE=1` is the default. `DR_STAGE=2` enables base/leg mass randomization and a small per-episode CoM offset of ±5 mm per axis; the push event is currently zero-range and therefore applies no perturbation. The body-velocity/joint-reset event terms are overwritten by the custom reset path and are not effective. Run-history entries below document historical configurations, not necessarily this active configuration.
+
+Isaac's `THIGH_SIGN` and `CALF_SIGN` values express mirrored joint-local coordinates. Deployment uses hardware-semantic commands and applies thigh PWM polarity and per-leg calf cubic calibration at the hardware conversion layer; numerical sign constants are not expected to match across those coordinate frames. For trot, the current duty schedule is `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)` in both simulation and deployment; a 0.28 rad stance-command ceiling preserves the previous stance flexion while shortening the swing phase.
+
 ## 🎯 Research Thesis
 
 **"Where Central Pattern Generator Reinforcement Learning Meets Bus-Servo Hardware: Characterizing and Correcting a Non-Linear, Hysteretic Four-Bar Calf Linkage on a Low-Cost Quadruped"**
@@ -59,7 +63,7 @@ This project is a synthesized implementation combining the critical insights fro
 | **Torque penalty**           | `dof_torques_l2 = -0.0005`                                                                             | Copied after discovering our initial `-2e-5` was 25× too weak (Run 6 root cause)    | None — matched exactly                                                                                    |
 | **Base orientation penalty** | `base_orientation_l2 = -5.0`                                                                           | Adopted the concept (projected gravity XY squared)                                  | Reduced to `-4.0` to avoid over-penalizing natural lean during acceleration                               |
 | **Actuator modeling**        | 3-layer MLP, 64 neurons, soft-sign, trained on `[q_err, qdot]` pairs from hardware torque measurements | ✅ **Done** — `ActuatorNetMLPCfg` linked to `actuator_net.pt` trained on Jetson Nano HTS-30HS telemetry. Active from Run 23 onwards. | Architecture identical; trained on ROSpug HTS-30HS data collected via `collect_actuator_data.py`. Replaces `ImplicitActuatorCfg`. |
-| **Domain randomization**     | Friction ±20%, mass ±20%, joint pos/vel perturbation; terrain curriculum with box heights              | Copied friction (0.4–1.1), mass (0.8–1.3), CoM offset (±0.025m) ranges              | No terrain curriculum (flat ground only); ROSpug has smaller mass, so DR magnitudes scaled proportionally |
+| **Domain randomization**     | Friction ±20%, mass ±20%, joint pos/vel perturbation; terrain curriculum with box heights              | Current config: stage 1 friction; stage 2 base/leg mass scale 0.98–1.05 and CoM ±0.005 m per axis | No terrain curriculum; reset velocity/joint perturbations are overwritten, and push ranges are currently zero |
 | **Policy network**           | LSTM(512) → FC(256) → FC(128)                                                                          | **Not copied** — we use a memoryless MLP `[256→128→64]` (deliberate simplification) | No recurrent state; CPG phase `sin/cos` in observation vector substitutes temporal memory                 |
 | **Foot contact rewards**     | `feet_clearance` + `foot_air_time` from `ContactSensor`                                                | **Replaced entirely** — Isaac Lab sensor was unreliable on ROSpug                   | Implemented sensor-free geometric foot clearance using `quat_apply` on calf body frame                    |
 
@@ -283,8 +287,7 @@ The following table documents **known discrepancies** between the Isaac Lab trai
 ---
 
 ### Physical Servo Mapping (Hardware Inversions)
-**Important Note on CALF_SIGN:** A hardware log analysis in `v106` proved that positive `ctrl` angles physically map to the calf pushing **DOWN** into the ground (Stance) for *all four legs*. The previous assumption that positive meant 'lifted' was completely backward, leading to the right legs pushing the robot backward while the left legs pushed forward (causing in-place rotation). 
-To align the limit cycle properly, `CALF_SIGN` must be `-1` for all 4 legs so they plant firmly on the ground when their thighs swing backward.
+**Current coordinate convention:** Isaac Lab applies mirrored `THIGH_SIGN` and `CALF_SIGN` values because its joints use side-specific local axes. Deployment does not copy those calf signs: it uses positive hardware-semantic CPG commands and per-leg cubic PWM calibration to account for each physical servo/linkage direction. For thighs, the deployment command is forward-positive on both sides and `_action_to_pwm()` applies the left/right PWM polarity. Treat older sign-fix entries in the run history as historical experiments, not current instructions.
 
 ## Quick Start
 

@@ -369,9 +369,9 @@ class RospugEnv(DirectRLEnv):
             # so total stance coverage = 2*duty < 1.0 → FLIGHT PHASE where all 4 legs
             # are airborne simultaneously. At v=0.30: duty=0.425 → 120ms free-fall → 7cm drop
             # → guaranteed collapse.
-            # Synced with pug_rl_node.py (v52: 0.65 - 0.70 for trot, less air time).
+            # 75% nominal support shortens swing time; synced with hardware node.
             # Higher duty factor = longer stance, shorter swing → more stable ground contact.
-            dynamic_duty_factor = torch.clamp(0.70 - 0.10 * v, 0.65, 0.70)
+            dynamic_duty_factor = torch.clamp(0.75 - 0.10 * v, 0.70, 0.75)
             # NOTE: back_calf_amp_mult REMOVED — PMTG calf_amp[:,i] carries per-leg
             # amplitude directly; the 2.0625× rear multiplier is no longer needed.
         else:
@@ -423,6 +423,8 @@ class RospugEnv(DirectRLEnv):
             # FRONT_THIGH_OFFSET MUST be 0.0 — any nonzero value inside ts*(amp*theta+offset)
             # self-cancels: ts*offset = +0.15 for lf (ts=-1), -0.15 for rf (ts=+1),
             # which exactly undoes the init_state ±0.15 lean, producing straight legs.
+            # Deployment uses a shared forward-positive hardware command; its left/right
+            # PWM conversion supplies the equivalent mirrored-coordinate transform.
             curr_thigh_offset = thigh_offset[:, i]
             ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + curr_thigh_offset)
 
@@ -434,7 +436,11 @@ class RospugEnv(DirectRLEnv):
             # Bound those sides independently to limit front over-lift and rear
             # knee strikes without coupling either limit to the learned c_amp.
             stance_amp = torch.clamp(c_amp, max=self.cfg.pmtg_calf_stance_amp_max)
-            stance_limit = stance_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
+            # Shorten swing without allowing deeper stance flexion/knee loading.
+            stance_limit = torch.clamp(
+                stance_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5)),
+                max=0.28,
+            )
             swing_limit = (
                 self.cfg.pmtg_calf_swing_ctrl_limit_front
                 if leg in ("lf", "rf")
@@ -882,10 +888,10 @@ class RospugEnv(DirectRLEnv):
         # policy receives a consistent, visible velocity goal to track.
         if self.num_envs >= 100:
             num_reset = len(env_ids)
-            # Train only for forward motion: vx ∈ [0.0, 0.20]
+            # Train only for forward motion: vx ∈ [0.20, 0.40] m/s.
             # CRITICAL: Reduced from [0.0, 0.8]. Physical analysis:
             #   max stride = 2 × THIGH_AMP × leg_len = 2×0.375×0.12 = 0.09m (with RL amplitude boost)
-            #   at 2 Hz trot: max speed ≈ 0.09m × 2 = 0.18 m/s
+            #   Current trot period is 1.90 s (~0.53 Hz); old 2 Hz speed estimate is stale.
             # Training on 0.60–0.80 m/s is PHYSICALLY IMPOSSIBLE for this robot, causing
             # frustration dynamics where the policy abandons velocity tracking entirely.
             # Raised floor from 0.0 → 0.20 so every episode demands real forward motion.
@@ -1055,11 +1061,13 @@ def compute_rewards(
 
     # ── Swing overtime penalty ────────────────────────────────────────────────
     # Penalizes any foot that stays in the air longer than MAX_SWING_STEPS consecutive steps.
-    # At 30 Hz, ideal swing = ~8 steps (250ms at 2Hz trot, 50% duty factor).
-    # Threshold = 12 steps (400ms) — 50% tolerance before penalty fires.
+    # At 20 Hz, 1.90 s period, and 0.70 duty, nominal trot swing is
+            # With the updated duty schedule and vx=0.20–0.40, nominal swing is
+            # ~10.3–11.0 steps; the 17-step threshold leaves about 55–65% headroom.
     # This directly targets the 3-legged balance local optimum where RB was permanently elevated.
-    # Magnitude: at 20 overtime steps with foot_height=0.08m: -0.5 * 20 * 0.08 = -0.8/step.
-    MAX_SWING_STEPS = 12.0
+    # At 20 overtime steps and foot_height=0.08m, the raw contribution is
+    # -0.15 * 20 * 0.08 = -0.24 before the reward-tier normalization.
+    MAX_SWING_STEPS = 17.0
     overtime_steps = torch.clamp(swing_steps - MAX_SWING_STEPS, min=0.0)  # (N,4)
     rew_swing_overtime = rew_scale_swing_overtime * torch.sum(
         overtime_steps * torch.clamp(foot_height, min=0.0), dim=1
