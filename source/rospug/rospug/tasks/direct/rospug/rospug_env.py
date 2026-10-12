@@ -166,7 +166,8 @@ class RospugEnv(DirectRLEnv):
         # asymptotically while being structurally equivalent (same IS ratio).
         #
         # Gompertz curve: βt = β_min + (β_max - β_min) * exp(-exp(-k*(t/T - t0)))
-        #   k=67.5, t0=0.022 => At T=10800, reaches 34% authority at iter 200, 60% at iter 333, and 100% by iter 2000.
+        #   Slower warm-up (k=25, t0=0.07): beta≈0.18 at iter 363 and ≈0.25 at 500,
+        #   delaying broad action authority until the base CPG has time to stabilize.
         T = float(self.cfg.max_iterations)  # total planned iterations
         # ⚠️ BUG-FIX (resume): common_step_counter resets to 0 when resuming from a
         # checkpoint even though the policy is already at iteration N. This caused the
@@ -184,7 +185,7 @@ class RospugEnv(DirectRLEnv):
             iters_per_diag = int(self.cfg.num_steps_per_env * 100)
             
         t = steps_taken / float(self.cfg.num_steps_per_env) + float(self.cfg.resume_start_iter)
-        k, t0 = 67.5, 0.022
+        k, t0 = 25.0, 0.07
         beta_min, beta_max = 0.1, 1.0
         f_t = math.exp(-math.exp(-k * (t / T - t0)))
 
@@ -196,7 +197,7 @@ class RospugEnv(DirectRLEnv):
             beta_t = beta_min + (beta_max - beta_min) * f_t
 
         # DIAGNOSTIC — prints every 100 RSL-RL iterations to verify beta schedule.
-        # Remove once confirmed: expect beta_t≈0.34 at iter 300, ≈0.60 at iter 500, and ≈0.99 at iter 1500.
+        # Expected: beta_t≈0.18 at iter 363, ≈0.25 at 500, and ≈0.61 at 1000.
         if self.num_envs >= 100 and self.common_step_counter % iters_per_diag == 0:
             print(
                 f"[GPO] step={self.common_step_counter:,} "
@@ -223,7 +224,7 @@ class RospugEnv(DirectRLEnv):
         # GPO init: sigmoid(0)=0.5, tanh(0)=0 at beta_t=0.1 start:
         #   thigh_amp  ≈ (0.06+0.35)/2 = 0.205 rad  (valid trot)
         #   hip_signed ≈ 0.0 rad                    (no lateral bias)
-        #   calf_amp   ≈ 0.60 rad front, 1.025 rad rear
+        #   calf_amp   ≈ 0.975 rad for all four legs (bounds [0.40, 1.55])
         thigh_logits = safe_actions[:, 0:4]
         hip_logits   = safe_actions[:, 4:8]
         calf_logits  = safe_actions[:, 8:12]
@@ -441,10 +442,11 @@ class RospugEnv(DirectRLEnv):
                 stance_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5)),
                 max=0.28,
             )
-            swing_limit = (
+            swing_limit = torch.as_tensor(
                 self.cfg.pmtg_calf_swing_ctrl_limit_front
                 if leg in ("lf", "rf")
-                else self.cfg.pmtg_calf_swing_ctrl_limit_rear
+                else self.cfg.pmtg_calf_swing_ctrl_limit_rear,
+                device=self.device,
             )
             calf_wave = c_amp * theta[:, cpg_calf] - calf_offset
             ctrl[:, j_calf] = cs * torch.clamp(
@@ -811,9 +813,8 @@ class RospugEnv(DirectRLEnv):
         # Only log terminations due to physical failure, not timeouts
         terminated = collapsed | over_tilted | knee_collision | spinning
 
-        # Debug print: termination state + start height + episode length
-        # Used to verify Bug-1 hypothesis: episode length should be UNCORRELATED
-        # with starting height if the dead-zone (not strategic falling) was the cause.
+        # Log the exact termination predicate; TensorBoard averages alone cannot
+        # distinguish brief yaw/tilt spikes from a physical collapse.
         if terminated.any():
             env_idx = terminated.nonzero(as_tuple=True)[0][0]
             if self.common_step_counter % 10 == 0:
@@ -826,7 +827,12 @@ class RospugEnv(DirectRLEnv):
                     f"| ep_len={ep_len} "
                     f"| tilt_gx={grav_tensor[env_idx,0].item():.3f} "
                     f"| tilt_gy={grav_tensor[env_idx,1].item():.3f} "
-                    f"| min_knee={torch.min(knee_height[env_idx]).item():.3f}"
+                    f"| min_knee={torch.min(knee_height[env_idx]).item():.3f} "
+                    f"| collapsed={collapsed[env_idx].item()} "
+                    f"| over_tilted={over_tilted[env_idx].item()} "
+                    f"| knee_collision={knee_collision[env_idx].item()} "
+                    f"| spinning={spinning[env_idx].item()} "
+                    f"| yaw_rate={ang_vel_b[env_idx,2].item():+.3f}"
                 )
 
         return terminated, time_out
@@ -1061,9 +1067,8 @@ def compute_rewards(
 
     # ── Swing overtime penalty ────────────────────────────────────────────────
     # Penalizes any foot that stays in the air longer than MAX_SWING_STEPS consecutive steps.
-    # At 20 Hz, 1.90 s period, and 0.70 duty, nominal trot swing is
-            # With the updated duty schedule and vx=0.20–0.40, nominal swing is
-            # ~10.3–11.0 steps; the 17-step threshold leaves about 55–65% headroom.
+    # At 20 Hz, 1.90 s period, and vx=0.20–0.40, nominal trot swing is
+    # ~10.3–11.0 steps; the 17-step threshold leaves about 55–65% headroom.
     # This directly targets the 3-legged balance local optimum where RB was permanently elevated.
     # At 20 overtime steps and foot_height=0.08m, the raw contribution is
     # -0.15 * 20 * 0.08 = -0.24 before the reward-tier normalization.

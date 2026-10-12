@@ -44,9 +44,9 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     #   - obs_normalization=True: running mean/std normalization per obs dim.
     #     The exported ONNX actor embeds EmpiricalNormalization; deployment must
     #     pass raw observations and must not apply a second external normalizer.
-    #   - init_std=1.0: We need high initial variance. Because GPO bounds the physical
-    #     actions early on, if std decays too fast, the policy will fossilize
-    #     before it fully unlocks at iteration 500. We must keep std high enough!
+    #   - init_std=1.0: GPO now expands authority conservatively (beta≈0.25 at iter 500,
+    #     ≈0.61 at 1000). Preserve enough exploration for the policy to adapt as the
+    #     action range grows instead of locking into the early shuffle.
     actor = RslRlMLPModelCfg(
         hidden_dims=[256, 128, 64],
         activation="elu",
@@ -70,11 +70,11 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     algorithm = RslRlPpoAlgorithmCfg(
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
-        # Fresh training: wide exploration budget — GPO bounds physical actions early,
-        # so entropy must stay high long enough to unlock the full action range by iter ~500.
+        # Fresh training: maintain exploration while the slower GPO warm-up grows
+        # authority over the first ~2,700 iterations.
         # High-stepping pass: restore exploration budget so policy can break out of the shuffle
         clip_param=0.2,
-        entropy_coef=0.005,
+        entropy_coef=0.007,
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
         learning_rate=3.0e-4,

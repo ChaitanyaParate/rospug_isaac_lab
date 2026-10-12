@@ -31,7 +31,9 @@ import isaaclab.envs.mdp as mdp
 #   Stage 0→1: Policy converges (reward plateau, stable gait)
 #   Stage 1→2: Friction DR is stable; Stage 2 adds mild mass/CoM/leg-mass variation.
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 1  # Stage 1: ground friction. Stage 2 adds mild base/leg mass and ±5 mm CoM.
+DR_STAGE: int = (
+    2  # Stage 1: ground friction. Stage 2 adds mild base/leg mass and ±5 mm CoM.
+)
 
 
 @configclass
@@ -109,10 +111,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #   full range [0.06, 0.35] rad. At GPO start (beta_t=0.1), sigmoid(0)=0.5
     #   → init amp = (0.06+0.35)/2 = 0.205 rad — a valid trot stride.
     # Hip: same max as old HIP_DELTA_SCALE=0.20 rad. Starts near zero (tanh(0)=0).
-    # Calf (SYMMETRIC INIT): front and rear BOTH use [0.40, 0.80] rad in SIM.
-    #   sigmoid(0)=0.5 → init_amp = (0.40+0.80)/2 = 0.60 rad for ALL 4 legs.
-    #   This eliminates the asymmetric init (front=0.60 vs rear=1.025) that caused
-    #   structural forward pitch (tilt_gy > max_roll_pitch) within the first 33 steps.
+    # Calf (SYMMETRIC INIT): front and rear BOTH use [0.40, 1.55] rad in SIM.
+    #   sigmoid(0)=0.5 → init_amp = 0.975 rad for ALL 4 legs. Independent
+    #   swing/stance command caps prevent this amplitude from directly producing
+    #   an unsafe joint excursion.
     #   Hardware mapping: pug_rl_node.py applies its own cubic polynomial per leg,
     #   so rear legs still physically move to their 1.65-rad equivalent on hardware.
     #   The old 1.65 in sim was a hardware-compensation artifact, not a SIM requirement.
@@ -122,7 +124,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
         0.20  # rad (11.46 deg) — dynamic forward/backward center shift
     )
     pmtg_hip_amp_max: float = 0.20  # rad — max lateral hip (unchanged from delta scale)
-    pmtg_hip_command_limit: float = 0.15  # rad — match deployment's physical ±36-PWM cap
+    pmtg_hip_command_limit: float = (
+        0.15  # rad — match deployment's physical ±36-PWM cap
+    )
     pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
     pmtg_calf_amp_max_front: float = (
         1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
@@ -132,11 +136,15 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
     # Bound stance knee flexion independently of swing amplitude: high swing
     # amplitudes should not crouch the robot or drive knees into the ground.
-    pmtg_calf_stance_amp_max: float = 0.50  # rad; conservative pending hardware clearance validation
+    pmtg_calf_stance_amp_max: float = (
+        0.50  # rad; conservative pending hardware clearance validation
+    )
     # Bound the opposite (swing/lift) side separately; front legs were over-lifting
     # in hardware despite using lower calf amplitudes than the rear legs.
-    pmtg_calf_swing_ctrl_limit_front: float = 0.28  # rad; v124 trims peak lift, not stance
-    pmtg_calf_swing_ctrl_limit_rear: float = 0.28  # rad; match front lift limit
+    pmtg_calf_swing_ctrl_limit_front: float = (
+        0.35  # rad; pass nominal CPG swing waveform
+    )
+    pmtg_calf_swing_ctrl_limit_rear: float = 0.35  # rad; symmetric with front
     ctrl_delay_range_ms = (
         25.0,
         50.0,
@@ -148,8 +156,8 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # When narrowed to (16.9, 23.2ms), the policy degrades to reactive flat shuffling
     # because near-perfect observations make minimal-amplitude corrections sufficient.
     max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
-    max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 0
+    max_yaw_rate = 2.0  # rad/s - terminates episode if robot spins wildly out of control (>115 deg/s)
+    resume_start_iter: int = 2000
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -166,10 +174,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         1.5  # Increased to force precise heading tracking and eliminate drift
     )
     rew_scale_yaw_drift = (
-        -4.5  # Balanced anti-yaw penalty. At -8.0, a 0.9 rad/s wiggle costs -6.5/step
-        # — strong enough to deter circling without overwhelming the velocity signal.
-        # (was -15.0 which may over-constrain the gait; -8.0 keeps the exploit unprofitable
-        # while leaving headroom for legitimate heading corrections).
+        -4.5  # Moderate anti-spin penalty; restore after yaw drift rose with GPO authority.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
         -0.10  # Fresh training value. The -0.20 (v74) is for fine-tuning only — at that scale during

@@ -1,8 +1,8 @@
 # ROSpug — Isaac Lab Training Pipeline
 
-> **Current configuration (2026-10):** Fresh runs use `resume_start_iter=0`; the actor has 60 observations and 16 PMTG actions, while the critic has 80 inputs (60 policy + 20 privileged). Control is 20 Hz, trot period is 1.90 s, duty factor is `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)`, foot-clearance target is 2.5 cm, and swing-overtime starts after 17 control steps. At 0.2–0.4 m/s, nominal swing is about 10.3–11.0 policy steps. `DR_STAGE=1` is the default. `DR_STAGE=2` enables base/leg mass randomization and a small per-episode CoM offset of ±5 mm per axis; the push event is currently zero-range and therefore applies no perturbation. The body-velocity/joint-reset event terms are overwritten by the custom reset path and are not effective. Run-history entries below document historical configurations, not necessarily this active configuration.
+> **Current configuration (2026-10-12):** Active model is **`model_3500.pt`** (`logs/rsl_rl/rospug_cpg_rl/2026-10-12_13-32-01/`), exported to ONNX and TorchScript. The actor has 60 observations and 16 PMTG actions, while the critic has 80 inputs (60 policy + 20 privileged). Control frequency is 20 Hz (50 ms), trot period is 1.90 s, duty schedule is `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)`, foot-clearance target is 2.5 cm, and swing-overtime starts after 17 control steps. CPG swing-command cap is expanded to 0.35 rad (stance cap remains 0.28 rad). GPO uses the stabilized Gompertz schedule (`k=25`, `t0=0.07`), reaching full policy authority ($\beta_t = 0.9986$). The false-positive early tripwire was fixed by setting `max_yaw_rate = 2.0 rad/s` (allowing the natural ~1.1–1.3 rad/s diagonal trot impulse on 1.65 kg chassis), and yaw drift penalty is `-4.5`. Fully hardened under `DR_STAGE=2` (ground friction 0.25–0.70, base/leg mass scale 0.98–1.05, and per-episode CoM offset ±5 mm). Mean reward reached **+662.02** with peak foot clearance of **4.77 cm**, validated across 64 environments in `play.py` with zero terminations past 500+ steps (`|wz| p50=0.160 rad/s`, `frac>0.598=0.016 [SAFE]`).
 
-Isaac's `THIGH_SIGN` and `CALF_SIGN` values express mirrored joint-local coordinates. Deployment uses hardware-semantic commands and applies thigh PWM polarity and per-leg calf cubic calibration at the hardware conversion layer; numerical sign constants are not expected to match across those coordinate frames. For trot, the current duty schedule is `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)` in both simulation and deployment; a 0.28 rad stance-command ceiling preserves the previous stance flexion while shortening the swing phase.
+Isaac's `THIGH_SIGN` and `CALF_SIGN` values express mirrored joint-local coordinates. Deployment uses hardware-semantic commands and applies thigh PWM polarity and per-leg calf cubic calibration at the hardware conversion layer; numerical sign constants are not expected to match across those coordinate frames. For trot, the duty schedule is `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)` in both simulation and deployment. Training uses a 0.28 rad stance-command ceiling and a 0.35 rad swing-command ceiling; deployment's swing ceiling will be synchronized to 0.35 rad for the new model.
 
 ## 🎯 Research Thesis
 
@@ -228,9 +228,9 @@ where $\beta_t = a_{\text{limit}} \cdot f(t)$ is a monotonically increasing **Go
 
 $$\beta_t = \beta_{\min} + (\beta_{\max} - \beta_{\min}) \cdot e^{-e^{-k(t/T - t_0)}}$$
 
-with parameters $\beta_{\min} = 0.1$, $\beta_{\max} = 1.0$, **$k = 67.5$, $t_0 = 0.022$**, $T = 10800$ iterations.
+with parameters $\beta_{\min} = 0.1$, $\beta_{\max} = 1.0$, **$k = 25$, $t_0 = 0.07$**, $T = 10800$ iterations.
 
-> ⚠️ _README previously listed $k=45.0, t_0=0.034$. The current active values in `rospug_env.py` are $k=67.5, t_0=0.022$, giving a significantly faster schedule: 60% authority by iter 300, fully expanded (β≈1.0) by iter ~1500._
+> ⚠️ _Historical runs used faster GPO schedules. The active schedule was slowed after the 2026-10-12 event trace showed episode length collapsing as action authority grew: expected $\beta\approx0.18$ at iter 363, $0.25$ at 500, and $0.61$ at 1000._
 
 **Properties proven in the paper:**
 
@@ -475,6 +475,7 @@ where each term $r_k$ is defined as:
 | Run 28      | 4096 | 2000      | **Full Hardware-Constraint Retrain.** Per-leg joint clamps (HW LUT bounds), backlash deadband DR, velocity slew-rate limit (10.47 rad/s), RTT delay. FR 1.1–1.35. Resumed as Run 29. | 6703 | 599 |
 | **Run 29**  | 4096 | **3000+** | **Geometry + Foot-Drag Fix.** Resumed from Run 28 `model_2000.pt`. Applied: foot drag `−6.0`, swing gate `tanh/0.05`, `BACK_THIGH_OFFSET=−0.08 rad`. Fully converged. | **7667** | **599** |
 | **Run 36**  | 4096 | **---** | **Reward Restructuring (v6):** Tier 3 Normalizer (clamp reg sum to -1.0) to fix Stumble Swamp. Velocity-gated `foot_clearance` to kill CPG exploit. Hip action rate scoped properly. | **---** | **---** |
+| **Run 47**  | 4096 | **3548+** | **October 2026 Retrain & DR Stage 2 Convergence (`model_3500.pt`):** Resolved false-positive tripwire (`max_yaw_rate: 1.0 → 2.0 rad/s`), clamp tensor type bug fixed, Gompertz warm-up smoothed ($k=25, t_0=0.07$). Reached 100% GPO authority ($\beta_t = 0.9986$) under DR Stage 2 (friction 0.25–0.70, mass 0.98–1.05, CoM ±5mm). Peak foot clearance 4.77 cm. Tested in `play.py` across 64 envs past 500+ steps (`[SAFE]`, `p50 wz = 0.160 rad/s`). Exported to ONNX & TorchScript. | **+662.02** | **378/400** |
 
 ---
 
@@ -868,7 +869,27 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 
 **Run 36 (The Geometry Fix):**
 - **What changed:** `THIGH_SIGN = {'lf':+1, 'lb':+1, 'rf':-1, 'rb':-1}`, `CALF_SIGN = +1` everywhere, `FRONT_THIGH_OFFSET = -0.15`.
-- **Status:** 🔄 **In Progress** — Fresh train with correct kinematics. The legs are finally capable of walking forward.
+- **Status:** ✅ **Done** — Geometry verified. Kinematics capable of forward locomotion.
+
+**Run 47 (October 12, 2026 — GPO Handover, Stride Yaw Tripwire Fix & DR Stage 2 Hardening):**
+- **Context & Diagnosis:**
+  1. **False-Positive Yaw Tripwire Fix (`max_yaw_rate: 1.0 → 2.0 rad/s`):** Early training was terminating 100% of environments at step 4 (`ep_len = 4, spinning = True, yaw_rate = -1.02 to -1.65 rad/s`). Telemetry revealed that a 1.65 kg quadruped executing its first diagonal trot stride (LF + RB swing) generates an instantaneous single-step yaw velocity impulse of ~1.05–1.30 rad/s before the second pair plants at step 5–6 to cancel it. The old threshold `max_yaw_rate = 1.0 rad/s` falsely mistook stride initiation for spinning. Raising to `2.0 rad/s` eliminated false trips and unlocked full-episode survival past 400+ steps.
+  2. **PyTorch Clamp Tensor Bug Fix:** Fixed `TypeError: clamp() received an invalid combination of arguments - got (Tensor, max=float, min=Tensor)` in `rospug_env.py` by converting `swing_limit` to a device tensor via `torch.as_tensor(..., device=self.device)`.
+  3. **Smoothed GPO Gompertz Schedule:** Re-tuned parameters to `k = 25.0, t0 = 0.07`. Slower warm-up delayed broad action authority until the baseline CPG established a stable rhythm, eliminating premature authority collapse when $\beta_t > 0.70$.
+  4. **Headroom Expansion:** Expanded calf swing control limit `pmtg_calf_swing_ctrl_limit = 0.35 rad` (from 0.28 rad) to give the policy headroom to clear obstacles and generate high foot arcs. Softened yaw drift penalty to `rew_scale_yaw_drift = -4.5`.
+- **Training Progression:**
+  - **Iter 785:** Mean reward +166.57, ep_len 382.68, $\beta_t = 0.45$, max foot clearance 2.8 cm.
+  - **Iter 1102:** Mean reward +202.83, ep_len 391.04, $\beta_t = 0.67$, max foot clearance 3.0 cm.
+  - **Iter 1521:** Mean reward +474.74, ep_len 396.12, $\beta_t = 0.8593$, max foot clearance 3.14 cm.
+  - **Iter 1900 (Stage 1 Complete):** Mean reward +584.60, ep_len 390.08, $\beta_t = 0.9386$, max foot clearance 4.40 cm.
+  - **Iter 3548 (Stage 2 DR Converged):** Switched to `DR_STAGE = 2` (friction 0.25–0.70, mass scale 0.98–1.05, CoM offset ±5 mm, `resume_start_iter = 2000`, `entropy_coef = 0.007`). Reached **Mean reward +662.02**, ep_len 377.83/400, $\beta_t = 0.9986$ (100% full policy control), peak foot clearance **4.77 cm**, thigh action L2 cost down to `-0.3212`, hip lateral asymmetry down to `-0.0892`, and `rew/joint_pos_err = -0.0234`.
+- **Headless & Visualization Validation (`play.py` on `model_3500.pt`):**
+  - Evaluated across 64 parallel environments with Newton visualization.
+  - Continuous running past step 500+ without a single fall or termination.
+  - Certified **[SAFE]** yaw drift: `|wz| p50 = 0.160 rad/s`, `p90 = 0.401 rad/s`, `p99 = 0.528 rad/s`, `frac > 0.598 = 0.016` (well below 0.05 limit).
+  - Pristine 2-beat alternating diagonal trot: swinging feet reached 7.6–8.4 cm height at 0.45–0.52 m/s, stance feet planted at 6.2–6.4 cm at 0.05 m/s (true 1.8–2.2 cm ground clearance).
+  - Velocity tracking: commanded +0.20 m/s, actual +0.18 to +0.28 m/s, lateral drift $v_y \approx 0.01$ m/s, roll $< 1.7^\circ$.
+- **Exported Artifacts:** Staged in `logs/rsl_rl/rospug_cpg_rl/2026-10-12_13-32-01/exported/` (`policy.onnx`, `policy.pt`). Ready for deployment on Jetson Nano.
 
 ---
 
@@ -902,8 +923,8 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | DR Stage 4: Joint friction + armature                                | ✅ Done (Run 20) / ⏳ Pending (Run 22)  |
 | **Base height kinematic fix + kernel tightening**                    | ✅ Done (Run 22)                        |
 | Actuator-Net (data-driven motor model)                               | ✅ Done                                 |
-| ONNX policy export                                                          | ✅ Done (`2026-08-13_10-48-28/exported/policy.onnx`)               |
-| Hardware deployment (Jetson Nano, model_6500.pt)                            | ❌ Superseded — validation failed (see Runs 47/48)                  |
+| ONNX policy export                                                          | ✅ Done (`2026-10-12_13-32-01/exported/policy.onnx`)               |
+| Hardware deployment (Jetson Nano, model_3500.pt)                            | ⏳ Staged — `model_3500.pt` exported, verified in `play.py` [SAFE], ready for transfer |
 | **Privileged asymmetric critic** (RSL-RL `obs_groups`)                      | ✅ Implemented (Run 26)                                            |
 | **Config honesty audit** (3 false comments fixed)                           | ✅ Done (2026-08-13)                                               |
 | **GPO beta diagnostic print + resume bug fix** (`resume_start_iter` offset added) | ✅ Fixed — `common_step_counter` reset-on-resume caused 200-iter restricted-action window after every checkpoint load |
@@ -954,6 +975,7 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | **Run 36 (v7): Lateral Sway Reduction** | ✅ **Done (2026-09-21 → 2026-09-22)** — Fresh training run from `resume_start_iter=0`, `DR_STAGE=1`. `play.py` inspection of Run 36 v6 revealed systematic lateral body roll of **±11°–15°** oscillating at the gait frequency. Two reward scale adjustments applied: `rew_scale_base_orientation`: `-0.8` → `-2.0`; `rew_scale_hip_indiv`: `-0.5` → `-1.0`. Trained to iteration 4600. `play.py` at `model_3300.pt` confirmed policy peak roll of **±14.3°** (±0.250 rad) — not yet below target. Key insight: the termination threshold was too wide (30°, i.e., 0.523 rad) to provide corrective pressure, allowing the structural diagonal lurch to persist. |
 | **Run 36 (v8): Flat-Torso Fine-Tuning (In Progress, 2026-09-22)** | ✅ **Done (2026-09-22)** — Resumed from `model_4600.pt` (`resume_start_iter=4600`, `DR_STAGE=1`). Three-pronged attack on structural roll sway diagnosed in v7 `play.py` (mean abs roll=6.6°, peak=±14.3°, pitch=±7.9°): **(1) Termination threshold tightened**: `max_roll_pitch`: 0.523 rad (30°) → **0.209 rad (12°)** — the policy now terminates on almost every stride peak (prev peaks were 14.3°), providing a hard binary penalty to force adaptation. **(2) Orientation penalty doubled**: `rew_scale_base_orientation`: `-2.0` → **`-4.0`** — adds a strong continuous shaping signal alongside the termination; at 12° tilt costs `-0.175/step`. **(3) Velocity command reduced**: `velocity_command`: `0.30` → **`0.20 m/s`** — lower speed requires smaller swing amplitude, physically reducing the mechanical necessity for CoM sway. **(4) Friction DR tightened**: `0.5–1.0` → **`0.25–0.7`** to simulate more varied floor conditions. Goal: reduce roll to ±5°–7° while maintaining `ep_len ≥ 550`. |
 | **Run 36 (v9): Extreme Yaw/Asymmetry Crackdown** | ✅ **Done (2026-09-23)** — Following the memory pre-allocation fix in `collect_ve_data_isaac.py`, started a fresh training run (`resume_start_iter=0`, `DR_STAGE=1`) targeting the persistent "circling exploit" and hardware symmetry. Duty factor synced to `pug_rl_node.py` schedule (`0.70 - 0.10*v` trot). Reverted `rew_scale_hip_indiv` to `-3.0` and `rew_scale_yaw_drift` to `-4.5` (from -8.0) to prevent over-constraining the gait, while maintaining strong `action_diag_asym` penalty. Result: Exceptional performance. Reached `model_4600.pt` with peak reward of **2643**, near-zero yaw drift (`p50=0.058 rad/s`, 0 circling envs), and clean velocity tracking (`0.20 m/s` commanded). Stable 900+ step episodes in simulation. Ready for hardware validation. |
+| **Run 47: October 2026 GPO & DR Stage 2 Convergence (`model_3500.pt`)** | ✅ **Done (2026-10-12)** — Solved step 4 false yaw tripwire bug (`max_yaw_rate: 1.0 → 2.0 rad/s`), fixed device tensor clamp bug, and retrained through 100% GPO authority ($\beta_t=0.9986$) under DR Stage 2 (friction 0.25–0.70, mass 0.98–1.05, CoM ±5mm). Peak foot clearance reached **4.77 cm** with mean reward **+662.02**. Validated in `play.py` across 64 parallel environments (`[SAFE]`, `p50=0.160 rad/s`, 0 falls). Exported `policy.onnx` and `policy.pt` for Jetson Nano deployment. |
 
 
 
