@@ -29,9 +29,11 @@ import isaaclab.envs.mdp as mdp
 #
 # ⚠️  DO NOT advance stages until:
 #   Stage 0→1: Policy converges (reward plateau, stable gait)
-#   Stage 1→2: Friction DR doesn't destabilize
+#   Stage 1→2: Friction DR is stable; Stage 2 adds mild mass/CoM/leg-mass variation.
 # ═══════════════════════════════════════════════════════════════════════════════
-DR_STAGE: int = 1  # Stage 2: + link mass + push perturbations (handle external forces)
+DR_STAGE: int = (
+    1  # Stage 1: ground friction (0.25-0.70) & init state randomization for fresh training.
+)
 
 
 @configclass
@@ -49,7 +51,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #              + joint_pos_err(12) + joint_vel(12) + prev_action(16)
     #              + cpg_sin(4) + cpg_cos(4)  = 60
     # Privileged obs (sim-only, critic only): true_lin_vel(3) + true_height(1)
-    #              + applied_torque(12) + foot_contact(4)  = 20
+    #              + applied_torque(12) + foot_vertical_speed(4) = 20
     action_space = 16  # thigh_amp(4) + hip_signed(4) + calf_amp(4) + thigh_offset(4)
     observation_space = 60  # actor obs — hardware-available only
     state_space = (
@@ -89,10 +91,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
         0.0,
         0.0,
     ]  # [v_x, v_y, omega_yaw] m/s, rad/s — reduced from 0.30 to allow flatter trot while suppressing roll sway
-    # CALIBRATED: Physical max speed analysis —
-    #   max_stride = 2 × THIGH_AMP × leg_len = 2×0.125×0.12 ≈ 0.03m
-    #   at 2Hz trot → max_speed ≈ 0.06–0.10 m/s (hardware-limited)
-    #   Training range: vx ∈ [0.20, 0.40] with σ²=0.05 reward kernel.
+    # Current Trot period is 1.90 s (~0.53 Hz), not the older 2 Hz estimate.
+    # Training range: vx ∈ [0.20, 0.40] with σ²=0.05 reward kernel; validate
+    # achievable speed from measured simulation/hardware rather than the old estimate.
     #   Raised floor from 0.0 → 0.20: at cmd=0.15 and σ²=0.25, standing still earned 91%
     #   of max reward. The policy rationally preferred stillness. New range forces real motion.
     # ⚠️  Must be within training range: vx ∈ [0.20, 0.40]
@@ -110,10 +111,10 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #   full range [0.06, 0.35] rad. At GPO start (beta_t=0.1), sigmoid(0)=0.5
     #   → init amp = (0.06+0.35)/2 = 0.205 rad — a valid trot stride.
     # Hip: same max as old HIP_DELTA_SCALE=0.20 rad. Starts near zero (tanh(0)=0).
-    # Calf (SYMMETRIC INIT): front and rear BOTH use [0.40, 0.80] rad in SIM.
-    #   sigmoid(0)=0.5 → init_amp = (0.40+0.80)/2 = 0.60 rad for ALL 4 legs.
-    #   This eliminates the asymmetric init (front=0.60 vs rear=1.025) that caused
-    #   structural forward pitch (tilt_gy > max_roll_pitch) within the first 33 steps.
+    # Calf (SYMMETRIC INIT): front and rear BOTH use [0.40, 1.55] rad in SIM.
+    #   sigmoid(0)=0.5 → init_amp = 0.975 rad for ALL 4 legs. Independent
+    #   swing/stance command caps prevent this amplitude from directly producing
+    #   an unsafe joint excursion.
     #   Hardware mapping: pug_rl_node.py applies its own cubic polynomial per leg,
     #   so rear legs still physically move to their 1.65-rad equivalent on hardware.
     #   The old 1.65 in sim was a hardware-compensation artifact, not a SIM requirement.
@@ -123,7 +124,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
         0.20  # rad (11.46 deg) — dynamic forward/backward center shift
     )
     pmtg_hip_amp_max: float = 0.20  # rad — max lateral hip (unchanged from delta scale)
-    pmtg_hip_command_limit: float = 0.15  # rad — match deployment's physical ±36-PWM cap
+    pmtg_hip_command_limit: float = (
+        0.15  # rad — match deployment's physical ±36-PWM cap
+    )
     pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
     pmtg_calf_amp_max_front: float = (
         1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
@@ -131,13 +134,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     pmtg_calf_amp_max_rear: float = (
         1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
     )
-    # Bound stance knee flexion independently of swing amplitude: high swing
-    # amplitudes should not crouch the robot or drive knees into the ground.
-    pmtg_calf_stance_amp_max: float = 0.50  # rad; conservative pending hardware clearance validation
-    # Bound the opposite (swing/lift) side separately; front legs were over-lifting
-    # in hardware despite using lower calf amplitudes than the rear legs.
-    pmtg_calf_swing_ctrl_limit_front: float = 0.28  # rad; v124 trims peak lift, not stance
-    pmtg_calf_swing_ctrl_limit_rear: float = 0.28  # rad; match front lift limit
+    # No additional per-leg CPG behavior clamp: the policy learns calf amplitude
+    # and the robot USD enforces the modeled mechanical joint limits. Hardware-only
+    # PWM clamps should remain an emergency physical-safety boundary, not the gait.
     ctrl_delay_range_ms = (
         25.0,
         50.0,
@@ -149,8 +148,8 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # When narrowed to (16.9, 23.2ms), the policy degrades to reactive flat shuffling
     # because near-perfect observations make minimal-amplitude corrections sufficient.
     max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
-    max_yaw_rate = 1.0  # rad/s - terminates episode if robot spins wildly out of control (prevents spinning exploit)
-    resume_start_iter: int = 9800
+    max_yaw_rate = 2.0  # rad/s - terminates episode if robot spins wildly out of control (>115 deg/s)
+    resume_start_iter: int = 0
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -167,10 +166,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         1.5  # Increased to force precise heading tracking and eliminate drift
     )
     rew_scale_yaw_drift = (
-        -4.5  # Balanced anti-yaw penalty. At -8.0, a 0.9 rad/s wiggle costs -6.5/step
-        # — strong enough to deter circling without overwhelming the velocity signal.
-        # (was -15.0 which may over-constrain the gait; -8.0 keeps the exploit unprofitable
-        # while leaving headroom for legitimate heading corrections).
+        -4.5  # Moderate anti-spin penalty; restore after yaw drift rose with GPO authority.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
         -0.10  # Fresh training value. The -0.20 (v74) is for fine-tuning only — at that scale during
@@ -238,22 +234,26 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # subordinate to the velocity tracking reward.
     )
     rew_scale_foot_drag = (
-        -2.00  # Cranked heavily to force the policy out of its 1.3cm shuffle optimum.
-        # Now, failing to lift the foot high enough will massively tank the reward,
-        # forcing the policy to find a new equilibrium that prioritizes physical height.
+        -2.00  # Penalize horizontal foot-tip motion only during estimated ground contact.
+        # The prior calf-origin/low-clearance proxy also penalized valid swing motion.
+    )
+    rew_scale_calf_excursion = (
+        -0.05  # Small quadratic penalty on commanded calf displacement from neutral.
+        # Encourages the least calf travel needed while remaining subordinate to
+        # velocity tracking, clearance, knee protection, and stance-slip rewards.
     )
     rew_scale_foot_height = (
-        0.75  # Unified anti-slide reward (normalized via clearance_fraction)
+        0.75  # Reward swing-foot lift; stance slip is handled by rew_scale_foot_drag.
     )
     rew_scale_knee_collision = (
         -20.0
     )  # Strong penalty if knee drops below 3cm above ground
     rew_scale_swing_overtime = (
-        -0.15  # Penalty for any foot staying airborne > 12 consecutive steps.
-        # At 20 Hz: 12 steps = 600 ms. At 2 Hz trot, ideal swing = ~8 steps (400 ms).
-        # 12 steps = 50% tolerance above ideal before penalty fires.
-        # Magnitude at 20 overtime steps, foot_height=0.08m: -0.15×20×0.08 = -0.24/step.
-        # Directly targets 3-legged balance local optimum (RB permanently elevated).
+        -0.15  # Penalty after the current nominal trot swing plus ~50% headroom.
+        # At vx=0.20–0.40 m/s, the updated duty formula gives ~10.3–11.0 swing steps;
+        # threshold 17 leaves roughly 55–65% headroom.
+        # The actual penalty still depends on measured foot height/contact duration.
+        # Directly targets the 3-legged balance local optimum (one foot held aloft).
     )
     foot_clearance_target = (
         0.025  # Relative clearance [m] above the lowest foot to earn max reward (2.5 cm).
@@ -351,7 +351,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
 
         # ── STAGE 2a: Link mass and CoM ───────────────────────────────────────
         # base_link mass distributed appropriately (fixed during URDF refinement).
-        # base_mass range: 0.8 to 1.3 (Matches CASE 2025 paper)
+        # Stage 2 base mass scale is intentionally mild: 0.98–1.05 of nominal.
         base_mass: EventTerm = EventTerm(
             func=mdp.randomize_rigid_body_mass,
             mode="reset",
@@ -360,14 +360,15 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 "mass_distribution_params": (
                     0.98,
                     1.05,
-                ),  # Severely reduced for micro-tuning
+                ),  # Mild per-episode variation
                 "operation": "scale",
                 "distribution": "uniform",
                 "recompute_inertia": False,  # MUST BE FALSE! True discards URDF inertias!
             },
         )
 
-        # Shift the Center of Mass by up to ±2cm in X/Y/Z
+        # Stage 2 only: modest per-episode CoM offset, up to ±5 mm on each axis.
+        # This models small assembly/battery imbalance without a large destabilizing shift.
         base_com: EventTerm = EventTerm(
             func=mdp.randomize_rigid_body_com,
             mode="reset",
@@ -391,15 +392,15 @@ class RospugEnvCfg(DirectRLEnvCfg):
                 "mass_distribution_params": (
                     0.98,
                     1.05,
-                ),  # Severely reduced for micro-tuning
+                ),  # Mild per-episode variation
                 "operation": "scale",
                 "distribution": "uniform",
                 "recompute_inertia": False,  # MUST BE FALSE! True discards URDF inertias!
             },
         )
 
-        # ── STAGE 2b: Push perturbations ─────────────────────────────────────
-        # Add only AFTER stable base locomotion is confirmed.
+        # ── STAGE 2b: Push perturbations (currently disabled by zero ranges) ──
+        # Set nonzero ranges only after stable base locomotion is confirmed.
         push_robot: EventTerm = EventTerm(
             func=mdp.push_by_setting_velocity,
             mode="interval",

@@ -38,6 +38,18 @@ def to_tensor(x):
 
 from .rospug_env_cfg import RospugEnvCfg
 
+# Hardware-calibrated calf command bounds, expressed as semantic joint-control
+# radians relative to each servo's neutral. Derived from the per-servo physical
+# end-stops with a 30-PWM safety margin, using the measured cubic PWM/angle fits:
+# FL/ID6 400..630, FR/ID3 370..660, BL/ID12 385..590, BR/ID9 375..620.
+# These are actuator safety limits, not per-leg gait-shaping clamps.
+CALF_CTRL_SAFE_LIMITS = {
+    "lf": (-0.5960, 0.4583),
+    "rf": (-0.7847, 0.6002),
+    "lb": (-0.4408, 0.5199),
+    "rb": (-0.5401, 0.6100),
+}
+
 
 class RospugEnv(DirectRLEnv):
     cfg: RospugEnvCfg
@@ -94,10 +106,26 @@ class RospugEnv(DirectRLEnv):
 
         # Calf body indices in robot.data.body_pos_w / body_vel_w
         # Resolved after super().__init__() which calls _setup_scene.
-        # Body ordering matches USD: lf_calf, lb_calf, rf_calf, rb_calf
-        self.calf_body_indices, _ = self.robot.find_bodies(".*calf_Link.*")
-        # Thigh body positions = physical knee joint location (where thigh meets calf)
-        self.thigh_body_indices, _ = self.robot.find_bodies(".*thigh_Link.*")
+        # Explicitly mapped in LEG_ORDER = ['lf', 'lb', 'rf', 'rb'] from USD hierarchy:
+        LEG_CALF_MAP = {"lf": "calf_Link_2", "lb": "calf_Link_4", "rf": "calf_Link_1", "rb": "calf_Link_3"}
+        LEG_THIGH_MAP = {"lf": "thigh_Link_2", "lb": "thigh_Link_4", "rf": "thigh_Link_1", "rb": "thigh_Link_3"}
+        self.calf_body_indices = [self.robot.find_bodies(f".*{LEG_CALF_MAP[leg]}.*")[0][0] for leg in LEG_ORDER]
+        self.thigh_body_indices = [self.robot.find_bodies(f".*{LEG_THIGH_MAP[leg]}.*")[0][0] for leg in LEG_ORDER]
+
+        # Local foot tip position relative to calf link origin
+        # Derived from exact USD collision mesh geometry in pug_v5.usd:
+        # LF (calf_Link_2) & LB (calf_Link_4): Leg axis extends along local +Y to +0.0945m
+        # RF (calf_Link_1) & RB (calf_Link_3): Leg axis extends along local +X to +0.0945m
+        # Distal contact sphere is radius 10mm centered at 0.0909m.
+        self.local_foot = torch.tensor(
+            [
+                [0.0, 0.0945, -0.0038],  # LF (calf_Link_2)
+                [0.0, 0.0945, -0.0038],  # LB (calf_Link_4)
+                [0.0945, 0.0, -0.0038],  # RF (calf_Link_1)
+                [0.0945, 0.0, -0.0038],  # RB (calf_Link_3)
+            ],
+            device=self.device,
+        )
 
         # Dynamically map joints based on Isaac Lab's internal sorting
         self.dynamic_joint_idx = {}
@@ -166,7 +194,8 @@ class RospugEnv(DirectRLEnv):
         # asymptotically while being structurally equivalent (same IS ratio).
         #
         # Gompertz curve: βt = β_min + (β_max - β_min) * exp(-exp(-k*(t/T - t0)))
-        #   k=67.5, t0=0.022 => At T=10800, reaches 34% authority at iter 200, 60% at iter 333, and 100% by iter 2000.
+        #   Slower warm-up (k=25, t0=0.07): beta≈0.18 at iter 363 and ≈0.25 at 500,
+        #   delaying broad action authority until the base CPG has time to stabilize.
         T = float(self.cfg.max_iterations)  # total planned iterations
         # ⚠️ BUG-FIX (resume): common_step_counter resets to 0 when resuming from a
         # checkpoint even though the policy is already at iteration N. This caused the
@@ -184,7 +213,7 @@ class RospugEnv(DirectRLEnv):
             iters_per_diag = int(self.cfg.num_steps_per_env * 100)
             
         t = steps_taken / float(self.cfg.num_steps_per_env) + float(self.cfg.resume_start_iter)
-        k, t0 = 67.5, 0.022
+        k, t0 = 25.0, 0.07
         beta_min, beta_max = 0.1, 1.0
         f_t = math.exp(-math.exp(-k * (t / T - t0)))
 
@@ -196,7 +225,7 @@ class RospugEnv(DirectRLEnv):
             beta_t = beta_min + (beta_max - beta_min) * f_t
 
         # DIAGNOSTIC — prints every 100 RSL-RL iterations to verify beta schedule.
-        # Remove once confirmed: expect beta_t≈0.34 at iter 300, ≈0.60 at iter 500, and ≈0.99 at iter 1500.
+        # Expected: beta_t≈0.18 at iter 363, ≈0.25 at 500, and ≈0.61 at 1000.
         if self.num_envs >= 100 and self.common_step_counter % iters_per_diag == 0:
             print(
                 f"[GPO] step={self.common_step_counter:,} "
@@ -223,7 +252,7 @@ class RospugEnv(DirectRLEnv):
         # GPO init: sigmoid(0)=0.5, tanh(0)=0 at beta_t=0.1 start:
         #   thigh_amp  ≈ (0.06+0.35)/2 = 0.205 rad  (valid trot)
         #   hip_signed ≈ 0.0 rad                    (no lateral bias)
-        #   calf_amp   ≈ 0.60 rad front, 1.025 rad rear
+        #   calf_amp   ≈ 0.975 rad for all four legs (bounds [0.40, 1.55])
         thigh_logits = safe_actions[:, 0:4]
         hip_logits   = safe_actions[:, 4:8]
         calf_logits  = safe_actions[:, 8:12]
@@ -369,9 +398,9 @@ class RospugEnv(DirectRLEnv):
             # so total stance coverage = 2*duty < 1.0 → FLIGHT PHASE where all 4 legs
             # are airborne simultaneously. At v=0.30: duty=0.425 → 120ms free-fall → 7cm drop
             # → guaranteed collapse.
-            # Synced with pug_rl_node.py (v52: 0.65 - 0.70 for trot, less air time).
+            # 75% nominal support shortens swing time; synced with hardware node.
             # Higher duty factor = longer stance, shorter swing → more stable ground contact.
-            dynamic_duty_factor = torch.clamp(0.70 - 0.10 * v, 0.65, 0.70)
+            dynamic_duty_factor = torch.clamp(0.75 - 0.10 * v, 0.70, 0.75)
             # NOTE: back_calf_amp_mult REMOVED — PMTG calf_amp[:,i] carries per-leg
             # amplitude directly; the 2.0625× rear multiplier is no longer needed.
         else:
@@ -423,26 +452,24 @@ class RospugEnv(DirectRLEnv):
             # FRONT_THIGH_OFFSET MUST be 0.0 — any nonzero value inside ts*(amp*theta+offset)
             # self-cancels: ts*offset = +0.15 for lf (ts=-1), -0.15 for rf (ts=+1),
             # which exactly undoes the init_state ±0.15 lean, producing straight legs.
+            # Deployment uses a shared forward-positive hardware command; its left/right
+            # PWM conversion supplies the equivalent mirrored-coordinate transform.
             curr_thigh_offset = thigh_offset[:, i]
             ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + curr_thigh_offset)
 
-            # Calf: swing phase folds the knee up; stance phase holds a bent position.
-            # For rear legs, c_amp=1.65 gives swing clearance but also drives stance TOO DEEP,
-            # forcing the rear knees into the ground (physically observed in v43 hardware run).
-            # Swing: rear legs use full c_amp (1.65 rad) for clearance.
+            # Calf amplitude is policy-controlled in both stance and swing. The old
+            # fixed 0.50-rad stance ceiling and ±0.28/0.35 waveform clips meant the
+            # policy could not learn a support extension appropriate to each leg;
+            # deployment then needed separate hand-tuned per-servo behavior clamps.
+            # Let the policy use its learned amplitude. Clip only to measured,
+            # per-servo physical-safe command bounds (not the old narrow behavior
+            # windows); the USD joint limits alone are much wider than hardware.
             # Positive calf phase is swing/lift; negative phase is stance/support.
-            # Bound those sides independently to limit front over-lift and rear
-            # knee strikes without coupling either limit to the learned c_amp.
-            stance_amp = torch.clamp(c_amp, max=self.cfg.pmtg_calf_stance_amp_max)
-            stance_limit = stance_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
-            swing_limit = (
-                self.cfg.pmtg_calf_swing_ctrl_limit_front
-                if leg in ("lf", "rf")
-                else self.cfg.pmtg_calf_swing_ctrl_limit_rear
-            )
             calf_wave = c_amp * theta[:, cpg_calf] - calf_offset
-            ctrl[:, j_calf] = cs * torch.clamp(
-                calf_wave, min=-stance_limit, max=swing_limit
+            calf_ctrl = cs * calf_wave
+            calf_safe_min, calf_safe_max = CALF_CTRL_SAFE_LIMITS[leg]
+            ctrl[:, j_calf] = torch.clamp(
+                calf_ctrl, min=calf_safe_min, max=calf_safe_max
             )
 
         return ctrl
@@ -511,9 +538,10 @@ class RospugEnv(DirectRLEnv):
                 - to_tensor(self.robot.data.joint_pos)
             )
 
-        # Foot contact proxy: use calf body Z-velocity magnitude as a 0–1 proxy.
-        # ~0 when foot is planted (low velocity), positive during swing.
-        foot_contact_proxy = (
+        # Privileged vertical-motion feature for each calf body. This is not a
+        # contact measurement; the slip reward separately estimates contact from
+        # foot-tip height and vertical speed.
+        foot_vertical_speed_proxy = (
             to_tensor(self.robot.data.body_lin_vel_w)[:, self.calf_body_indices, 2]
             .abs()
             .clamp(0.0, 1.0)
@@ -524,7 +552,7 @@ class RospugEnv(DirectRLEnv):
                 true_lin_vel,  # 3
                 true_height,  # 1
                 applied_torque,  # 12
-                foot_contact_proxy,  # 4
+                foot_vertical_speed_proxy,  # 4
             ),
             dim=-1,
         )  # [N, 20]
@@ -554,24 +582,36 @@ class RospugEnv(DirectRLEnv):
         ]  # (N,4,4)
 
         # Local foot tip position relative to calf link origin
-        local_foot = torch.zeros_like(calf_pos_w)
-        local_foot[:, :, 2] = -0.114
+        local_foot_exp = self.local_foot.unsqueeze(0).expand(self.num_envs, -1, -1)
 
         # Rotate local foot pos to world frame
         world_foot_offset_flat = math_utils.quat_apply(
-            calf_quat_w.reshape(-1, 4), local_foot.reshape(-1, 3)
+            calf_quat_w.reshape(-1, 4), local_foot_exp.reshape(-1, 3)
         )
         world_foot_offset = world_foot_offset_flat.reshape(-1, 4, 3)
 
         # Add to calf origin to get exact foot tip world position
         foot_pos_w = calf_pos_w + world_foot_offset
-        foot_height = foot_pos_w[:, :, 2]  # (N,4) exact individual foot Z heights
+        # Ground-referenced clearance: ground plane is at world Z = 0.00m.
+        # In settled static pose, the distal tip vertex is at Z ~ 0.0038m as the rounded rubber
+        # sphere rests on the ground plane at Z=0. Subtracting this resting baseline produces
+        # true 0.00m on the floor and exact physical lift above ground during swing.
+        foot_clearance = torch.clamp(foot_pos_w[:, :, 2] - 0.0038, min=0.0)
 
-        # XY speed of each calf body — high when swinging, ~0 when in stance.
-        calf_vel_w = to_tensor(self.robot.data.body_vel_w)[
-            :, self.calf_body_indices, :2
-        ]  # (N,4,2)
-        calf_xy_speed = torch.norm(calf_vel_w, dim=-1)  # (N,4)
+        # Exact foot-tip world velocity: calf-link linear velocity plus angular
+        # velocity crossed with the rotated calf-to-foot offset. Using the calf
+        # origin alone underestimates/overestimates slip as the linkage rotates.
+        calf_vel_w = to_tensor(self.robot.data.body_lin_vel_w)[
+            :, self.calf_body_indices, :
+        ]  # (N,4,3)
+        calf_ang_vel_w = to_tensor(self.robot.data.body_ang_vel_w)[
+            :, self.calf_body_indices, :
+        ]  # (N,4,3)
+        foot_vel_w = calf_vel_w + torch.linalg.cross(
+            calf_ang_vel_w, world_foot_offset, dim=-1
+        )
+        foot_xy_speed = torch.norm(foot_vel_w[:, :, :2], dim=-1)  # (N,4)
+        foot_z_speed = foot_vel_w[:, :, 2].abs()  # (N,4)
 
         # Knee height = Z of thigh body (the joint connecting thigh→calf IS the knee)
         thigh_pos_w = to_tensor(self.robot.data.body_pos_w)[
@@ -579,17 +619,15 @@ class RospugEnv(DirectRLEnv):
         ]  # (N,4,3)
         knee_height = thigh_pos_w[:, :, 2]  # (N,4) physical knee Z heights
 
-        # ── Play.py diagnostic: print per-leg foot heights ───────────────────
+        # ── Play.py diagnostic: print per-leg foot clearance ─────────────────
         if self.num_envs < 100 and self.common_step_counter % 11 == 0:
-            # calf_body_indices order: find_bodies returns alphabetical
-            # → [lb_calf, lf_calf, rb_calf, rf_calf] (index 0,1,2,3)
             body_names = [self.robot.data.body_names[i] for i in self.calf_body_indices]
-            h = foot_height[0]  # env 0
-            s = calf_xy_speed[0]
+            h = foot_clearance[0]  # env 0
+            s = foot_xy_speed[0]
             print(f"[FOOT] step={self.common_step_counter:5d} | ", end="")
             for idx, name in enumerate(body_names):
                 print(
-                    f"{name.replace('_Link','').replace('_calf','')}_ft={h[idx].item()*100:.1f}cm(spd={s[idx].item():.2f}) ",
+                    f"{name.replace('_Link','').replace('_calf','')}_clr={h[idx].item()*100:.1f}cm(spd={s[idx].item():.2f}) ",
                     end="",
                 )
             print()
@@ -611,17 +649,9 @@ class RospugEnv(DirectRLEnv):
                 f"roll={roll_est:+.3f} pitch={pitch_est:+.3f}"
             )
 
-        # ── Foot relative height calculation ──────────────────────────────────
-        # Absolute Z height varies from 3-5cm when feet are on the ground due to
-        # kinematic offsets. We compute 'relative' height by finding the lowest foot
-        # (which must be touching the ground) and subtracting its height.
-        # This gives true clearance: ~0cm for stance, >1.5cm for swing.
-        ground_level = torch.min(foot_height, dim=1, keepdim=True).values
-        relative_foot_height = foot_height - ground_level
-
-        # ── Swing overtime counter update ─────────────────────────────────────
-        # A foot is "in swing" when it is > 1.5cm above the lowest foot.
-        is_airborne = (relative_foot_height > 0.015).float()  # (N,4)
+        # ── Foot clearance & swing tracking ───────────────────────────────────
+        # A foot is airborne when its clearance above ground plane exceeds 1.0 cm.
+        is_airborne = (foot_clearance > 0.010).float()  # (N,4)
         self.swing_steps = (self.swing_steps + 1.0) * is_airborne
 
         rews = compute_rewards(
@@ -645,6 +675,7 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_hip_indiv,
             self.cfg.rew_scale_hip_lateral_asym,
             self.cfg.rew_scale_action_l2,
+            self.cfg.rew_scale_calf_excursion,
             self.cfg.foot_clearance_target,
             self.cfg.knee_clearance_target,
             self.velocity_command,
@@ -659,8 +690,11 @@ class RospugEnv(DirectRLEnv):
             self.actions,
             self.previous_actions,
             self.reset_terminated,
-            relative_foot_height,
-            calf_xy_speed,
+            foot_clearance,
+            foot_xy_speed,
+            foot_z_speed,
+            joint_pos_target[:, self.calf_joint_indices]
+            - to_tensor(self.robot.data.default_joint_pos)[:, self.calf_joint_indices],
             knee_height,
             self.swing_steps,
         )
@@ -686,6 +720,7 @@ class RospugEnv(DirectRLEnv):
             "rew/joint_pos_err":   rews.joint_pos_err.mean().item(),
             "rew/foot_clearance":  rews.foot_clearance.mean().item(),
             "rew/foot_drag":       rews.foot_drag.mean().item(),
+            "rew/calf_excursion":  rews.calf_excursion.mean().item(),
             "rew/foot_height":     rews.foot_height.mean().item(),
             "rew/knee_collision":  rews.knee_collision.mean().item(),
             "rew/swing_overtime":  rews.swing_overtime.mean().item(),
@@ -696,17 +731,17 @@ class RospugEnv(DirectRLEnv):
             "gpo/beta_t":          self._beta_t,
         }
 
-        # Compute diagnostic metrics for moving feet
-        max_rel_h = relative_foot_height.max().item()
-        moving_mask = calf_xy_speed > 0.10
-        if moving_mask.any():
-            mean_clearance = relative_foot_height[moving_mask].mean().item()
-            frac_above_target = (relative_foot_height[moving_mask] > self.cfg.foot_clearance_target).float().mean().item()
+        # Compute diagnostic metrics for moving airborne feet
+        max_clr = foot_clearance.max().item()
+        airborne_moving_mask = (foot_clearance > 0.010) & (foot_xy_speed > 0.10)
+        if airborne_moving_mask.any():
+            mean_clearance = foot_clearance[airborne_moving_mask].mean().item()
+            frac_above_target = (foot_clearance[airborne_moving_mask] > self.cfg.foot_clearance_target).float().mean().item()
         else:
             mean_clearance = 0.0
             frac_above_target = 0.0
             
-        self.extras["log"]["metrics/max_foot_height"] = max_rel_h
+        self.extras["log"]["metrics/max_foot_height"] = max_clr
         self.extras["log"]["metrics/moving_foot_clearance"] = mean_clearance
         self.extras["log"]["metrics/frac_feet_above_target"] = frac_above_target
 
@@ -805,9 +840,8 @@ class RospugEnv(DirectRLEnv):
         # Only log terminations due to physical failure, not timeouts
         terminated = collapsed | over_tilted | knee_collision | spinning
 
-        # Debug print: termination state + start height + episode length
-        # Used to verify Bug-1 hypothesis: episode length should be UNCORRELATED
-        # with starting height if the dead-zone (not strategic falling) was the cause.
+        # Log the exact termination predicate; TensorBoard averages alone cannot
+        # distinguish brief yaw/tilt spikes from a physical collapse.
         if terminated.any():
             env_idx = terminated.nonzero(as_tuple=True)[0][0]
             if self.common_step_counter % 10 == 0:
@@ -820,7 +854,12 @@ class RospugEnv(DirectRLEnv):
                     f"| ep_len={ep_len} "
                     f"| tilt_gx={grav_tensor[env_idx,0].item():.3f} "
                     f"| tilt_gy={grav_tensor[env_idx,1].item():.3f} "
-                    f"| min_knee={torch.min(knee_height[env_idx]).item():.3f}"
+                    f"| min_knee={torch.min(knee_height[env_idx]).item():.3f} "
+                    f"| collapsed={collapsed[env_idx].item()} "
+                    f"| over_tilted={over_tilted[env_idx].item()} "
+                    f"| knee_collision={knee_collision[env_idx].item()} "
+                    f"| spinning={spinning[env_idx].item()} "
+                    f"| yaw_rate={ang_vel_b[env_idx,2].item():+.3f}"
                 )
 
         return terminated, time_out
@@ -882,10 +921,10 @@ class RospugEnv(DirectRLEnv):
         # policy receives a consistent, visible velocity goal to track.
         if self.num_envs >= 100:
             num_reset = len(env_ids)
-            # Train only for forward motion: vx ∈ [0.0, 0.20]
+            # Train only for forward motion: vx ∈ [0.20, 0.40] m/s.
             # CRITICAL: Reduced from [0.0, 0.8]. Physical analysis:
             #   max stride = 2 × THIGH_AMP × leg_len = 2×0.375×0.12 = 0.09m (with RL amplitude boost)
-            #   at 2 Hz trot: max speed ≈ 0.09m × 2 = 0.18 m/s
+            #   Current trot period is 1.90 s (~0.53 Hz); old 2 Hz speed estimate is stale.
             # Training on 0.60–0.80 m/s is PHYSICALLY IMPOSSIBLE for this robot, causing
             # frustration dynamics where the policy abandons velocity tracking entirely.
             # Raised floor from 0.0 → 0.20 so every episode demands real forward motion.
@@ -907,6 +946,7 @@ _RewardTerms = namedtuple(
         "yaw_drift", "action_rate", "torque",
         "base_height", "base_orientation", "joint_deviation", "joint_pos_err",
         "foot_clearance", "foot_drag", "foot_height",
+        "calf_excursion",
         "knee_collision", "swing_overtime", "action_diag_asym", "hip_indiv", "action_l2",
         "hip_lateral_asym",
     ],
@@ -934,6 +974,7 @@ def compute_rewards(
     rew_scale_hip_indiv: float,
     rew_scale_hip_lateral_asym: float,
     rew_scale_action_l2: float,
+    rew_scale_calf_excursion: float,
     foot_clearance_target: float,
     knee_clearance_target: float,
     velocity_command: torch.Tensor,
@@ -949,7 +990,9 @@ def compute_rewards(
     previous_actions: torch.Tensor,
     reset_terminated: torch.Tensor,
     foot_height: torch.Tensor,  # (num_envs, 4)  — z-position of foot tips
-    calf_xy_speed: torch.Tensor,  # (num_envs, 4)  — XY speed of calf bodies
+    foot_xy_speed: torch.Tensor,  # (num_envs, 4) — world XY speed of foot tips
+    foot_z_speed: torch.Tensor,  # (num_envs, 4) — absolute world Z speed of foot tips
+    calf_target_delta: torch.Tensor,  # (num_envs, 4) — calf targets relative to neutral
     knee_height: torch.Tensor,  # (num_envs, 4)  — Z height of knee joints
     swing_steps: torch.Tensor,  # (num_envs, 4)  — consecutive steps each foot has been airborne
 ) -> "_RewardTerms":
@@ -1025,26 +1068,36 @@ def compute_rewards(
     # Calf-specific torque penalty — L2 on UNSATURATED PD demand: kp*(target-pos)
     # rew_calf_torque deleted
 
-    # ── Foot clearance & drag (Normalized zero-sum formulation) ───────────────
-    # ≈0 for a planted foot; ≈1 once it moves appreciably.
-    swing_gate = torch.tanh(calf_xy_speed / 0.10)
-    
-    # Used for drag penalty: 0 = ground, 1 = at or above target (prevents penalty turning into reward)
-    drag_clearance_fraction = torch.clamp(foot_height / foot_clearance_target, 0.0, 1.0)
-    
-    # Used for height reward: allows policy to earn bonus up to 1.5x target (3.75cm)
-    height_fraction = torch.clamp(foot_height / foot_clearance_target, 0.0, 1.5)
-    
-    # Reward a moving foot that achieves clearance, incentivizing up to 1.5x target
+    # ── Foot clearance & contact-gated slip ───────────────────────────────────
+    # Ground-referenced clearance: foot_height is true clearance above ground plane (Z = 0).
+    # Approximate near-ground contact when foot is close to floor (< 6 mm) with low vertical speed (< 0.08 m/s).
+    swing_gate = torch.tanh(foot_xy_speed / 0.10)
+    contact_height_gate = torch.sigmoid((0.006 - foot_height) / 0.002)
+    contact_vertical_gate = torch.sigmoid((0.08 - foot_z_speed) / 0.02)
+    estimated_contact = contact_height_gate * contact_vertical_gate
+
+    # Clearance reward: active only when foot lifts off ground (> 6mm).
+    # Scales linearly from 0 at 6mm to 1.0 at foot_clearance_target (25mm), with bonus up to 1.5x (37.5mm).
+    clearance_fraction = torch.clamp((foot_height - 0.006) / (foot_clearance_target - 0.006), 0.0, 1.5)
+
+    # Reward moving feet achieving clearance during swing (zero on the floor)
     rew_foot_height = rew_scale_foot_height * torch.sum(
-        swing_gate * height_fraction, dim=1
+        swing_gate * clearance_fraction, dim=1
     )
-    
-    # Directly penalize horizontal movement near the ground
+
+    # Penalize horizontal foot-tip speed only while the foot is likely planted on the ground.
+    # log1p keeps a nonzero gradient even for substantial slip speeds.
     rew_foot_drag = rew_scale_foot_drag * torch.sum(
-        swing_gate * (1.0 - drag_clearance_fraction), dim=1
+        estimated_contact * torch.log1p(foot_xy_speed / 0.10), dim=1
     )
-    
+
+    # Small regularizer on the commanded calf excursion from each leg's neutral.
+    # This discourages excessive bending while allowing larger movements when the
+    # clearance, support, and anti-slip objectives make them worthwhile.
+    rew_calf_excursion = rew_scale_calf_excursion * torch.sum(
+        torch.square(calf_target_delta), dim=1
+    )
+
     # Disable old clearance term to prevent mixing unnormalized signals
     rew_foot_clearance = torch.zeros_like(rew_foot_height)
 
@@ -1055,11 +1108,12 @@ def compute_rewards(
 
     # ── Swing overtime penalty ────────────────────────────────────────────────
     # Penalizes any foot that stays in the air longer than MAX_SWING_STEPS consecutive steps.
-    # At 30 Hz, ideal swing = ~8 steps (250ms at 2Hz trot, 50% duty factor).
-    # Threshold = 12 steps (400ms) — 50% tolerance before penalty fires.
+    # At 20 Hz, 1.90 s period, and vx=0.20–0.40, nominal trot swing is
+    # ~10.3–11.0 steps; the 17-step threshold leaves about 55–65% headroom.
     # This directly targets the 3-legged balance local optimum where RB was permanently elevated.
-    # Magnitude: at 20 overtime steps with foot_height=0.08m: -0.5 * 20 * 0.08 = -0.8/step.
-    MAX_SWING_STEPS = 12.0
+    # At 20 overtime steps and foot_height=0.08m, the raw contribution is
+    # -0.15 * 20 * 0.08 = -0.24 before the reward-tier normalization.
+    MAX_SWING_STEPS = 17.0
     overtime_steps = torch.clamp(swing_steps - MAX_SWING_STEPS, min=0.0)  # (N,4)
     rew_swing_overtime = rew_scale_swing_overtime * torch.sum(
         overtime_steps * torch.clamp(foot_height, min=0.0), dim=1
@@ -1127,6 +1181,7 @@ def compute_rewards(
         + rew_foot_clearance
         + rew_foot_height
         + rew_foot_drag          # direct, uncapped — anti-slide
+        + rew_calf_excursion     # small, direct calf-motion regularizer
         + rew_knee_collision
         + rew_yaw_drift
         + rew_hip_indiv
@@ -1151,6 +1206,7 @@ def compute_rewards(
         joint_pos_err=rew_joint_pos_err,
         foot_clearance=rew_foot_clearance,
         foot_drag=rew_foot_drag,
+        calf_excursion=rew_calf_excursion,
         foot_height=rew_foot_height,
         knee_collision=rew_knee_collision,
         swing_overtime=rew_swing_overtime,

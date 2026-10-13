@@ -50,16 +50,15 @@ BACK_THIGH_OFFSET = (
 )
 
 # ── Gait definitions ────────────────────────────────────────────────
-# Periods from visualize_gaits.py — hardware-validated on physical ROSPug.
-# 0.80s trot = 24 ctrl steps/cycle at 30Hz (safe for servo bandwidth).
-# Isaac Lab's previous 0.50s trot = only 15 steps/cycle (too fast, never HW-validated).
+# Periods from the current hardware baseline: 1.90 s trot = 38 policy steps/cycle
+# at 20 Hz. Older 0.80 s / 0.50 s values assumed 30 Hz or were not hardware-validated.
 # duty_factor is computed dynamically in _cpg_to_joints() based on cmd velocity,
 # so it is NOT stored here.
 GAITS = [
     {
         "name": "Trot",
         "gait_id": 1,
-        "period": 1.40,  # 1.40s provides ~10 control steps for swing at 20Hz
+        "period": 1.90,  # Match the stable ~1.9 s hardware trot baseline.
     },
     {
         "name": "Walk",
