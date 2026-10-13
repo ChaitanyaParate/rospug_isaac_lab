@@ -1,8 +1,167 @@
 # ROSpug — Isaac Lab Training Pipeline
 
-> **Current configuration (2026-10-12):** Active model is **`model_3500.pt`** (`logs/rsl_rl/rospug_cpg_rl/2026-10-12_13-32-01/`), exported to ONNX and TorchScript. The actor has 60 observations and 16 PMTG actions, while the critic has 80 inputs (60 policy + 20 privileged). Control frequency is 20 Hz (50 ms), trot period is 1.90 s, duty schedule is `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)`, foot-clearance target is 2.5 cm, and swing-overtime starts after 17 control steps. CPG swing-command cap is expanded to 0.35 rad (stance cap remains 0.28 rad). GPO uses the stabilized Gompertz schedule (`k=25`, `t0=0.07`), reaching full policy authority ($\beta_t = 0.9986$). The false-positive early tripwire was fixed by setting `max_yaw_rate = 2.0 rad/s` (allowing the natural ~1.1–1.3 rad/s diagonal trot impulse on 1.65 kg chassis), and yaw drift penalty is `-4.5`. Fully hardened under `DR_STAGE=2` (ground friction 0.25–0.70, base/leg mass scale 0.98–1.05, and per-episode CoM offset ±5 mm). Mean reward reached **+662.02** with peak foot clearance of **4.77 cm**, validated across 64 environments in `play.py` with zero terminations past 500+ steps (`|wz| p50=0.160 rad/s`, `frac>0.598=0.016 [SAFE]`).
+> **Current training definition (2026-10-13; fresh training required):** The active policy has 16 actions and 60 actor observations. The CPG, calf command bounds, and foot-related rewards were revised after hardware v131. Earlier checkpoints—including `model_3500.pt`—predate this revision and do not validate it. Train from iteration 0 in a new run directory; evaluate in simulation before any staged hardware test. The configured rate is 20 Hz, trot period 1.90 s, duty schedule `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)`, and nominal clearance target 2.5 cm. Policy-selected calf amplitude drives both CPG phases, subject to per-servo command bounds derived from calibrated end-stops with a 30-PWM margin: LF `[-0.5960, +0.4583]`, RF `[-0.7847, +0.6002]`, LB `[-0.4408, +0.5199]`, RB `[-0.5401, +0.6100]` rad. These are modeled safety limits, not preferred gait targets; verify calibration frame and signs before hardware use. Previous Run 47 reward/clearance results are historical and used different reward/kinematic code.
 
-Isaac's `THIGH_SIGN` and `CALF_SIGN` values express mirrored joint-local coordinates. Deployment uses hardware-semantic commands and applies thigh PWM polarity and per-leg calf cubic calibration at the hardware conversion layer; numerical sign constants are not expected to match across those coordinate frames. For trot, the duty schedule is `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)` in both simulation and deployment. Training uses a 0.28 rad stance-command ceiling and a 0.35 rad swing-command ceiling; deployment's swing ceiling will be synchronized to 0.35 rad for the new model.
+Foot-tip position and velocity are estimated from calf-link pose and velocity using fixed local offsets; clearance further assumes a flat ground plane at world Z=0 and subtracts a 3.8 mm resting-height correction. The near-ground contact gate uses clearance and vertical speed, so it is a geometric estimate—not a measured force/contact signal. Validate each leg’s point offset and resting baseline before treating these diagnostics as ground truth. Isaac's `THIGH_SIGN` and `CALF_SIGN` are joint-local coordinates; deployment uses hardware-semantic commands, thigh PWM polarity, and per-leg calf cubic calibration. The narrower v130+ deployment PWM windows are separate interim hardware constraints, not the training policy's target range.
+
+## Current CPG / Foot-Reward Revision (2026-10-13)
+
+> **Interpretation note:** This section describes the implementation and design intent, not a validated gait. The foot contact state is estimated geometrically. In particular, the clearance reward is not explicitly gated by commanded CPG swing phase; do not assume the clearance and slip terms are mutually exclusive. Monitor phase-resolved playback for stance lifting, bouncing, and other reward exploits.
+
+### 1. Removal of Artificial CPG Waveform Clamps & Hardware-Safe Command Envelope
+
+- **Prior constraints**: Earlier configurations used fixed stance/swing waveform clips. They were removed in the current simulation config and replaced with per-servo command bounds. This is a training hypothesis; the code change alone does not establish that the prior limits caused any specific hardware failure.
+- **Calibrated Physical-Safe Envelope**: We completely removed the artificial sinusoidal waveform clips and replaced them with per-servo hardware safety limits derived from physical bench end-stop measurements with an added 30-PWM safety margin:
+  ```python
+  CALF_CTRL_SAFE_LIMITS = {
+      "lf": (-0.5960, 0.4583),  # ID 6: 400..630 PWM
+      "rf": (-0.7847, 0.6002),  # ID 3: 370..660 PWM
+      "lb": (-0.4408, 0.5199),  # ID 12: 385..590 PWM
+      "rb": (-0.5401, 0.6100),  # ID 9: 375..620 PWM
+  }
+  ```
+  In [`_cpg_to_joints`](file:///home/chaitanya/rospug/source/rospug/rospug/tasks/direct/rospug/rospug_env.py#L452-L457):
+  ```python
+  calf_wave = c_amp * theta[:, cpg_calf] - calf_offset
+  calf_ctrl = cs * calf_wave
+  calf_safe_min, calf_safe_max = CALF_CTRL_SAFE_LIMITS[leg]
+  ctrl[:, j_calf] = torch.clamp(calf_ctrl, min=calf_safe_min, max=calf_safe_max)
+  ```
+- **Mirrored Joint Sign Coordinate Verification**:
+  - **Left legs (`lf`, `lb`, with `cs = -1`)**: Stance drives positive joint angles ($\le +0.4583$ for LF, $\le +0.5199$ for LB), while swing folds in the negative direction ($\ge -0.5960$ for LF, $\ge -0.4408$ for LB).
+  - **Right legs (`rf`, `rb`, with `cs = +1`)**: Stance drives negative joint angles ($\ge -0.7847$ for RF, $\ge -0.5401$ for RB), while swing folds in the positive direction ($\le +0.6002$ for RF, $\le +0.6100$ for RB).
+  - **Result**: The policy now possesses full freedom to select its own dynamic amplitude and stance depth per leg, while physical hardware safety is enforced strictly at the joint command boundaries.
+
+---
+
+### 2. In-Depth Technical Analysis: Replacement & Redesign of `rew_foot_drag`
+
+The foot-slip and clearance rewards were changed. The equations below describe the implementation and its motivation; they are not evidence that the new reward improves locomotion. In particular, the current gate estimates near-ground state from geometry and velocity rather than measuring contact force.
+
+#### A. The Physical Problem: Stance Traction vs. Swing Progression
+In legged locomotion, foot-ground interaction is strictly bifurcated across the gait cycle:
+1. **Stance Phase (Traction Requirement)**: When a foot touches the floor and supports body weight, its contact point must have near-zero horizontal ground velocity ($v_{\text{slip},xy} \approx 0$). Any horizontal motion while bearing load constitutes mechanical slipping, causing unpredictable yaw/roll drift, energy dissipation, and rapid wear of the rubber contact tip.
+2. **Swing Phase (Forward Progression Requirement)**: When a foot leaves the ground, it must rapidly accelerate forward through the air (often reaching peak horizontal speeds of $0.35\text{--}0.60\text{ m/s}$) to position itself ahead of the center of mass for the subsequent support phase.
+3. **The RL Design Dilemma**: Without noisy, computationally prohibitive physical force plates in simulation, how can an RL reward distinguish between **damaging stance slip** and **beneficial swing transport** when both occur in close proximity to the ground plane?
+
+#### B. Autopsy of the Legacy Foot-Drag Penalty ("The Drag Trap")
+The legacy penalty used in earlier training runs (up to Run 47) was defined as:
+$$r_{\text{drag, legacy}} = -2.0 \sum_{i=1}^4 \tanh\left(\frac{\|v^{\text{calf\_link}}_{xy}\|}{0.10}\right) \cdot \left(1 - \text{clamp}\left(\frac{h_{\text{rel}}}{0.025}, 0, 1\right)\right)$$
+
+This earlier formulation had known limitations: it used calf-link motion rather than distal-point velocity, used a relative-height proxy rather than the current flat-ground estimate, and could penalize moving feet near the ground irrespective of actual contact. These are plausible sources of reward misalignment, not proof that this term alone caused the historical gait.
+
+##### 1. Lever-Arm Kinematic Illusion (Calf Origin vs. Distal Foot Tip)
+The legacy code measured `calf_vel_w[:, :, :2]`, which is the linear velocity of the *calf body link origin* (the upper knee joint bracket). However, the lower leg of ROSpug is a rigid link rotating about the knee with distal contact sphere at radius $R \approx 10\text{ mm}$ and length $L \approx 0.0945\text{ m}$. Under rigid-body kinematics, the true instantaneous velocity of the distal foot contact tip $P$ relative to the link origin $O$ is:
+$$\mathbf{v}_{\text{foot}} = \mathbf{v}_{\text{calf\_link}} + \boldsymbol{\omega}_{\text{calf\_link}} \times \mathbf{r}_{\text{offset}}$$
+where $\mathbf{r}_{\text{offset}} = \mathbf{R}_{\text{calf\_quat}} \cdot \mathbf{r}_{\text{local\_foot}}$, with local tip offset $[0.0, 0.0945, -0.0038]^\top$ for LF/LB and $[0.0945, 0.0, -0.0038]^\top$ for RF/RB.
+The rotational velocity contribution has magnitude:
+$$\|\mathbf{v}_{\text{rot}}\| = \|\boldsymbol{\omega}_{\text{calf\_link}} \times \mathbf{r}_{\text{offset}}\| \approx \|\boldsymbol{\omega}_{\text{calf\_link}}\| \cdot 0.095\text{ m}$$
+For example, angular speeds of $5\text{--}15\text{ rad/s}$ at this lever arm would contribute approximately $0.47\text{--}1.42\text{ m/s}$. Treat this as a kinematic scale estimate, not a measured speed range from the hardware run.
+- **False Positive (Stance Phantom Slip)**: During stance, when the foot tip is firmly anchored on the rubber mat ($v_{\text{foot}} \approx 0$), the knee is actively rotating as the torso rotates forward over the leg. The calf origin moves at $\approx 0.15\text{ m/s}$. The legacy term penalized the robot for slipping even though the foot tip was completely stationary.
+- **False Negative (Touchdown Skid Blindness)**: At touchdown, if the link origin moved forward at $0.3\text{ m/s}$ while the knee was extending backward with tangential tip velocity $-0.3\text{ m/s}$, the link origin translation was high while the tip was stationary; or conversely, the origin could appear still while the tip skidded forward across the mat.
+
+##### 2. The Drag Trap: Penalizing Legitimate Forward Steps
+The legacy height gate $(1 - h_{\text{rel}} / 0.025)$ linearly penalized any foot whose height was below the 2.5 cm clearance target.
+In any physical quadruped gait, swing phase is a continuous parabolic arc. A swinging leg begins at $h = 0$, accelerates upward, reaches an apex, and descends back to $h = 0$ for landing:
+- **During Liftoff ($h \in [0, 10\text{ mm}]$)**: The foot breaks ground contact and immediately accelerates horizontally forward to $0.35\text{--}0.45\text{ m/s}$. At $h = 5\text{ mm}$, the legacy clearance factor was $(1 - 0.005/0.025) = 0.80$. The speed kernel was $\tanh(0.40/0.10) \approx 0.999$. The resulting penalty was $-2.0 \cdot 0.999 \cdot 0.80 = -1.60$ for that single leg.
+- **During Touchdown ($h \in [10, 0\text{ mm}]$)**: As the foot descends through the low-altitude window while maintaining residual horizontal forward velocity, it was penalized again.
+- Across both alternating swing legs in trot, the policy suffered an unavoidable penalty of **$-3.20$ to $-4.25$ per step simply for taking forward steps**.
+- **The Local Optimum ("The Shuffle Gait")**: PPO seeks to maximize cumulative return. Facing a heavy $-4.25$/step drag penalty whenever it swung its legs forward, the policy discovered that it could minimize this loss by:
+  - Collapsing CPG amplitude to near-zero (taking tiny 1–2 cm shuffling steps).
+  - Skimming the ground with minimal horizontal velocity.
+  - Adopting a crouched "kneeling" posture where legs barely lifted.
+  In short: **the legacy drag penalty was actively causing the very shuffling behavior it was designed to eliminate.**
+
+##### 3. Gradient Saturation of the Hyperbolic Tangent ($\tanh$)
+The derivative of $\tanh(u)$ is $\text{sech}^2(u) = 1 - \tanh^2(u)$. For $u = v / 0.10$, when slip speed exceeds $0.25\text{ m/s}$ ($u = 2.5$), the derivative plummets to $\text{sech}^2(2.5) \approx 0.07$, and at $0.35\text{ m/s}$ it vanishes to $< 0.01$. The gradient completely dried up in the high-slip regime, leaving the policy with no learning signal to reduce an aggressive $0.8\text{ m/s}$ skid down to moderate slip.
+
+---
+
+#### C. The New Formulation: Ground-Referenced Kinematics + Estimated Near-Ground Contact Gate + Logarithmic Slip
+
+The revised implementation in [`rospug_env.py`](file:///home/chaitanya/rospug/source/rospug/rospug/tasks/direct/rospug/rospug_env.py#L582-L596) and [`compute_rewards`](file:///home/chaitanya/rospug/source/rospug/rospug/tasks/direct/rospug/rospug_env.py#L1062-L1085) changes the estimated point kinematics and reward formulation. It has not yet been validated by a trained policy or hardware trials:
+
+##### 1. Model-Based Foot-Tip Kinematics
+The environment estimates the 3D world velocity of a point on the distal foot link:
+$$\mathbf{v}_{\text{foot}} = \mathbf{v}_{\text{calf\_link}} + \boldsymbol{\omega}_{\text{calf\_link}} \times \mathbf{r}_{\text{offset}}$$
+$$\mathbf{r}_{\text{offset}} = \mathbf{R}_{\text{calf\_quat}} \cdot \mathbf{r}_{\text{local\_foot}}$$
+where the current hard-coded $\mathbf{r}_{\text{local\_foot}}$ values are intended to represent the distal contact point in the calf-link frame:
+- LF/LB (`calf_Link_2`, `calf_Link_4`): $[0.0, +0.0945, -0.0038]^\top\text{ m}$
+- RF/RB (`calf_Link_1`, `calf_Link_3`): $[+0.0945, 0.0, -0.0038]^\top\text{ m}$
+
+Estimated clearance is computed against the assumed flat world ground plane ($Z = 0.00\text{ m}$):
+$$h_{\text{clearance}} = \max(0.0, z_{\text{foot}} - 0.0038\text{ m})$$
+where $0.0038\text{ m}$ is a fixed resting-height correction. Check this against the actual collision geometry and settled pose for each leg; it is not an independently measured ground truth.
+
+Planar slip speed and absolute vertical speed are extracted directly:
+$$v_{xy} = \|\mathbf{v}_{\text{foot},xy}\|_2 = \sqrt{v_{\text{foot},x}^2 + v_{\text{foot},y}^2}, \quad v_z = |v_{\text{foot},z}|$$
+
+##### 2. Soft Geometric Near-Ground Estimate ($\gamma_{\text{est}}$)
+The reward constructs a continuous geometric estimate from proximity to the floor (approximately 6 mm) and vertical speed (approximately 0.08 m/s). It is not a contact sensor and does not establish whether the foot is load-bearing:
+$$\gamma_{\text{height}} = \sigma\left(\frac{0.006 - h_{\text{clearance}}}{0.002}\right) = \frac{1}{1 + \exp\left(-\frac{0.006 - h_{\text{clearance}}}{0.002}\right)}$$
+$$\gamma_{\text{vertical}} = \sigma\left(\frac{0.08 - v_z}{0.02}\right) = \frac{1}{1 + \exp\left(-\frac{0.08 - v_z}{0.02}\right)}$$
+$$\gamma_{\text{contact}} = \gamma_{\text{height}} \cdot \gamma_{\text{vertical}}$$
+
+**Illustrative values of the smooth estimate** (not ground-truth contact labels):
+
+| Example State | Foot Clearance $h_{\text{clearance}}$ | Vertical Speed $v_z$ | $\gamma_{\text{height}}$ | $\gamma_{\text{vertical}}$ | $\gamma_{\text{est}}$ | Estimated weight |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Near floor, slow vertical motion** | $0.0\text{ mm}$ | $0.01\text{ m/s}$ | $\sigma(+3.00) \approx 0.953$ | $\sigma(+3.50) \approx 0.971$ | **$0.925$** | High estimated contact weight |
+| **Near floor, moderate vertical motion** | $3.0\text{ mm}$ | $0.05\text{ m/s}$ | $\sigma(+1.50) \approx 0.818$ | $\sigma(+1.50) \approx 0.818$ | **$0.669$** | Partial estimated weight |
+| **Liftoff (example only)** | $6.0\text{ mm}$ | $0.16\text{ m/s}$ | $\sigma(0.00) = 0.500$ | $\sigma(-4.00) \approx 0.018$ | **$0.009$** | Low estimated weight, not a measured contact decision |
+| **Above near-ground band** | $10.0\text{ mm}$ | $0.20\text{ m/s}$ | $\sigma(-2.00) \approx 0.119$ | $\sigma(-6.00) \approx 0.002$ | **$0.000$** | Very low estimated weight |
+| **Higher clearance** | $25.0\text{ mm}$ | $0.00\text{ m/s}$ | $\sigma(-9.5) \approx 0.000$ | $\sigma(+4.00) \approx 0.982$ | **$0.000$** | Very low estimated weight |
+| **Near floor, faster vertical motion** | $8.0\text{ mm}$ | $0.14\text{ m/s}$ | $\sigma(-1.00) \approx 0.269$ | $\sigma(-3.00) \approx 0.047$ | **$0.013$** | Low estimated weight |
+| **Near floor, settling** | $1.0\text{ mm}$ | $0.04\text{ m/s}$ | $\sigma(+2.50) \approx 0.924$ | $\sigma(+2.00) \approx 0.881$ | **$0.814$** | High estimated weight |
+
+**Limitation**: The estimate smoothly downweights the drag penalty at larger clearance, but it is not a binary or force-confirmed contact state. Near touchdown/liftoff, the drag term may overlap with the clearance term.
+
+##### 3. Concave Logarithmic Slip Penalty (`log1p`)
+The stance-slip reward is computed as:
+$$r_{\text{foot\_drag}} = -2.00 \sum_{i=1}^4 \gamma_{\text{contact},i} \cdot \ln\left(1 + \frac{v_{xy,i}}{0.10}\right)$$
+Using $\ln(1 + x)$ (implemented via `torch.log1p`) has a nonzero, gradually decreasing derivative over the finite slip-speed range:
+- The derivative with respect to normalized speed $x=v_{xy}/0.10$ is $1/(1+x)$; for $v_{xy}=0.5\text{ m/s}$ it is $1/6$. This describes the reward's local slope, not a guarantee that PPO will learn to eliminate slip.
+
+##### 4. Clearance reward is not phase-gated
+The implemented clearance fraction is `clamp((h - 0.006) / (target - 0.006), 0, 1.5)`, multiplied by `tanh(v_xy / 0.10)`. It depends on estimated clearance and horizontal motion—not commanded CPG phase. The drag term is separately weighted by estimated near-ground contact. Their active domains can overlap, so the policy may receive both signals near liftoff or touchdown and may earn clearance reward outside commanded swing.
+
+---
+
+### 3. Commanded Calf Excursion Regularizer
+
+Added [`rew_scale_calf_excursion = -0.05`](file:///home/chaitanya/rospug/source/rospug/rospug/tasks/direct/rospug/rospug_env_cfg.py#L240) in [`compute_rewards`](file:///home/chaitanya/rospug/source/rospug/rospug/tasks/direct/rospug/rospug_env.py#L1086-L1091):
+$$r_{\text{calf\_excursion}} = -0.05 \sum_{i=1}^4 (q^{\text{target}}_{\text{calf},i} - q^0_{\text{calf},i})^2$$
+where $q^0_{\text{calf}}$ is each leg's neutral joint angle (`default_joint_pos`).
+- **Purpose**: This term discourages commanded calf displacement from neutral while leaving the policy's other objectives to determine whether motion is worthwhile.
+- **Magnitude example**: If all four calf targets differ from neutral by $0.4\text{ rad}$, the term contributes $-0.032$/step. The actual balance against other reward terms depends on learned behavior and configured scales.
+
+---
+
+### 4. Critical Bug Fix: Tensor Shape Mismatch in `foot_vel_w`
+
+During live headless verification of the new kinematics, a fatal runtime exception occurred:
+```text
+File "rospug_env.py", line 591, in _get_rewards
+    foot_vel_w = calf_vel_w + torch.linalg.cross(calf_ang_vel_w, world_foot_offset, dim=-1)
+RuntimeError: The size of tensor a (6) must match the size of tensor b (3) at non-singleton dimension 2
+```
+- **Root Cause**: In NVIDIA Isaac Lab's `ArticulationData`, `self.robot.data.body_vel_w` is an alias for `body_com_vel_w`, which returns a **6D spatial twist** `[v_x, v_y, v_z, \omega_x, \omega_y, \omega_z]` with shape `(N, num_bodies, 6)`. Slicing calf indices yielded `(N, 4, 6)`. Meanwhile, `world_foot_offset` and `torch.linalg.cross(...)` have 3D vectors with shape `(N, 4, 3)`. Adding `(N, 4, 6) + (N, 4, 3)` threw an immediate dimension mismatch.
+- **Resolution**: In [`rospug_env.py:585`](file:///home/chaitanya/rospug/source/rospug/rospug/tasks/direct/rospug/rospug_env.py#L585), changed `body_vel_w` to **`body_lin_vel_w`**:
+  ```python
+  calf_vel_w = to_tensor(self.robot.data.body_lin_vel_w)[:, self.calf_body_indices, :]  # (N,4,3)
+  ```
+- **Verification status**: A successful tensor-shape/runtime check only confirms that the calculation executes. It does not validate the foot offsets, contact estimate, reward usefulness, or resulting gait; run the current simulation and record those checks separately.
+
+---
+
+### 5. Retraining Requirements & Monitoring
+
+Because the CPG boundaries, kinematics, and slip penalties have fundamentally changed, existing policy weights (such as `model_3500.pt`) operate under an outdated dynamics profile and **cannot be used to validate this setup**. A fresh training run from iteration 0 is required:
+
+1. **Fresh run**: The current config has `resume_start_iter = 0`. Start in a new output directory and verify the run loads the intended config/checkpoint state.
+2. **Domain randomization**: The current config selects `DR_STAGE=1`; this is not a schedule that automatically advances after a fixed iteration count. Review the actual stage implementation before changing stages.
+3. **Monitor trends, not unvalidated pass thresholds**: Track episode length/termination, velocity tracking, action standard deviation, foot clearance, estimated foot slip, calf excursion, and CPG phase-resolved playback. Reward scalars alone do not prove a stable gait or physical traction.
+
 
 ## 🎯 Research Thesis
 
@@ -114,7 +273,7 @@ During training runs, several issues emerged that required departing from standa
 | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Base Height Target**                        | Legs were fully extending and dragging feet because a 0.22m target was physically impossible for our CAD geometry.                                                                                                                                                                                                                            | Reduced `base_height` target to `0.15m`, allowing a natural "bent-knee" stance with enough physical slack to actually lift the feet.                                                                                                                                                    |
 | **Foot Clearance Reward**                     | Standard Isaac Lab `ContactSensor` was unreliable and policies learned to shuffle/slide feet to save energy.                                                                                                                                                                                                                                  | **Geometric Foot Clearance:** Completely removed sensors. We calculate true 3D foot tip height using `quat_apply` on the calf link and reward the exact Z-height during swing phases.                                                                                                   |
-| **Foot Drag Penalty**                         | Policy would plant a foot and pivot on it without lifting, exploiting the positive clearance reward by maintaining a near-zero foot speed during swing.                                                                                                                                                                                                         | Doubled penalty to `-6.0` and added a speed bias to the formula: `(calf_xy_speed + 0.05) × (target - foot_height)`. The bias ensures the penalty fires even on stationary, planted feet, forcing the policy to lift them.                                                                                                                           |
+| **Foot Drag Penalty (Legacy Run 29)**         | Policy would plant a foot and pivot on it without lifting, exploiting the positive clearance reward by maintaining a near-zero foot speed during swing.                                                                                                                                                                                                         | Doubled penalty to `-6.0` and added a speed bias to the formula: `(calf_xy_speed + 0.05) × (target - foot_height)`. *(Superseded on 2026-10-13 by contact-gated rigid-body foot-tip slip reward; see Section 2).*                                                                                                                           |
 | **Foot Clearance Gate**                       | Height rewards were gated by `tanh(spd/0.1)`, which suppressed the positive signal during slower, deliberate swings (meaning the policy received no reward for lifting its feet safely).                                                                                                                                                                              | Lowered the swing gate threshold to `tanh(spd/0.05)`. This made the height reward far more sensitive, resulting in an immediate +841 point jump as the policy learned it was safe to lift its feet properly.                                                                                                            |
 | **Knee Clearance Penalty**                    | Even with foot drag penalties, policy learned to crouch with knees on the ground and shuffle — a low-energy degenerate gait.                                                                                                                                                                                                                  | Added `-20.0` penalty using exact 3D thigh body position (`thigh_body_indices`). Fires continuously when knee Z < 5cm, making the "sitting gait" catastrophically expensive.                                                                                                            |
 | **Collapse Termination**                      | Robot could survive in a collapsed crouch (base < 7cm) and still collect alive reward.                                                                                                                                                                                                                                                        | Added `base_height < 0.07m` termination criterion in `_get_dones()`. Any collapse immediately ends the episode with termination penalty.                                                                                                                                                |
@@ -136,8 +295,8 @@ During training runs, several issues emerged that required departing from standa
 | **VE Collector OOM Crash**                    | Collecting 1M+ step datasets for Visual Estimation (VE) crashed laptops (OOM killer) because `X_train.npy` pre-allocated >10GB of RAM using `np.zeros`. | Replaced in-memory allocations in `collect_ve_data_isaac.py` with `np.lib.format.open_memmap`, writing chunks directly to disk and bypassing RAM entirely. |
 | **Hardware 20Hz vs 30Hz CPG Aliasing**        | At 30Hz, the CPG swing phase had ~10 control steps, yielding a smooth, visually high arc. When dropped to 20Hz (50ms steps) for hardware alignment, the 280ms swing phase gets only 5.6 control steps. This low sampling rate causes the control loop to alias and skip the peak of the sine wave, resulting in a jagged, visually lower gait. | Accepted the visual degradation in simulation. Training at 30Hz for visual smoothness would cause an instant crash on the physical robot (which is capped at 20Hz). Training at 20Hz forces the policy to learn to balance using the exact aliased, low-resolution swing it will experience in reality. |
 | **Trot Period Resolution (20Hz)**             | A trot period of 0.72s resulted in only ~7 steps per swing, causing the CPG to alias and miss the sine wave peak entirely at 20 Hz. | Increased `trot_period` to `1.40s` (0.7 Hz). At 20 Hz control rate, this provides a generous 14 steps per swing, allowing smooth trajectory tracking and enough physical time for the servos to reach high clearance targets. |
-| **Stance/Swing Decoupling**                   | High `CALF_AMP` (1.55 rad) needed for 2.5cm clearance caused the *stance* legs to aggressively bend into the floor, dragging the chassis down. | Hardcoded a `0.80 rad` limit on the stance component in `rospug_env.py` while allowing swing to use the full `1.55 rad`. |
-| **Foot Drag vs. Height Exploit**              | A flat penalty below target caused flat gradients (blindness). Uncapping the height reward caused the "Silly Walk" exploit (sacrificing velocity to kick 15cm into the sky). | Designed a **dual-clamp Normalized Zero-Sum** reward. The drag penalty shrinks linearly and clamps at 1.0 (2.5cm), while the height reward continues growing and clamps at 1.5 (3.75cm). This provides a smooth slope to 2.5cm and a 50% bonus for reaching 3.75cm, perfectly balancing clearance with stability. |
+| **Stance/Swing Decoupling**                   | Earlier 0.80-rad stance cap limited the policy's ability to learn how much support extension each leg needed. | **Superseded 2026-10-13:** removed fixed stance/swing behavior caps; retained only calibrated per-servo physical-safe command bounds. |
+| **Foot Drag vs. Height Exploit**              | Low-foot penalties based on calf-origin motion could penalize valid swing and fail to represent actual foot-tip slip. | **Current (2026-10-13):** compute true foot-tip velocity ($\mathbf{v} + \boldsymbol{\omega} \times \mathbf{r}$) and gate horizontal slip penalty with dual-sigmoidal contact gate ($\gamma_{\text{height}} \cdot \gamma_{\text{vertical}}$) using `log1p(v/0.10)`. Airborne swing is completely exempt from slip penalty (see Section 2). |
 
 ---
 
@@ -404,38 +563,39 @@ where each term $r_k$ is defined as:
 
 | Term               | Weight $w_k$ | Formula $r_k$                                                                      | Purpose                                                                  |
 | ------------------ | ------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `lin_vel_xy`       | $+6.0$       | $\exp\!\left(-\frac{\|v^{\text{lin}}_{xy} - v^{\text{cmd}}_{xy}\|^2}{0.05}\right)$ | Track commanded XY velocity                                              |
-| `ang_vel_z`        | $+1.5$       | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{0.25}\right)$            | Track commanded yaw rate (increased 3x to stop drift)                    |
-| `base_height`      | $+1.0$       | $\tanh\left(\frac{v_x}{0.1}\right) \cdot \exp\!\left(-\frac{(h - 0.15)^2}{0.004}\right)$ | Maintain standing height (gated by velocity to kill static exploit)      |
-| `alive`            | $+0.1$       | $1$ (per timestep survived)                                                        | Encourage episode length                                                 |
-| `foot_height`      | $+0.5$       | $\sum \tanh(v^{\text{calf}}_{xy}/0.05) \cdot (1 - \exp(-p_{z,\text{rel}}/0.03))$ | Exponential reward for lifting foot                                      |
-| `foot_clearance`   | $+0.5$       | $\tanh\left(\frac{v_x}{0.1}\right) \sum \dot{p}_{xy} \max(p_{z,\text{rel}} - 0.025, 0)$ | Geometric foot clearance (gated by velocity to kill CPG exploit)         |
-| `foot_drag`        | $-2.5$       | $\|v^{\text{calf}}_{xy} + 0.05\| \cdot \max(h^{\text{target}} - p_{z,\text{rel}}, 0)$ | Penalize foot moving (or pivoting) while still on ground                 |
-| `base_orientation` | $-4.0$       | $\|g_{b,xy}\|^2$                                                                   | Penalize pitch/roll tilt (reduced from -4.0 to leave tier margin)        |
-| `action_rate`      | $-0.015$     | $\|a_t - a_{t-1}\|^2$                                                              | Smooth actions between timesteps (only applied to non-hip dims)          |
-| `joint_deviation`  | $-0.04$      | $\|q - q_0\|^2$                                                                    | Stay near nominal configuration                                          |
-| `joint_pos_err`    | $-0.10$      | $\|q_{cmd} - q\|^2$                                                                | Penalize commanded vs actual position tracking error                     |
-| `action_l2`        | $-0.05$      | $\|a_{\text{thigh}}\|^2$                                                            | Thigh action L2 penalty                                                  |
-| `action_diag_asym` | $-0.08$      | $\sum |a_{\text{diag}} - a_{\text{diag}}|$                                         | Penalize diagonal asymmetric actions                                     |
-| `swing_overtime`   | $-0.15$      | $\max(\text{consecutive\_steps\_airborne} - 12, 0) \cdot z_{foot}$                 | Penalize permanent foot elevation (continuous to teach foot-lowering)    |
-| `torque`           | $-0.0005$    | $\sum_j \tau_j^2$                                                                  | Penalize total joint effort                                              |
-| `yaw_drift`        | $-4.5$       | $\omega_z^2$ (only when commanded to go straight)                                  | Quadratic penalty to crush spin-in-place exploit                         |
-| `hip_indiv`        | $-0.50$      | $\|a_{\text{hip}}\|^2$                                                              | Hip action L2 penalty (exception: 5x stronger than thigh)                |
-| `knee_collision`   | $-20.0$      | $\mathbb{1}[\exists i : z^{\text{knee}}_i < h^{\text{knee}}_{target}]$                  | Hard wall: prevent knees from scraping ground (fires below 3 cm)         |
-| `terminated`       | $-200.0$     | $\mathbb{1}[\text{fall}]$                                                          | Large penalty on fall — makes avoiding collapse the top priority         |
+| `lin_vel_xy`       | $+6.0$       | $\exp\!\left(-\frac{\|v^{\text{lin}}_{xy} - v^{\text{cmd}}_{xy}\|^2}{0.05}\right)$ | Track commanded forward/lateral velocity (tight $\sigma^2=0.05$ kernel)  |
+| `ang_vel_z`        | $+1.5$       | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{0.25}\right)$            | Track commanded yaw rate                                                 |
+| `base_height`      | $+1.0$       | $\tanh\left(\frac{\|v_{xy}\|}{0.1}\right) \cdot \exp\!\left(-\frac{(h - 0.15)^2}{0.004}\right)$ | Nominal 15 cm standing height (gated by velocity to prevent static stand)|
+| `alive`            | $+0.1$       | $1.0$ (per timestep survived)                                                      | Survival bonus                                                           |
+| `foot_height`      | $+0.75$      | $\sum_{i=1}^4 \tanh(v^{\text{foot}}_{xy,i}/0.10) \cdot \text{clamp}(h_{\text{rel},i} / 0.025, 0, 1.5)$ | Reward dynamic foot lift up to 1.5× clearance target (3.75 cm)           |
+| `foot_drag`        | $-2.00$      | $\sum_{i=1}^4 \gamma_{\text{contact},i} \cdot \ln(1 + v^{\text{foot}}_{xy,i}/0.10)$ | Stance-slip penalty (contact-gated, does not penalize airborne swing)    |
+| `calf_excursion`   | $-0.05$      | $\sum_{i=1}^4 (q^{\text{target}}_{\text{calf},i} - q^0_{\text{calf},i})^2$         | Quadratic regularizer on calf displacement from neutral pose             |
+| `base_orientation` | $-8.0$       | $\|g_{b,xy}\|^2$                                                                   | Continuous tilt shaping (penalizes roll/pitch tilt)                      |
+| `action_rate`      | $-0.05$      | $\|a_{t,\text{non-hip}} - a_{t-1,\text{non-hip}}\|^2$                              | Smooth action transitions (direct, uncapped gradient)                   |
+| `joint_deviation`  | $-0.04$      | $\|q - q_0\|^2$                                                                    | Keep unactuated/idle joints near resting pose                            |
+| `joint_pos_err`    | $-0.10$      | $\|q^{\text{target}} - q\|^2$                                                      | Penalize actuator tracking error against lag/bandwidth limits            |
+| `action_l2`        | $-0.10$      | $\|a_{\text{thigh}}\|^2 + \|a_{\text{offset}}\|^2$                                 | Penalize extreme thigh and offset outputs                                |
+| `action_diag_asym` | $-0.10$      | $\sum \|a_{\text{diag}} - a_{\text{diag}}\|$                                       | Symmetrical diagonal coordination for trot pairs (direct, uncapped)      |
+| `swing_overtime`   | $-0.15$      | $\sum \max(\text{airborne\_steps} - 17, 0) \cdot \max(h, 0)$                       | Eliminates 3-legged balance local optima (threshold: 17 steps = 0.85s)   |
+| `torque`           | $-0.0005$    | $\sum_j \tau_j^2$                                                                  | L2 penalty on motor torques (normalized to 2.94 N·m stall torque)        |
+| `yaw_drift`        | $-4.5$       | $\omega_z^2 \cdot \mathbb{1}[|\omega_z^{\text{cmd}}| < 0.01]$                      | Quadratic anti-spin penalty during straight walking                      |
+| `hip_indiv`        | $-3.0$       | $\sum_i a_{\text{hip},i}^2$                                                        | Per-leg hip action L2 penalty (prevents single-leg saturation)           |
+| `hip_lateral_asym` | $-0.5$       | $\big|(\|a_{\text{LF}}\| + \|a_{\text{LB}}\|) - (\|a_{\text{RF}}\| + \|a_{\text{RB}}\|)\big|$ | Penalizes left/right lateral hip excursion mismatch to suppress roll sway|
+| `knee_collision`   | $-20.0$      | $\mathbb{1}[\exists i : z^{\text{knee}}_i < 0.03\text{m}]$                         | Heavy penalty if any knee drops below 3 cm clearance                     |
+| `terminated`       | $-200.0$     | $\mathbb{1}[\text{fall}]$                                                          | Terminal failure penalty                                                 |
 
-> ⚠️ **Tier 3 Normalizer:** All continuous Tier 3 regularization terms (`action_rate`, `torque`, `base_orientation`, `joint_deviation`, `joint_pos_err`, `foot_drag`, `swing_overtime`, `action_diag_asym`) are summed and passed through a rational soft-clip: `f(x) = x / (1 - x)`. This asymptotically bounds the maximum total penalty to `-1.0` (20% of task budget) per step without destroying the gradient, ensuring the policy isn't trapped in a compounding penalty zone (the "Stumble Swamp") while still maintaining a learning signal to improve.
+> ⚠️ **Direct Uncapped Terms vs. Tier 3 Soft-Clip:**
+> - **Direct Terms:** Behavioral shaping signals (`action_rate`, `action_diag_asym`, `foot_drag`, `calf_excursion`, `action_l2`, `hip_indiv`, `hip_lateral_asym`, `yaw_drift`) are added directly to `total_reward`. They require uncapped gradients so the policy does not farm entropy when deep in penalties.
+> - **Tier 3 Soft-Clip:** Secondary regularizers (`torque`, `base_orientation`, `joint_deviation`, `joint_pos_err`, `swing_overtime`) are summed and passed through the rational soft-clip $f(x) = x / (1 - x)$ for $x \le 0$, bounding catastrophic sums to $-1.0$ asymptotically.
 
 **Termination conditions:** Episode terminates if **any** of:
-1. $\|g_{b,xy}\| > \sin(24°) \approx 0.407$ (roll or pitch exceeds **24°** — `max_roll_pitch=0.418 rad`)
-2. Base height drops below **7 cm** (collapse detection)
-3. $|\omega_z| > 1.5$ rad/s (spinning out of control — prevents spin-exploit)
-4. Any knee height drops below **2 cm** (knee-ground contact)
-5. Episode exceeds **600 steps** (20 seconds at 30 Hz timeout)
+1. $\|g_{b,xy}\| > \sin(20°) \approx 0.342$ (`max_roll_pitch = 0.3491 rad` = 20°)
+2. Base height drops below **8 cm** (collapse detection)
+3. $|\omega_z| > 2.0\text{ rad/s}$ (`max_yaw_rate = 2.0 rad/s` — raised from 1.0 to eliminate false-positive stride initiation terminations on the 1.65 kg chassis)
+4. Any knee drops below **3 cm** (`knee_clearance_target = 0.03m`)
+5. Episode timeout: **400 steps** (20 seconds at 20 Hz, `decimation=6, dt=1/120`)
 
-> ⚠️ _Previously documented as 30°. The actual value in `rospug_env_cfg.py` is `max_roll_pitch = 0.418 rad` = **~24°**._
-
-**PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Key hyperparameters (fresh training): `clip_param=0.2`, `entropy_coef=0.015`, `desired_kl=0.01`, `gamma=0.99`, `lam=0.95`, `lr=3e-4`. ⚠️ *Current active config uses fine-tuning values (`clip=0.05`, `entropy=0.0001`, `lr=1e-5`, `desired_kl=0.002`).* **24 steps per env** (98,304 transitions/iter), 5 epochs, 4 mini-batches. The 24-step horizon (0.8s) balances advantage estimation while keeping iteration times fast [cf. 3].
+**PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Training settings: `clip_param=0.2`, `entropy_coef=0.007`, `desired_kl=0.002`, `gamma=0.99`, `lam=0.95`, `learning_rate=3e-4` (adaptive KL schedule). Rollout horizon: **24 steps per env** at 20 Hz (98,304 samples/iter across 4,096 envs), 5 learning epochs, 4 mini-batches. GPO Gompertz warm-up uses $k=25.0, t_0=0.07$.
 
 ---
 

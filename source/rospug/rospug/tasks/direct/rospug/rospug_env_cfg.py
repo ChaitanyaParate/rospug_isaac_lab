@@ -32,7 +32,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 1→2: Friction DR is stable; Stage 2 adds mild mass/CoM/leg-mass variation.
 # ═══════════════════════════════════════════════════════════════════════════════
 DR_STAGE: int = (
-    2  # Stage 1: ground friction. Stage 2 adds mild base/leg mass and ±5 mm CoM.
+    1  # Stage 1: ground friction (0.25-0.70) & init state randomization for fresh training.
 )
 
 
@@ -51,7 +51,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #              + joint_pos_err(12) + joint_vel(12) + prev_action(16)
     #              + cpg_sin(4) + cpg_cos(4)  = 60
     # Privileged obs (sim-only, critic only): true_lin_vel(3) + true_height(1)
-    #              + applied_torque(12) + foot_contact(4)  = 20
+    #              + applied_torque(12) + foot_vertical_speed(4) = 20
     action_space = 16  # thigh_amp(4) + hip_signed(4) + calf_amp(4) + thigh_offset(4)
     observation_space = 60  # actor obs — hardware-available only
     state_space = (
@@ -134,17 +134,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     pmtg_calf_amp_max_rear: float = (
         1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
     )
-    # Bound stance knee flexion independently of swing amplitude: high swing
-    # amplitudes should not crouch the robot or drive knees into the ground.
-    pmtg_calf_stance_amp_max: float = (
-        0.50  # rad; conservative pending hardware clearance validation
-    )
-    # Bound the opposite (swing/lift) side separately; front legs were over-lifting
-    # in hardware despite using lower calf amplitudes than the rear legs.
-    pmtg_calf_swing_ctrl_limit_front: float = (
-        0.35  # rad; pass nominal CPG swing waveform
-    )
-    pmtg_calf_swing_ctrl_limit_rear: float = 0.35  # rad; symmetric with front
+    # No additional per-leg CPG behavior clamp: the policy learns calf amplitude
+    # and the robot USD enforces the modeled mechanical joint limits. Hardware-only
+    # PWM clamps should remain an emergency physical-safety boundary, not the gait.
     ctrl_delay_range_ms = (
         25.0,
         50.0,
@@ -157,7 +149,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # because near-perfect observations make minimal-amplitude corrections sufficient.
     max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
     max_yaw_rate = 2.0  # rad/s - terminates episode if robot spins wildly out of control (>115 deg/s)
-    resume_start_iter: int = 2000
+    resume_start_iter: int = 0
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
@@ -242,12 +234,16 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # subordinate to the velocity tracking reward.
     )
     rew_scale_foot_drag = (
-        -2.00  # Cranked heavily to force the policy out of its 1.3cm shuffle optimum.
-        # Now, failing to lift the foot high enough will massively tank the reward,
-        # forcing the policy to find a new equilibrium that prioritizes physical height.
+        -2.00  # Penalize horizontal foot-tip motion only during estimated ground contact.
+        # The prior calf-origin/low-clearance proxy also penalized valid swing motion.
+    )
+    rew_scale_calf_excursion = (
+        -0.05  # Small quadratic penalty on commanded calf displacement from neutral.
+        # Encourages the least calf travel needed while remaining subordinate to
+        # velocity tracking, clearance, knee protection, and stance-slip rewards.
     )
     rew_scale_foot_height = (
-        0.75  # Unified anti-slide reward (normalized via clearance_fraction)
+        0.75  # Reward swing-foot lift; stance slip is handled by rew_scale_foot_drag.
     )
     rew_scale_knee_collision = (
         -20.0
