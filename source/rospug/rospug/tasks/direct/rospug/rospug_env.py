@@ -69,6 +69,16 @@ class RospugEnv(DirectRLEnv):
         # Used to penalize permanent-swing local optima (e.g. RB elevated for entire episode).
         # Shape: (num_envs, 4) — one counter per leg. Reset to 0 when foot touches down.
         self.swing_steps = torch.zeros(self.num_envs, 4, device=self.device)
+        # Physical swing-phase mask from the same CPG calf waveform used to build targets.
+        # A negative calf_wave lifts all four legs after applying CALF_SIGN.
+        self.cpg_swing_mask = torch.zeros(
+            self.num_envs, 4, dtype=torch.bool, device=self.device
+        )
+        self._last_termination_masks = {
+            name: torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            for name in ("collapsed", "over_tilted", "knee_collision", "spinning", "timeout")
+        }
+        self._last_termination_events = []
 
         # Hardware control delay randomization buffer
         # IMPORTANT: the ring buffer advances once per CONTROL step, so delay_steps must be
@@ -411,7 +421,8 @@ class RospugEnv(DirectRLEnv):
                 to_tensor(self.robot.data.projected_gravity_b)[:, 0], min=-1.0, max=1.0
             )
         )
-        roll = torch.asin(
+        # In Isaac Sim body coords, gy ≈ -sin(roll). Negating yields true physical roll.
+        roll = -torch.asin(
             torch.clamp(
                 to_tensor(self.robot.data.projected_gravity_b)[:, 1], min=-1.0, max=1.0
             )
@@ -434,12 +445,15 @@ class RospugEnv(DirectRLEnv):
             c_amp = calf_amp[:, i]            # (N,) ∈ [0.40, 0.80] front | [0.40, 1.65] rear
             calf_offset = c_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
 
+            # Physical roll compensation:
+            # Positive joint offset on LF/LB/RF/RB produces abduction (outward foot displacement).
+            # When tilted right (roll > 0): right legs abduct (+0.4*roll) and left legs adduct (-0.4*roll).
+            # When tilted left  (roll < 0): left legs abduct (-0.4*roll > 0) and right legs adduct (+0.4*roll < 0).
             hip_base = torch.zeros_like(roll)
             if leg in ("lf", "lb"):
-                # Match the standalone hardware CPG roll-compensation gain.
-                hip_base = 0.4 * roll
-            else:
                 hip_base = -0.4 * roll
+            else:
+                hip_base = 0.4 * roll
 
             ctrl[:, j_hip] = torch.clamp(
                 hs * (curr_hip_amp * theta[:, cpg_hip]) + hip_base,
@@ -464,8 +478,9 @@ class RospugEnv(DirectRLEnv):
             # Let the policy use its learned amplitude. Clip only to measured,
             # per-servo physical-safe command bounds (not the old narrow behavior
             # windows); the USD joint limits alone are much wider than hardware.
-            # Positive calf phase is swing/lift; negative phase is stance/support.
+            # Positive calf_wave corresponds to the swing phase (short duty cycle portion).
             calf_wave = c_amp * theta[:, cpg_calf] - calf_offset
+            self.cpg_swing_mask[:, i] = calf_wave > 0.0
             calf_ctrl = cs * calf_wave
             calf_safe_min, calf_safe_max = CALF_CTRL_SAFE_LIMITS[leg]
             ctrl[:, j_calf] = torch.clamp(
@@ -678,6 +693,7 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_calf_excursion,
             self.cfg.foot_clearance_target,
             self.cfg.knee_clearance_target,
+            self.cpg_swing_mask,
             self.velocity_command,
             to_tensor(self.robot.data.root_lin_vel_b),
             to_tensor(self.robot.data.root_ang_vel_b),
@@ -744,69 +760,50 @@ class RospugEnv(DirectRLEnv):
         self.extras["log"]["metrics/max_foot_height"] = max_clr
         self.extras["log"]["metrics/moving_foot_clearance"] = mean_clearance
         self.extras["log"]["metrics/frac_feet_above_target"] = frac_above_target
+        swing_moving_mask = self.cpg_swing_mask & (foot_xy_speed > 0.10)
+        if swing_moving_mask.any():
+            swing_clearance = foot_clearance[swing_moving_mask]
+            self.extras["log"]["metrics/swing_clearance_mean"] = swing_clearance.mean().item()
+            self.extras["log"]["metrics/frac_swing_feet_above_target"] = (
+                swing_clearance > self.cfg.foot_clearance_target
+            ).float().mean().item()
+        else:
+            self.extras["log"]["metrics/swing_clearance_mean"] = 0.0
+            self.extras["log"]["metrics/frac_swing_feet_above_target"] = 0.0
+
+        # Per-cause rates make early spin failures visible instead of burying them in
+        # the aggregate termination reward.
+        for cause, mask in self._last_termination_masks.items():
+            self.extras["log"][f"metrics/termination_{cause}_fraction"] = mask.float().mean().item()
+        straight = torch.abs(self.velocity_command[:, 2]) < 0.01
+        straight_wz = to_tensor(self.robot.data.root_ang_vel_b)[:, 2][straight]
+        if straight_wz.numel():
+            self.extras["log"]["metrics/straight_yaw_rate_signed_mean"] = straight_wz.mean().item()
+            self.extras["log"]["metrics/straight_yaw_rate_abs_mean"] = straight_wz.abs().mean().item()
+            self.extras["log"]["metrics/straight_yaw_rate_abs_p90"] = torch.quantile(
+                straight_wz.abs(), 0.90
+            ).item()
 
         return total_reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        # ── ω_z histogram logging (Bug-2 verification) ────────────────────────
-        # Logs yaw-rate distribution ONLY when cmd_yaw ≈ 0 (straight walking).
-        #
-        # PRIMARY ship/no-ship threshold: frac>0.598
-        #   0.598 rad/s is where drift(-1.0) magnitude = tracking reward magnitude.
-        #   This is the crossover for the DEPLOYED coefficient (-1.0).
-        #
-        # SECONDARY sanity check: frac>0.462
-        #   0.462 rad/s was the crossover for the OLD coefficient (-3.0).
-        #   Kept for historical comparison ONLY — do NOT use to gate ship decision.
-        #
-        # Decision table for frac>0.598:
-        #   < 0.05  → SAFE: penalty rarely dominates, ship the change.
-        #   0.05–0.10 → AMBIGUOUS: hold decision, widen sample window or
-        #               replace with soft exp kernel that saturates instead
-        #               of diverging. Do NOT rationalize off a single snapshot.
-        #   > 0.10  → INSUFFICIENT: even -1.0 is too aggressive at this ω_z
-        #             distribution; replace penalty with
-        #             rew_scale_yaw_drift * (1 - exp(-wz²/0.18)) style term.
-        #
-        # Sampling strategy: log every 500 steps so the trend across
-        # early / mid / near-convergence training is visible.
-        # Tag each sample as EARLY (<5k), MID (<50k), or LATE (>=50k)
-        # to detect whether frac>0.598 climbs as the policy matures.
-        if self.common_step_counter % 500 == 0:
-            ang_vel_b = to_tensor(self.robot.data.root_ang_vel_b)
-            wz = ang_vel_b[:, 2]
-            straight = torch.abs(self.velocity_command[:, 2]) < 0.01
-            if straight.any():
-                wz_straight = wz[straight].abs()
-                p50 = torch.quantile(wz_straight, 0.50).item()
-                p90 = torch.quantile(wz_straight, 0.90).item()
-                p99 = torch.quantile(wz_straight, 0.99).item()
-                # PRIMARY threshold (deployed coefficient -1.0 crossover)
-                frac_over_060 = (wz_straight > 0.598).float().mean().item()
-                # SECONDARY (old -3.0 crossover, sanity check only)
-                frac_over_046 = (wz_straight > 0.462).float().mean().item()
-
-                step = self.common_step_counter
-                phase = (
-                    "EARLY" if step < 5_000 else ("MID" if step < 50_000 else "LATE")
-                )
-
-                verdict = "SAFE"
-                if frac_over_060 > 0.10:
-                    verdict = (
-                        "INSUFFICIENT — replace drift coeff with saturating kernel"
-                    )
-                elif frac_over_060 > 0.05:
-                    verdict = "AMBIGUOUS — widen sample window before deciding"
-
-                print(
-                    f"[WZ_HIST|{phase}] Step {step} "
-                    f"| n_straight={straight.sum().item()} "
-                    f"| |wz| p50={p50:.3f} p90={p90:.3f} p99={p99:.3f} "
-                    f"| frac>0.598={frac_over_060:.3f} [{verdict}] "
-                    f"| frac>0.462={frac_over_046:.3f} (legacy sanity)"
-                )
-        # ───────────────────────────────────────────────────────────────────────
+        # ── Straight-line yaw and termination diagnostics ────────────────────
+        ang_vel_b = to_tensor(self.robot.data.root_ang_vel_b)
+        wz = ang_vel_b[:, 2]
+        straight = torch.abs(self.velocity_command[:, 2]) < 0.01
+        if self.common_step_counter % 500 == 0 and straight.any():
+            wz_straight = wz[straight]
+            print(
+                f"[WZ_HIST] Step {self.common_step_counter} "
+                f"| n={wz_straight.numel()} "
+                f"| signed_mean={wz_straight.mean().item():+.3f} "
+                f"| abs_p50={torch.quantile(wz_straight.abs(), 0.50).item():.3f} "
+                f"abs_p90={torch.quantile(wz_straight.abs(), 0.90).item():.3f} "
+                f"abs_p99={torch.quantile(wz_straight.abs(), 0.99).item():.3f} "
+                f"| frac_abs>0.30={(wz_straight.abs() > 0.30).float().mean().item():.3f} "
+                f"| frac_abs>{self.cfg.max_yaw_rate:.2f}="
+                f"{(wz_straight.abs() > self.cfg.max_yaw_rate).float().mean().item():.3f}"
+            )
 
         time_out = self.episode_length_buf >= self.max_episode_length - 1
 
@@ -831,14 +828,66 @@ class RospugEnv(DirectRLEnv):
         # Terminate if knees touch the ground (less than 2cm)
         knee_collision = torch.any(knee_height < 0.02, dim=1)
 
-        # Terminate if yaw rate exceeds threshold — robot is spinning uncontrollably.
-        # At 1.5 rad/s (~85°/s) forward locomotion is impossible. Terminating here
-        # makes spin-in-place reward farming catastrophically expensive (-200 termination).
-        ang_vel_b = to_tensor(self.robot.data.root_ang_vel_b)
-        spinning = torch.abs(ang_vel_b[:, 2]) > self.cfg.max_yaw_rate
+        # Terminate if yaw rate exceeds the configured safety limit.
+        # Ignore during initial landing grace period (first 5 steps) so free-fall spawn drop bounces
+        # do not falsely trigger immediate termination at step 2.
+        spinning = (torch.abs(ang_vel_b[:, 2]) > self.cfg.max_yaw_rate) & (self.episode_length_buf > 5)
 
         # Only log terminations due to physical failure, not timeouts
         terminated = collapsed | over_tilted | knee_collision | spinning
+
+        # Store cause masks for TensorBoard and preserve pre-reset state for playback diagnostics.
+        self._last_termination_masks = {
+            "collapsed": collapsed,
+            "over_tilted": over_tilted,
+            "knee_collision": knee_collision,
+            "spinning": spinning,
+            "timeout": time_out,
+        }
+        self._last_termination_events = []
+        ended = terminated | time_out
+        if ended.any() and self.num_envs < 100:
+            end_ids = ended.nonzero(as_tuple=True)[0]
+            calf_pos = to_tensor(self.robot.data.body_pos_w)[end_ids][:, self.calf_body_indices]
+            calf_quat = to_tensor(self.robot.data.body_quat_w)[end_ids][:, self.calf_body_indices]
+            calf_lin = to_tensor(self.robot.data.body_lin_vel_w)[end_ids][:, self.calf_body_indices]
+            calf_ang = to_tensor(self.robot.data.body_ang_vel_w)[end_ids][:, self.calf_body_indices]
+            foot_offset_local = self.local_foot.unsqueeze(0).expand(len(end_ids), -1, -1)
+            foot_offset_world = math_utils.quat_apply(
+                calf_quat.reshape(-1, 4), foot_offset_local.reshape(-1, 3)
+            ).reshape(len(end_ids), 4, 3)
+            foot_pos = calf_pos + foot_offset_world
+            foot_clearance = torch.clamp(foot_pos[:, :, 2] - 0.0038, min=0.0)
+            foot_vel = calf_lin + torch.linalg.cross(calf_ang, foot_offset_world, dim=-1)
+            foot_speed = torch.linalg.vector_norm(foot_vel[:, :, :2], dim=-1)
+            foot_contact = (foot_clearance <= 0.006) & (foot_vel[:, :, 2].abs() < 0.08)
+            root_q = to_tensor(self.robot.data.root_quat_w)[end_ids]
+            _, _, event_yaw = math_utils.euler_xyz_from_quat(root_q)
+            root_xy = to_tensor(self.robot.data.root_pos_w)[end_ids, :2]
+            action = self.actions[end_ids].detach()
+            for row, env_idx in enumerate(end_ids.tolist()):
+                causes = [
+                    name for name, mask in self._last_termination_masks.items()
+                    if bool(mask[env_idx].item())
+                ]
+                self._last_termination_events.append({
+                    "env_id": int(env_idx),
+                    "causes": causes,
+                    "yaw": float(event_yaw[row].item()),
+                    "xy": root_xy[row].cpu().tolist(),
+                    "yaw_rate": float(ang_vel_b[env_idx, 2].item()),
+                    "command": self.velocity_command[env_idx].detach().cpu().tolist(),
+                    "actions": {
+                        "thigh_amp": action[row, 0:4].cpu().tolist(),
+                        "hip": action[row, 4:8].cpu().tolist(),
+                        "calf_amp": action[row, 8:12].cpu().tolist(),
+                        "thigh_offset": action[row, 12:16].cpu().tolist(),
+                    },
+                    "foot_clearance_cm": (foot_clearance[row] * 100.0).cpu().tolist(),
+                    "foot_speed_cm_s": (foot_speed[row] * 100.0).cpu().tolist(),
+                    "foot_contact": foot_contact[row].cpu().tolist(),
+                    "knee_height_cm": (knee_height[env_idx] * 100.0).detach().cpu().tolist(),
+                })
 
         # Log the exact termination predicate; TensorBoard averages alone cannot
         # distinguish brief yaw/tilt spikes from a physical collapse.
@@ -885,6 +934,7 @@ class RospugEnv(DirectRLEnv):
         self.actions[env_ids] = 0.0
         self.previous_actions[env_ids] = 0.0
         self.swing_steps[env_ids] = 0.0
+        self.cpg_swing_mask[env_ids] = False
 
         # Sample delay steps for the reset environments (in CONTROL-step units)
         min_steps = int(math.floor(self.cfg.ctrl_delay_range_ms[0] / self.ctrl_dt_ms))
@@ -977,6 +1027,7 @@ def compute_rewards(
     rew_scale_calf_excursion: float,
     foot_clearance_target: float,
     knee_clearance_target: float,
+    cpg_swing_mask: torch.Tensor,
     velocity_command: torch.Tensor,
     root_lin_vel_b: torch.Tensor,
     root_ang_vel_b: torch.Tensor,
@@ -1039,18 +1090,19 @@ def compute_rewards(
     # only 64%, making forward locomotion genuinely worth pursuing.
     rew_lin_vel_xy = rew_scale_lin_vel_xy * torch.exp(-lin_vel_error / 0.05)
 
-    # Angular velocity tracking (yaw) — exponential kernel, σ²=0.25
+    # Angular velocity tracking (yaw) — exponential kernel, tightened to σ²=0.04 (was 0.25)
+    # Tight σ² ensures any non-trivial turning drops angular velocity tracking reward to near zero.
     ang_vel_error = torch.square(velocity_command[:, 2] - root_ang_vel_b[:, 2])
-    rew_ang_vel_z = rew_scale_ang_vel_z * torch.exp(-ang_vel_error / 0.25)
+    rew_ang_vel_z = rew_scale_ang_vel_z * torch.exp(-ang_vel_error / 0.04)
 
     # Yaw drift penalty (only applied when commanded to go perfectly straight)
-    # Reverted to quadratic penalty! Saturating exponential kernels DESTROY gradients
-    # at high yaw rates. If the penalty saturates, the policy receives no gradient
-    # to stop spinning once it starts. Quadratic penalty ensures strong corrective gradients.
+    # Uses L1 penalty on absolute yaw rate |wz|. Unlike quadratic wz² (which has zero
+    # gradient near 0 and negligible penalty at mild drift rates <0.3 rad/s), linear L1
+    # exerts immediate, constant corrective pressure from the very onset of turning.
     is_straight = torch.abs(velocity_command[:, 2]) < 0.01
     rew_yaw_drift = (
         rew_scale_yaw_drift
-        * torch.square(root_ang_vel_b[:, 2])
+        * torch.abs(root_ang_vel_b[:, 2])
         * is_straight
     )
 
@@ -1076,13 +1128,16 @@ def compute_rewards(
     contact_vertical_gate = torch.sigmoid((0.08 - foot_z_speed) / 0.02)
     estimated_contact = contact_height_gate * contact_vertical_gate
 
-    # Clearance reward: active only when foot lifts off ground (> 6mm).
-    # Scales linearly from 0 at 6mm to 1.0 at foot_clearance_target (25mm), with bonus up to 1.5x (37.5mm).
-    clearance_fraction = torch.clamp((foot_height - 0.006) / (foot_clearance_target - 0.006), 0.0, 1.5)
-
-    # Reward moving feet achieving clearance during swing (zero on the floor)
+    # Phase-aware swing clearance reward. Use the actual CPG swing mask so stance
+    # corrections cannot earn lift reward, and start the normalized ramp at the floor
+    # rather than imposing the old 6mm dead zone. This gives weak-clearance swings a
+    # useful gradient while preserving the 2.5cm target and conservative reward scale.
+    clearance_fraction = torch.clamp(
+        foot_height / max(foot_clearance_target, 1e-6), 0.0, 1.5
+    )
+    swing_weight = cpg_swing_mask.to(dtype=foot_height.dtype)
     rew_foot_height = rew_scale_foot_height * torch.sum(
-        swing_gate * clearance_fraction, dim=1
+        swing_weight * swing_gate * clearance_fraction, dim=1
     )
 
     # Penalize horizontal foot-tip speed only while the foot is likely planted on the ground.
