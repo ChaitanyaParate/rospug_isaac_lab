@@ -32,7 +32,7 @@ import isaaclab.envs.mdp as mdp
 #   Stage 1→2: Friction DR is stable; Stage 2 adds mild mass/CoM/leg-mass variation.
 # ═══════════════════════════════════════════════════════════════════════════════
 DR_STAGE: int = (
-    1  # Stage 1: ground friction (0.25-0.70) & init state randomization for fresh training.
+    2  # Stage 2: friction + mild mass/CoM/leg-mass variation for robust retraining.
 )
 
 
@@ -148,7 +148,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # When narrowed to (16.9, 23.2ms), the policy degrades to reactive flat shuffling
     # because near-perfect observations make minimal-amplitude corrections sufficient.
     max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
-    max_yaw_rate = 2.0  # rad/s - terminates episode if robot spins wildly out of control (>115 deg/s)
+    max_yaw_rate = (
+        1.5  # rad/s (~85.9 deg/s); terminate only at this configured spin-safety limit.
+    )
     resume_start_iter: int = 0
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
@@ -162,11 +164,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
 
     # Reward scales
     rew_scale_lin_vel_xy = 6.0  # Increased velocity bonus
-    rew_scale_ang_vel_z = (
-        1.5  # Increased to force precise heading tracking and eliminate drift
-    )
+    rew_scale_ang_vel_z = 2.0  # Strengthened heading reward with tight σ²=0.04 kernel
     rew_scale_yaw_drift = (
-        -4.5  # Moderate anti-spin penalty; restore after yaw drift rose with GPO authority.
+        -6  # Moderate anti-spin penalty; restore after yaw drift rose with GPO authority.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
         -0.10  # Fresh training value. The -0.20 (v74) is for fine-tuning only — at that scale during
@@ -243,7 +243,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # velocity tracking, clearance, knee protection, and stance-slip rewards.
     )
     rew_scale_foot_height = (
-        0.75  # Reward swing-foot lift; stance slip is handled by rew_scale_foot_drag.
+        0.75  # Phase-gated continuous swing lift reward; stance slip uses foot_drag.
+        # The reward now has a gradient from the floor through the 2.5cm target,
+        # avoiding the former 6mm dead zone that left the learned swing too low.
     )
     rew_scale_knee_collision = (
         -20.0

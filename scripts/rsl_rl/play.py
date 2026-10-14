@@ -168,10 +168,22 @@ class PhaseAwareGaitDiagnostics:
         self.swing_samples = {l: 0 for l in self.leg_labels}
         self.swing_airborne_samples = {l: 0 for l in self.leg_labels}
 
-        # Heading & yaw dynamics
-        self.straight_wz = []
-        self.straight_heading_drift_deg = []
-        self.init_yaw = None
+        # Yaw is measured in independent, fixed-duration straight-command windows.
+        # Keep each environment separate so long episodes/environments cannot dominate
+        # a pooled sample histogram, and retain signed yaw to distinguish bias from sway.
+        self.yaw_window_seconds = 10.0
+        step_dt = float(getattr(raw_env, "step_dt", 0.05))
+        self.yaw_step_dt = step_dt
+        self.yaw_window_steps = max(1, round(self.yaw_window_seconds / step_dt))
+        self.yaw_prev = None
+        self.yaw_prev_xy = None
+        self.yaw_window_start = None
+        self.yaw_window_start_xy = None
+        self.yaw_net = torch.zeros(self.num_envs, device=self.device)
+        self.yaw_path = torch.zeros(self.num_envs, device=self.device)
+        self.yaw_window_count = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.yaw_rate_samples = [[] for _ in range(self.num_envs)]
+        self.yaw_windows = []
         self.step_count = 0
 
         print(f"\n[PHASE-AWARE GROUND-TRUTH DIAGNOSTICS HOOKED]")
@@ -235,6 +247,7 @@ class PhaseAwareGaitDiagnostics:
             calf_wave_list.append(c_wave)
 
         calf_waves = torch.stack(calf_wave_list, dim=1)  # (N, 4)
+        # Positive calf_wave corresponds to the commanded CPG swing phase.
         is_cpg_swing = calf_waves > 0.0
         is_cpg_stance = ~is_cpg_swing
 
@@ -261,26 +274,126 @@ class PhaseAwareGaitDiagnostics:
             if ct_mask.any():
                 self.contact_slips[leg].extend(foot_xy_speed[ct_mask, i].cpu().tolist())
 
-        # Heading and yaw tracking
-        is_straight = torch.abs(raw.velocity_command[:, 2]) < 0.01
-        if is_straight.any():
-            wz = raw.robot.data.root_ang_vel_b[is_straight, 2].abs()
-            self.straight_wz.extend(wz.cpu().tolist())
+        # Heading and yaw tracking. Record independent fixed-duration windows per env.
+        root_q = raw.robot.data.root_quat_w
+        if "warp" in str(type(root_q)) or hasattr(root_q, "_array"):
+            import warp as wp
+            root_q = wp.to_torch(root_q)
+        _, _, current_yaw = math_utils.euler_xyz_from_quat(root_q)
+        current_xy = raw.robot.data.root_pos_w[:, :2]
+        if self.yaw_prev is None:
+            self.yaw_prev = current_yaw.clone()
+            self.yaw_prev_xy = current_xy.clone()
+            self.yaw_window_start = current_yaw.clone()
+            self.yaw_window_start_xy = current_xy.clone()
+        else:
+            straight = torch.abs(raw.velocity_command[:, 2]) < 0.01
+            reset_mask = (
+                dones.bool().to(self.device)
+                if dones is not None
+                else torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            )
+            terminal_events = {
+                int(event["env_id"]): event
+                for event in getattr(raw, "_last_termination_events", [])
+            }
+            # Preserve reset-interrupted windows. The environment snapshot was taken
+            # before auto-reset, so it still contains the true terminal pose/actions.
+            for env_id in torch.where(reset_mask)[0].tolist():
+                n = int(self.yaw_window_count[env_id].item())
+                event = terminal_events.get(env_id, {})
+                if n or event:
+                    end_yaw = float(event.get("yaw", self.yaw_prev[env_id].item()))
+                    end_xy = event.get("xy", self.yaw_prev_xy[env_id].tolist())
+                    end_xy = torch.as_tensor(end_xy, dtype=current_xy.dtype, device=self.device)
+                    delta = math_utils.wrap_to_pi(
+                        torch.tensor(end_yaw, dtype=current_yaw.dtype, device=self.device)
+                        - self.yaw_prev[env_id]
+                    )
+                    net_rad = self.yaw_net[env_id] + delta
+                    path_rad = self.yaw_path[env_id] + delta.abs()
+                    rates = list(self.yaw_rate_samples[env_id])
+                    if "yaw_rate" in event:
+                        rates.append(abs(float(event["yaw_rate"])))
+                    yaw0 = float(self.yaw_window_start[env_id].item())
+                    dx, dy = (end_xy - self.yaw_window_start_xy[env_id]).tolist()
+                    self.yaw_windows.append({
+                        "env": env_id,
+                        "samples": n + (1 if event else 0),
+                        "duration_s": (n + (1 if event else 0)) * self.yaw_step_dt,
+                        "net_deg": float(torch.rad2deg(net_rad).item()),
+                        "path_deg": float(torch.rad2deg(path_rad).item()),
+                        "wz_p90": float(np.percentile(rates, 90)) if rates else 0.0,
+                        "forward_m": math.cos(yaw0) * dx + math.sin(yaw0) * dy,
+                        "lateral_m": -math.sin(yaw0) * dx + math.cos(yaw0) * dy,
+                        "complete": False,
+                        "causes": event.get("causes", ["done"]),
+                        "event": event,
+                    })
+            # A done step may already contain the reset pose. Start a fresh window there
+            # instead of treating the reset's yaw jump as real robot rotation.
+            self.yaw_prev[reset_mask] = current_yaw[reset_mask]
+            self.yaw_window_start[reset_mask] = current_yaw[reset_mask]
+            self.yaw_window_start_xy[reset_mask] = current_xy[reset_mask]
+            self.yaw_net[reset_mask] = 0.0
+            self.yaw_path[reset_mask] = 0.0
+            self.yaw_window_count[reset_mask] = 0
+            for env_id in torch.where(reset_mask)[0].tolist():
+                self.yaw_rate_samples[env_id].clear()
 
-            # Extract yaw angle from root_quat_w
-            root_q = raw.robot.data.root_quat_w
-            if "warp" in str(type(root_q)) or hasattr(root_q, "_array"):
-                import warp as wp
-                root_q = wp.to_torch(root_q)
-            _, _, current_yaw = math_utils.euler_xyz_from_quat(root_q)
-            if self.init_yaw is None:
-                self.init_yaw = current_yaw.clone()
-            elif dones is not None and dones.any():
-                d_mask = dones.bool().to(self.init_yaw.device)
-                self.init_yaw[d_mask] = current_yaw[d_mask]
+            # Do not let turns or changing yaw commands contaminate a straight-line window.
+            nonstraight = ~straight & ~reset_mask
+            self.yaw_window_start[nonstraight] = current_yaw[nonstraight]
+            self.yaw_window_start_xy[nonstraight] = current_xy[nonstraight]
+            self.yaw_net[nonstraight] = 0.0
+            self.yaw_path[nonstraight] = 0.0
+            self.yaw_window_count[nonstraight] = 0
+            for env_id in torch.where(nonstraight)[0].tolist():
+                self.yaw_rate_samples[env_id].clear()
 
-            drift_rad = math_utils.wrap_to_pi(current_yaw[is_straight] - self.init_yaw[is_straight]).abs()
-            self.straight_heading_drift_deg.extend((drift_rad * 180.0 / math.pi).cpu().tolist())
+            active = straight & ~reset_mask
+            if active.any():
+                delta_yaw = math_utils.wrap_to_pi(current_yaw - self.yaw_prev)
+                wz_abs = raw.robot.data.root_ang_vel_b[:, 2].abs()
+                for env_id in torch.where(active)[0].tolist():
+                    self.yaw_net[env_id] += delta_yaw[env_id]
+                    self.yaw_path[env_id] += delta_yaw[env_id].abs()
+                    self.yaw_window_count[env_id] += 1
+                    self.yaw_rate_samples[env_id].append(float(wz_abs[env_id].item()))
+
+                    if self.yaw_window_count[env_id] >= self.yaw_window_steps:
+                        dx, dy = (current_xy[env_id] - self.yaw_window_start_xy[env_id]).tolist()
+                        yaw0 = float(self.yaw_window_start[env_id].item())
+                        forward = math.cos(yaw0) * dx + math.sin(yaw0) * dy
+                        lateral = -math.sin(yaw0) * dx + math.cos(yaw0) * dy
+                        rates = np.asarray(self.yaw_rate_samples[env_id])
+                        self.yaw_windows.append(
+                            {
+                                "env": env_id,
+                                "samples": int(self.yaw_window_count[env_id].item()),
+                                "duration_s": int(self.yaw_window_count[env_id].item()) * self.yaw_step_dt,
+                                "net_deg": float(torch.rad2deg(self.yaw_net[env_id]).item()),
+                                "path_deg": float(torch.rad2deg(self.yaw_path[env_id]).item()),
+                                "wz_p90": float(np.percentile(rates, 90)),
+                                "forward_m": float(forward),
+                                "lateral_m": float(lateral),
+                                "complete": True,
+                                "causes": [],
+                                "event": {},
+                            }
+                        )
+                        self.yaw_net[env_id] = 0.0
+                        self.yaw_path[env_id] = 0.0
+                        self.yaw_window_count[env_id] = 0
+                        self.yaw_rate_samples[env_id].clear()
+                        self.yaw_window_start[env_id] = current_yaw[env_id]
+                        self.yaw_window_start_xy[env_id] = current_xy[env_id]
+
+            self.yaw_prev.copy_(current_yaw)
+            self.yaw_prev_xy.copy_(current_xy)
+
+            if self.yaw_windows:
+                self.print_yaw_windows()
 
         # Periodic live line every 25 steps
         if self.step_count % 25 == 0:
@@ -296,7 +409,7 @@ class PhaseAwareGaitDiagnostics:
             print(f"[DIAG-LIVE {self.step_count:4d}] " + " | ".join(parts))
             sys.stdout.flush()
 
-        # Full diagnostic report table printed automatically every 150 steps
+        # Full gait report printed automatically every 150 steps
         if self.step_count % 150 == 0:
             self.print_final_report()
             sys.stdout.flush()
@@ -359,32 +472,61 @@ class PhaseAwareGaitDiagnostics:
             verdict_rear = "REAR SLIPPING MORE" if diff > 1.0 else ("FRONT SLIPPING MORE" if diff < -1.0 else "BALANCED")
             print(f"Rear vs Front Slip Excess (Estimated)   : {diff:+5.2f} cm/s [{verdict_rear}]")
 
-        print("\n── 3. Straightline Heading Drift & Yaw Oscillation Dynamics ──")
-        if len(self.straight_wz) > 0:
-            wz = np.array(self.straight_wz)
-            drifts = np.array(self.straight_heading_drift_deg)
-            p50_wz = np.percentile(wz, 50)
-            p90_wz = np.percentile(wz, 90)
-            p99_wz = np.percentile(wz, 99)
-            frac_060 = np.mean(wz > 0.598) * 100
-
-            mean_drift = drifts.mean() if len(drifts) > 0 else 0.0
-            p90_drift = np.percentile(drifts, 90) if len(drifts) > 0 else 0.0
-            max_drift = drifts.max() if len(drifts) > 0 else 0.0
-
-            print(f"Straightline Samples        : {len(wz)}")
-            print(f"Yaw Rate Median |wz| (p50)  : {p50_wz:5.3f} rad/s")
-            print(f"Yaw Rate p90 |wz|           : {p90_wz:5.3f} rad/s")
-            print(f"Yaw Rate p99 |wz|           : {p99_wz:5.3f} rad/s")
-            print(f"Yaw Rate > 0.598 rad/s      : {frac_060:5.1f} % (Safe: <5%, Insufficient: >10%)")
-            print(f"Mean Heading Drift Angle    : {mean_drift:5.2f}°")
-            print(f"p90 Heading Drift Angle     : {p90_drift:5.2f}°")
-            print(f"Max Heading Drift Angle     : {max_drift:5.2f}°")
-            v_drift = "SAFE" if (frac_060 < 5.0 and p90_drift < 15.0) else ("AMBIGUOUS" if frac_060 < 10.0 else "INSUFFICIENT (DRIFT HIGH)")
-            print(f"Heading Drift Verdict       : [{v_drift}]")
-        else:
-            print("No straightline samples collected.")
+        print("\n── 3. Straightline Yaw & Path Drift (Per-Environment Windows) ──")
+        print(
+            f"Independent {self.yaw_window_seconds:.1f}s window summaries are emitted "
+            "as they complete; reset-interrupted partials are retained with cause/context."
+        )
         print("=" * 88 + "\n")
+
+    def print_yaw_windows(self):
+        """Summarize completed windows by environment, not by pooled timestep samples."""
+        windows = self.yaw_windows
+        complete = [w for w in windows if w["complete"]]
+        interrupted = [w for w in windows if not w["complete"]]
+        print("\n── 3. Straightline Yaw & Path Drift (Per-Environment Windows) ──")
+        print(f"Completed={len(complete)} | reset-interrupted={len(interrupted)}")
+        if complete:
+            net = np.asarray([w["net_deg"] for w in complete])
+            path = np.asarray([w["path_deg"] for w in complete])
+            wz_p90 = np.asarray([w["wz_p90"] for w in complete])
+            lateral = np.asarray([w["lateral_m"] for w in complete])
+            positive = int(np.sum(net > 0.0))
+            negative = int(np.sum(net < 0.0))
+            print(
+                f"Complete windows: signed net yaw median={np.median(net):+.1f}°, "
+                f"p90 |net|={np.percentile(np.abs(net), 90):.1f}°, "
+                f"positive/negative={positive}/{negative}"
+            )
+            print(
+                f"  total turn median/p90={np.median(path):.1f}/{np.percentile(path, 90):.1f}°, "
+                f"median window p90 |wz|={np.median(wz_p90):.3f} rad/s, "
+                f"median lateral={np.median(lateral):+.3f} m"
+            )
+        if interrupted:
+            cause_counts = {}
+            for w in interrupted:
+                for cause in w["causes"]:
+                    cause_counts[cause] = cause_counts.get(cause, 0) + 1
+            print(f"Interrupted-window causes: {cause_counts}")
+            print("Largest interrupted |yaw|: env | duration | cause | net | total turn | p90 |wz|")
+            for w in sorted(interrupted, key=lambda item: abs(item["net_deg"]), reverse=True)[:5]:
+                print(
+                    f"  {w['env']:>3d} | {w['duration_s']:>6.2f}s | {','.join(w['causes'])} | "
+                    f"{w['net_deg']:+7.1f}° | {w['path_deg']:7.1f}° | {w['wz_p90']:.3f} rad/s"
+                )
+                event = w["event"]
+                if event:
+                    print(
+                        f"      yaw_rate={event.get('yaw_rate', 0.0):+.3f}, "
+                        f"cmd={np.asarray(event.get('command', [])).round(3).tolist()}, "
+                        f"feet_cm={np.asarray(event.get('foot_clearance_cm', [])).round(1).tolist()}, "
+                        f"contact={event.get('foot_contact', [])}, "
+                        f"knees_cm={np.asarray(event.get('knee_height_cm', [])).round(1).tolist()}"
+                    )
+                    print(f"      actions={event.get('actions', {})}")
+        # Keep only a recent batch so periodic reports remain local to the latest windows.
+        self.yaw_windows.clear()
 
 
 @hydra_task_config(args_cli.task, args_cli.agent)
