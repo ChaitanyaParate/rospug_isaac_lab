@@ -148,9 +148,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # When narrowed to (16.9, 23.2ms), the policy degrades to reactive flat shuffling
     # because near-perfect observations make minimal-amplitude corrections sufficient.
     max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
-    max_yaw_rate = (
-        1.5  # rad/s (~85.9 deg/s); terminate only at this configured spin-safety limit.
-    )
+    max_yaw_rate = 2.5  # rad/s (~143.2 deg/s); prevents normal high-stepping trot yaw oscillations (~1.8-2.1 rad/s) from triggering false spin terminations.
     resume_start_iter: int = 0
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
@@ -163,10 +161,13 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
 
     # Reward scales
-    rew_scale_lin_vel_xy = 6.0  # Increased velocity bonus
-    rew_scale_ang_vel_z = 2.0  # Strengthened heading reward with tight σ²=0.04 kernel
+    rew_scale_lin_vel_x = 6.0  # Reward for forward movement along body x axis
+    rew_scale_lin_vel_y = (
+        -3.0
+    )  # Penalty for lateral drift along body y axis (penalizes crabbing)
+    rew_scale_ang_vel_z = 2.0  # Strengthened heading reward with tight σ² kernel
     rew_scale_yaw_drift = (
-        -6  # Moderate anti-spin penalty; restore after yaw drift rose with GPO authority.
+        -3.0  # Calibrated anti-spin penalty (decreased from -10.0); deters steady turning without overpenalizing natural trot yaw oscillations.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
         -0.10  # Fresh training value. The -0.20 (v74) is for fine-tuning only — at that scale during
@@ -175,21 +176,18 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # once a stable gait is established.
         # NOTE: rew_action_l2 covers actions[:,0:4] (thigh_amp) + actions[:,12:16] (thigh_offset) only.
     )
+    rew_scale_thigh_lateral_asym = (
+        -2.0  # Penalises Left-vs-Right stride and offset imbalances (|LF-RF| + |LB-RB|).
+        # Completely crushes the "lame-leg pivot" exploit where RF was frozen to circle.
+    )
     rew_scale_hip_lateral_asym = (
-        -0.5  # Penalises |left_hip_mag - right_hip_mag| where left/right = sum of |hip action| per side.
+        -1.5  # Penalises |left_hip_mag - right_hip_mag| where left/right = sum of |hip action| per side.
         # Hardware ground truth: FR_hip (right-front) ran at PWM span=139 vs BL_hip (left-back) at 87
         # across v69/v70/v71 — a persistent 52-unit lateral imbalance that correlates with roll degradation.
-        # Scale calibration: at imbalance=0.5 (one side at 0.5 rad, other at 0.0): penalty=-0.5*0.5=-0.25/step.
-        # At maximum imbalance (one side at 2.0, other at 0.0): penalty=-0.5*2.0=-1.0/step — significant but
-        # not dominant relative to velocity reward (~5/step). Start conservative; increase to -1.0 if FR/BL
-        # asymmetry persists in hardware runs after this retrain.
     )
     rew_scale_action_diag_asym = (
-        -0.10  # Reduced from -0.25. At iter 1504 it was the single largest penalty (-4.47/step,
-        # raw signal ~17.9). This overconstrained the policy: the penalty was so large it
-        # prevented legitimate asymmetric balance corrections, forcing rapid symmetric
-        # oscillations (chattering) instead. At -0.10 it still deters gross polarisation
-        # but allows the policy to use asymmetric actions for active stabilisation.
+        -1.5  # Restored from -0.10. Enforces strict diagonal trot synchronization
+        # across LF-RB and LB-RF pairs for thigh, hip, calf, and thigh offset.
     )
     rew_scale_hip_indiv = (
         -3.0  # Tripled from -1.0 to crush the LF/RB hip asymmetry exploit seen in v69.
@@ -238,14 +236,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # The prior calf-origin/low-clearance proxy also penalized valid swing motion.
     )
     rew_scale_calf_excursion = (
-        -0.05  # Small quadratic penalty on commanded calf displacement from neutral.
-        # Encourages the least calf travel needed while remaining subordinate to
-        # velocity tracking, clearance, knee protection, and stance-slip rewards.
+        -0.01  # Softened quadratic penalty on commanded calf displacement from neutral.
+        # Encourages the least calf travel needed while allowing full swing clearance.
     )
     rew_scale_foot_height = (
-        0.75  # Phase-gated continuous swing lift reward; stance slip uses foot_drag.
-        # The reward now has a gradient from the floor through the 2.5cm target,
-        # avoiding the former 6mm dead zone that left the learned swing too low.
+        2.0  # Phase-gated continuous swing lift reward to achieve full 2.5cm clearance
+        # and prevent policy from collapsing calf amplitude to the minimum 0.40 rad clamp.
     )
     rew_scale_knee_collision = (
         -20.0

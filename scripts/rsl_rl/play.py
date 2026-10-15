@@ -490,6 +490,7 @@ class PhaseAwareGaitDiagnostics:
             net = np.asarray([w["net_deg"] for w in complete])
             path = np.asarray([w["path_deg"] for w in complete])
             wz_p90 = np.asarray([w["wz_p90"] for w in complete])
+            forward = np.asarray([w["forward_m"] for w in complete])
             lateral = np.asarray([w["lateral_m"] for w in complete])
             positive = int(np.sum(net > 0.0))
             negative = int(np.sum(net < 0.0))
@@ -500,8 +501,9 @@ class PhaseAwareGaitDiagnostics:
             )
             print(
                 f"  total turn median/p90={np.median(path):.1f}/{np.percentile(path, 90):.1f}°, "
-                f"median window p90 |wz|={np.median(wz_p90):.3f} rad/s, "
-                f"median lateral={np.median(lateral):+.3f} m"
+                f"median window p90 |wz|={np.median(wz_p90):.3f} rad/s\n"
+                f"  Displacement: median forward (X)={np.median(forward):+.3f} m, "
+                f"median lateral (Y)={np.median(lateral):+.3f} m"
             )
         if interrupted:
             cause_counts = {}
@@ -509,11 +511,12 @@ class PhaseAwareGaitDiagnostics:
                 for cause in w["causes"]:
                     cause_counts[cause] = cause_counts.get(cause, 0) + 1
             print(f"Interrupted-window causes: {cause_counts}")
-            print("Largest interrupted |yaw|: env | duration | cause | net | total turn | p90 |wz|")
+            print("Largest interrupted |yaw|: env | duration | cause | net | total turn | p90 |wz| | displacement")
             for w in sorted(interrupted, key=lambda item: abs(item["net_deg"]), reverse=True)[:5]:
                 print(
                     f"  {w['env']:>3d} | {w['duration_s']:>6.2f}s | {','.join(w['causes'])} | "
-                    f"{w['net_deg']:+7.1f}° | {w['path_deg']:7.1f}° | {w['wz_p90']:.3f} rad/s"
+                    f"{w['net_deg']:+7.1f}° | {w['path_deg']:7.1f}° | {w['wz_p90']:.3f} rad/s | "
+                    f"fwd(X)={w.get('forward_m', 0.0):+.2f}m lat(Y)={w.get('lateral_m', 0.0):+.2f}m"
                 )
                 event = w["event"]
                 if event:
