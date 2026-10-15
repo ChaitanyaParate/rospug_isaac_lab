@@ -689,6 +689,7 @@ class RospugEnv(DirectRLEnv):
             self.cfg.rew_scale_action_diag_asym,
             self.cfg.rew_scale_hip_indiv,
             self.cfg.rew_scale_hip_lateral_asym,
+            self.cfg.rew_scale_thigh_lateral_asym,
             self.cfg.rew_scale_action_l2,
             self.cfg.rew_scale_calf_excursion,
             self.cfg.foot_clearance_target,
@@ -740,9 +741,10 @@ class RospugEnv(DirectRLEnv):
             "rew/foot_height":     rews.foot_height.mean().item(),
             "rew/knee_collision":  rews.knee_collision.mean().item(),
             "rew/swing_overtime":  rews.swing_overtime.mean().item(),
-            "rew/action_diag_asym": rews.action_diag_asym.mean().item(),
+            "rew/action_diag_asym":   rews.action_diag_asym.mean().item(),
             "rew/hip_indiv":          rews.hip_indiv.mean().item(),
             "rew/hip_lateral_asym":   rews.hip_lateral_asym.mean().item(),
+            "rew/thigh_lateral_asym": rews.thigh_lateral_asym.mean().item(),
             # GPO Gompertz schedule (M5) — tracks policy action authority over training
             "gpo/beta_t":          self._beta_t,
         }
@@ -998,7 +1000,7 @@ _RewardTerms = namedtuple(
         "foot_clearance", "foot_drag", "foot_height",
         "calf_excursion",
         "knee_collision", "swing_overtime", "action_diag_asym", "hip_indiv", "action_l2",
-        "hip_lateral_asym",
+        "hip_lateral_asym", "thigh_lateral_asym",
     ],
 )
 
@@ -1023,6 +1025,7 @@ def compute_rewards(
     rew_scale_action_diag_asym: float,
     rew_scale_hip_indiv: float,
     rew_scale_hip_lateral_asym: float,
+    rew_scale_thigh_lateral_asym: float,
     rew_scale_action_l2: float,
     rew_scale_calf_excursion: float,
     foot_clearance_target: float,
@@ -1090,16 +1093,17 @@ def compute_rewards(
     # only 64%, making forward locomotion genuinely worth pursuing.
     rew_lin_vel_xy = rew_scale_lin_vel_xy * torch.exp(-lin_vel_error / 0.05)
 
-    # Angular velocity tracking (yaw) — exponential kernel, tightened to σ²=0.04 (was 0.25)
-    # Tight σ² ensures any non-trivial turning drops angular velocity tracking reward to near zero.
+    # Angular velocity tracking (yaw) — exponential kernel
+    # Tightened to σ²=0.01 for straightline walking so turning >0.15 rad/s gives ~0 positive reward.
     ang_vel_error = torch.square(velocity_command[:, 2] - root_ang_vel_b[:, 2])
-    rew_ang_vel_z = rew_scale_ang_vel_z * torch.exp(-ang_vel_error / 0.04)
+    is_straight = torch.abs(velocity_command[:, 2]) < 0.01
+    ang_vel_sigma_sq = torch.where(is_straight, 0.01, 0.04)
+    rew_ang_vel_z = rew_scale_ang_vel_z * torch.exp(-ang_vel_error / ang_vel_sigma_sq)
 
     # Yaw drift penalty (only applied when commanded to go perfectly straight)
     # Uses L1 penalty on absolute yaw rate |wz|. Unlike quadratic wz² (which has zero
     # gradient near 0 and negligible penalty at mild drift rates <0.3 rad/s), linear L1
     # exerts immediate, constant corrective pressure from the very onset of turning.
-    is_straight = torch.abs(velocity_command[:, 2]) < 0.01
     rew_yaw_drift = (
         rew_scale_yaw_drift
         * torch.abs(root_ang_vel_b[:, 2])
@@ -1207,6 +1211,14 @@ def compute_rewards(
     right_hip_mag = torch.abs(actions[:, 6]) + torch.abs(actions[:, 7])   # RF + RB
     rew_hip_lateral_asym = rew_scale_hip_lateral_asym * torch.abs(left_hip_mag - right_hip_mag)
 
+    # ── Lateral (Left vs Right) Thigh Stride and Offset Symmetry Penalty ──────
+    # Prevents "pivot peg" circling where one side (or leg) takes larger strides than the other.
+    # Front pair (LF vs RF): actions[:, 0] vs actions[:, 2], offsets actions[:, 12] vs actions[:, 14]
+    # Rear pair  (LB vs RB): actions[:, 1] vs actions[:, 3], offsets actions[:, 13] vs actions[:, 15]
+    thigh_lateral_diff = torch.abs(actions[:, 0] - actions[:, 2]) + torch.abs(actions[:, 1] - actions[:, 3])
+    offset_lateral_diff = torch.abs(actions[:, 12] - actions[:, 14]) + torch.abs(actions[:, 13] - actions[:, 15])
+    rew_thigh_lateral_asym = rew_scale_thigh_lateral_asym * (thigh_lateral_diff + offset_lateral_diff)
+
     # Penalize extreme action outputs (encourages the policy to stay near 0 unless needed)
     rew_action_l2 = rew_scale_action_l2 * torch.sum(
         actions[:, 0:4] ** 2 + actions[:, 12:16] ** 2, dim=1
@@ -1241,6 +1253,7 @@ def compute_rewards(
         + rew_yaw_drift
         + rew_hip_indiv
         + rew_hip_lateral_asym
+        + rew_thigh_lateral_asym # direct, uncapped — lateral stride balance
         + rew_action_l2
         + rew_action_rate        # direct, uncapped — must be visible to policy
         + rew_action_diag_asym   # direct, uncapped — must be visible to policy
@@ -1268,5 +1281,6 @@ def compute_rewards(
         action_diag_asym=rew_action_diag_asym,
         hip_indiv=rew_hip_indiv,
         hip_lateral_asym=rew_hip_lateral_asym,
+        thigh_lateral_asym=rew_thigh_lateral_asym,
         action_l2=rew_action_l2,
     )
