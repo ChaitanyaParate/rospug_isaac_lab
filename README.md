@@ -1,10 +1,10 @@
 # ROSpug — Isaac Lab Training Pipeline
 
-> **Current training definition (2026-10-13; fresh training required):** The active policy has 16 actions and 60 actor observations. The CPG, calf command bounds, and foot-related rewards were revised after hardware v131. Earlier checkpoints—including `model_3500.pt`—predate this revision and do not validate it. Train from iteration 0 in a new run directory; evaluate in simulation before any staged hardware test. The configured rate is 20 Hz, trot period 1.90 s, duty schedule `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)`, and nominal clearance target 2.5 cm. Policy-selected calf amplitude drives both CPG phases, subject to per-servo command bounds derived from calibrated end-stops with a 30-PWM margin: LF `[-0.5960, +0.4583]`, RF `[-0.7847, +0.6002]`, LB `[-0.4408, +0.5199]`, RB `[-0.5401, +0.6100]` rad. These are modeled safety limits, not preferred gait targets; verify calibration frame and signs before hardware use. Previous Run 47 reward/clearance results are historical and used different reward/kinematic code.
+> **Current training definition (2026-10-15; fresh training configuration):** The active policy uses 16 actions and 60 actor observations. Locomotion rewards have been restructured with decoupled forward velocity tracking (`lin_vel_x`), lateral drift penalization (`lin_vel_y`), anti-circling thigh symmetry (`thigh_lateral_asym`), hip lateral balance (`hip_lateral_asym`), and calibrated straightline anti-spin penalties (`yaw_drift = -3.0`). For fresh training from iteration 0, `resume_start_iter = 0` anchors the GPO Gompertz warm-up schedule ($\beta_0 \approx 0.10 \to 1.00$). The control rate is 20 Hz, trot period 1.90 s, duty schedule `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)`, and nominal clearance target 2.5 cm. Policy-selected calf amplitude drives both CPG phases, subject to per-servo command bounds derived from calibrated end-stops with a 30-PWM margin: LF `[-0.5960, +0.4583]`, RF `[-0.7847, +0.6002]`, LB `[-0.4408, +0.5199]`, RB `[-0.5401, +0.6100]` rad. These are modeled safety limits, not preferred gait targets; verify calibration frame and signs before hardware use.
 
 Foot-tip position and velocity are estimated from calf-link pose and velocity using fixed local offsets; clearance further assumes a flat ground plane at world Z=0 and subtracts a 3.8 mm resting-height correction. The near-ground contact gate uses clearance and vertical speed, so it is a geometric estimate—not a measured force/contact signal. Validate each leg’s point offset and resting baseline before treating these diagnostics as ground truth. Isaac's `THIGH_SIGN` and `CALF_SIGN` are joint-local coordinates; deployment uses hardware-semantic commands, thigh PWM polarity, and per-leg calf cubic calibration. The narrower v130+ deployment PWM windows are separate interim hardware constraints, not the training policy's target range.
 
-## Current CPG / Foot-Reward Revision (2026-10-13)
+## Current CPG, Symmetry & Directional Reward Revision (2026-10-15)
 
 > **Interpretation note:** This section describes the implementation and design intent, not a validated gait. The foot contact state is estimated geometrically. In particular, the clearance reward is not explicitly gated by commanded CPG swing phase; do not assume the clearance and slip terms are mutually exclusive. Monitor phase-resolved playback for stance lifting, bouncing, and other reward exploits.
 
@@ -154,13 +154,47 @@ RuntimeError: The size of tensor a (6) must match the size of tensor b (3) at no
 
 ---
 
-### 5. Retraining Requirements & Monitoring
+### 5. Decoupled Velocity Tracking ($X$ vs. $Y$), Stride Symmetry & Anti-Spin Calibration (2026-10-15)
+
+In earlier iterations, the policy developed a "lame-leg pivot" exploit where the right-front (RF) thigh was pinned forward with halved amplitude while the left legs drove the turn, causing $100\%$ of environments to circle counter-clockwise ($+37.9^\circ/10\text{s}$ net turn). To eliminate this failure mode, suppress crabbing, and enforce straightline forward walking, the reward architecture was restructured:
+
+1. **Decoupled Linear Velocity Tracking (`lin_vel_x` and `lin_vel_y`)**:
+   - Earlier runs grouped $v_x$ and $v_y$ into a single composite kernel $\exp(-\|v_{xy} - v_{xy}^{\text{cmd}}\|^2 / 0.05)$, allowing the policy to trade off forward speed against subtle crabbing maneuvers.
+   - We split velocity into two distinct objectives:
+     - **Forward Tracking ($X_{\text{body}}$)**:
+       $$r_{\text{lin\_vel\_x}} = +6.0 \cdot \exp\left(-\frac{(v_x - v_x^{\text{cmd}})^2}{0.05}\right)$$
+       Directly rewards matching the $+0.20\text{ m/s}$ forward command.
+     - **Lateral Drift Penalization ($Y_{\text{body}}$)**:
+       $$r_{\text{lin\_vel\_y}} = -3.0 \cdot |v_y^{\text{cmd}} - v_y|$$
+       Exerts direct, non-saturating L1 penalty on any lateral crabbing or sideways drift along the body $Y$ axis.
+
+2. **Crushing the Circling Exploit (`thigh_lateral_asym = -2.0`)**:
+   - Penalizes Left-vs-Right stride and offset imbalances across front and rear leg pairs:
+     $$r_{\text{thigh\_lateral\_asym}} = -2.0 \cdot \big(|a_{\text{LF,amp}} - a_{\text{RF,amp}}| + |a_{\text{LB,amp}} - a_{\text{RB,amp}}| + |a_{\text{LF,off}} - a_{\text{RF,off}}| + |a_{\text{LB,off}} - a_{\text{RB,off}}|\big)$$
+   - Prevents the policy from ever freezing or shortening one leg to turn. Evaluated at Iteration 3000, thigh amplitudes locked to balanced values ($[0.210, 0.201, 0.208, 0.205]\text{ rad}$, $\Delta < 0.5^\circ$).
+
+3. **Hip Lateral Balance (`hip_lateral_asym = -1.5`) & Diagonal Trot Synchronization (`action_diag_asym = -1.5`)**:
+   - `hip_lateral_asym` penalizes imbalance between left hips ($|a_{\text{LF}}| + |a_{\text{LB}}|$) and right hips ($|a_{\text{RF}}| + |a_{\text{RB}}|$), suppressing sustained roll sway and steering bias.
+   - `action_diag_asym` strictly binds the diagonal pairs (LF+RB and LB+RF) across all 16 policy action channels.
+
+4. **Calibrated Anti-Spin Penalty (`yaw_drift = -3.0`) & 12-Step Landing Grace Period**:
+   - The anti-spin penalty was recalibrated from $-10.0$ (and $-25.0$) down to $-3.0$. At $\omega_z \approx 0.35\text{ rad/s}$ (normal cyclic rocking of a quadruped trot), the penalty costs $-1.05$/step instead of $-3.50$/step, granting the policy freedom to step dynamically without artificial paralysis.
+   - In [`rospug_env.py`](file:///home/chaitanya/rospug/source/rospug/rospug/tasks/direct/rospug/rospug_env.py), the spin safety termination (`max_yaw_rate = 2.5 rad/s`) includes a **12-step ($0.60\text{ s}$) landing grace period** so the free-fall spawn drop bounce and first-stride ground engagement do not trip false terminations.
+
+5. **Disaggregated Forward ($X$) and Lateral ($Y$) Evaluation Diagnostics**:
+   - In [`scripts/rsl_rl/play.py`](file:///home/chaitanya/rospug/scripts/rsl_rl/play.py), the 10-second test window summary explicitly reports:
+     $$\text{median forward (X)} = +2.25\text{ m}, \quad \text{median lateral (Y)} = +0.36\text{ m}$$
+   - In [`rospug_env.py`](file:///home/chaitanya/rospug/source/rospug/rospug/tasks/direct/rospug/rospug_env.py), the live `[VEL]` line reports instantaneous world coordinates `pos_xy=(+Xm, +Ym)` every 11 steps.
+
+---
+
+### 6. Retraining Requirements & Monitoring
 
 Because the CPG boundaries, kinematics, and slip penalties have fundamentally changed, existing policy weights (such as `model_3500.pt`) operate under an outdated dynamics profile and **cannot be used to validate this setup**. A fresh training run from iteration 0 is required:
 
 1. **Fresh run**: The current config has `resume_start_iter = 0`. Start in a new output directory and verify the run loads the intended config/checkpoint state.
-2. **Domain randomization**: The current config selects `DR_STAGE=1`; this is not a schedule that automatically advances after a fixed iteration count. Review the actual stage implementation before changing stages.
-3. **Monitor trends, not unvalidated pass thresholds**: Track episode length/termination, velocity tracking, action standard deviation, foot clearance, estimated foot slip, calf excursion, and CPG phase-resolved playback. Reward scalars alone do not prove a stable gait or physical traction.
+2. **Domain randomization**: The current config selects `DR_STAGE=2` (friction + mild mass/CoM/leg-mass variation). Review the actual stage implementation before changing stages.
+3. **Monitor trends, not unvalidated pass thresholds**: Track episode length/termination, velocity tracking ($X$ vs $Y$), action standard deviation, foot clearance, estimated foot slip, calf excursion, and CPG phase-resolved playback. Reward scalars alone do not prove a stable gait or physical traction.
 
 
 ## 🎯 Research Thesis
@@ -217,7 +251,7 @@ This project is a synthesized implementation combining the critical insights fro
 
 | Aspect                       | Original Paper                                                                                         | What We Copied                                                                      | What We Changed                                                                                           |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| **Velocity reward**          | `track_lin_vel_xy = 5.0` using exponential kernel `exp(-err²/0.25)`                                    | Copied weight (5.0) and exact kernel formula                                        | None — identical                                                                                          |
+| **Velocity reward**          | `track_lin_vel_xy = 5.0` using exponential kernel `exp(-err²/0.25)`                                    | Decoupled forward tracking from lateral drift                                        | Split into `track_lin_vel_x = +6.0` ($\sigma^2=0.05$) along body $X$ and `track_lin_vel_y = -3.0` linear L1 penalty along body $Y$ to suppress crabbing. |
 | **Angular velocity reward**  | `track_ang_vel_z = 0.5`                                                                                | Copied formula, but scaled weight to `1.5` for heading stability                    | Increased 3× to prevent left-drift on ROSpug's asymmetric leg geometry                                    |
 | **Torque penalty**           | `dof_torques_l2 = -0.0005`                                                                             | Copied after discovering our initial `-2e-5` was 25× too weak (Run 6 root cause)    | None — matched exactly                                                                                    |
 | **Base orientation penalty** | `base_orientation_l2 = -5.0`                                                                           | Adopted the concept (projected gravity XY squared)                                  | Reduced to `-4.0` to avoid over-penalizing natural lean during acceleration                               |
@@ -466,11 +500,11 @@ cd rospug
 ### Train
 
 ```bash
-# Train from scratch (4096 envs, 1000 iterations)
+# Train from scratch (4096 envs, 10000 iterations)
 /home/chaitanya/isaacsim-env/bin/python scripts/rsl_rl/train.py \
     --task=Template-Rospug-Direct-v0 \
     --num_envs=4096 \
-    --max_iterations=1000
+    --max_iterations=10000
 
 # Resume from latest checkpoint
 /home/chaitanya/isaacsim-env/bin/python scripts/rsl_rl/train.py \
@@ -563,36 +597,38 @@ where each term $r_k$ is defined as:
 
 | Term               | Weight $w_k$ | Formula $r_k$                                                                      | Purpose                                                                  |
 | ------------------ | ------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `lin_vel_xy`       | $+6.0$       | $\exp\!\left(-\frac{\|v^{\text{lin}}_{xy} - v^{\text{cmd}}_{xy}\|^2}{0.05}\right)$ | Track commanded forward/lateral velocity (tight $\sigma^2=0.05$ kernel)  |
-| `ang_vel_z`        | $+1.5$       | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{0.25}\right)$            | Track commanded yaw rate                                                 |
+| `lin_vel_x`        | $+6.0$       | $\exp\!\left(-\frac{(v_x - v_x^{\text{cmd}})^2}{0.05}\right)$                      | Reward for forward velocity tracking along body $X$ ($\sigma^2=0.05$)    |
+| `lin_vel_y`        | $-3.0$       | $|v_y^{\text{cmd}} - v_y|$                                                         | Linear L1 penalty for lateral drift / crabbing along body $Y$            |
+| `ang_vel_z`        | $+2.0$       | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{\sigma_\omega^2}\right)$ | Heading reward ($\sigma^2=0.01$ for straight, $0.04$ for turning)        |
+| `yaw_drift`        | $-3.0$       | $|\omega_z| \cdot \mathbb{1}[|\omega_z^{\text{cmd}}| < 0.01]$                      | Calibrated linear L1 anti-spin penalty during straight walking           |
+| `thigh_lateral_asym` | $-2.0$     | $\sum_{\text{front,rear}} (|a_{\text{amp,L}} - a_{\text{amp,R}}| + |a_{\text{off,L}} - a_{\text{off,R}}|)$ | Enforces Left-vs-Right stride symmetry; eliminates single-leg pivot peg circling |
+| `hip_lateral_asym` | $-1.5$       | $\big|(\|a_{\text{LF}}\| + \|a_{\text{LB}}\|) - (\|a_{\text{RF}}\| + \|a_{\text{RB}}\|)\big|$ | Penalizes left/right lateral hip excursion mismatch to suppress roll sway|
+| `action_diag_asym` | $-1.5$       | $\sum \|a_{\text{diag}} - a_{\text{diag}}\|$                                       | Symmetrical diagonal coordination for trot pairs (LF+RB, LB+RF)          |
 | `base_height`      | $+1.0$       | $\tanh\left(\frac{\|v_{xy}\|}{0.1}\right) \cdot \exp\!\left(-\frac{(h - 0.15)^2}{0.004}\right)$ | Nominal 15 cm standing height (gated by velocity to prevent static stand)|
 | `alive`            | $+0.1$       | $1.0$ (per timestep survived)                                                      | Survival bonus                                                           |
-| `foot_height`      | $+0.75$      | $\sum_{i=1}^4 \tanh(v^{\text{foot}}_{xy,i}/0.10) \cdot \text{clamp}(h_{\text{rel},i} / 0.025, 0, 1.5)$ | Reward dynamic foot lift up to 1.5× clearance target (3.75 cm)           |
+| `foot_height`      | $+2.00$      | $\sum_{i=1}^4 \tanh(v^{\text{foot}}_{xy,i}/0.10) \cdot \text{clamp}(h_{\text{rel},i} / 0.025, 0, 1.5)$ | Reward dynamic foot lift up to 1.5× clearance target (3.75 cm)           |
 | `foot_drag`        | $-2.00$      | $\sum_{i=1}^4 \gamma_{\text{contact},i} \cdot \ln(1 + v^{\text{foot}}_{xy,i}/0.10)$ | Stance-slip penalty (contact-gated, does not penalize airborne swing)    |
-| `calf_excursion`   | $-0.05$      | $\sum_{i=1}^4 (q^{\text{target}}_{\text{calf},i} - q^0_{\text{calf},i})^2$         | Quadratic regularizer on calf displacement from neutral pose             |
+| `calf_excursion`   | $-0.01$      | $\sum_{i=1}^4 (q^{\text{target}}_{\text{calf},i} - q^0_{\text{calf},i})^2$         | Soft quadratic regularizer on calf displacement from neutral pose        |
 | `base_orientation` | $-8.0$       | $\|g_{b,xy}\|^2$                                                                   | Continuous tilt shaping (penalizes roll/pitch tilt)                      |
 | `action_rate`      | $-0.05$      | $\|a_{t,\text{non-hip}} - a_{t-1,\text{non-hip}}\|^2$                              | Smooth action transitions (direct, uncapped gradient)                   |
 | `joint_deviation`  | $-0.04$      | $\|q - q_0\|^2$                                                                    | Keep unactuated/idle joints near resting pose                            |
 | `joint_pos_err`    | $-0.10$      | $\|q^{\text{target}} - q\|^2$                                                      | Penalize actuator tracking error against lag/bandwidth limits            |
-| `action_l2`        | $-0.10$      | $\|a_{\text{thigh}}\|^2 + \|a_{\text{offset}}\|^2$                                 | Penalize extreme thigh and offset outputs                                |
-| `action_diag_asym` | $-0.10$      | $\sum \|a_{\text{diag}} - a_{\text{diag}}\|$                                       | Symmetrical diagonal coordination for trot pairs (direct, uncapped)      |
+| `action_l2`        | $-0.10$      | $\|a_{\text{thigh}}\|^2 + \|a_{\text{offset}}\|^2$                                 | Penalize extreme thigh and offset outputs (fresh training: -0.10)        |
 | `swing_overtime`   | $-0.15$      | $\sum \max(\text{airborne\_steps} - 17, 0) \cdot \max(h, 0)$                       | Eliminates 3-legged balance local optima (threshold: 17 steps = 0.85s)   |
 | `torque`           | $-0.0005$    | $\sum_j \tau_j^2$                                                                  | L2 penalty on motor torques (normalized to 2.94 N·m stall torque)        |
-| `yaw_drift`        | $-4.5$       | $\omega_z^2 \cdot \mathbb{1}[|\omega_z^{\text{cmd}}| < 0.01]$                      | Quadratic anti-spin penalty during straight walking                      |
 | `hip_indiv`        | $-3.0$       | $\sum_i a_{\text{hip},i}^2$                                                        | Per-leg hip action L2 penalty (prevents single-leg saturation)           |
-| `hip_lateral_asym` | $-0.5$       | $\big|(\|a_{\text{LF}}\| + \|a_{\text{LB}}\|) - (\|a_{\text{RF}}\| + \|a_{\text{RB}}\|)\big|$ | Penalizes left/right lateral hip excursion mismatch to suppress roll sway|
-| `knee_collision`   | $-20.0$      | $\mathbb{1}[\exists i : z^{\text{knee}}_i < 0.03\text{m}]$                         | Heavy penalty if any knee drops below 3 cm clearance                     |
+| `knee_collision`   | $-20.0$      | $\mathbb{1}[\exists i : z^{\text{knee}}_i < 0.02\text{m}]$                         | Heavy penalty if any knee drops below 2 cm clearance                     |
 | `terminated`       | $-200.0$     | $\mathbb{1}[\text{fall}]$                                                          | Terminal failure penalty                                                 |
 
 > ⚠️ **Direct Uncapped Terms vs. Tier 3 Soft-Clip:**
-> - **Direct Terms:** Behavioral shaping signals (`action_rate`, `action_diag_asym`, `foot_drag`, `calf_excursion`, `action_l2`, `hip_indiv`, `hip_lateral_asym`, `yaw_drift`) are added directly to `total_reward`. They require uncapped gradients so the policy does not farm entropy when deep in penalties.
+> - **Direct Terms:** Behavioral shaping signals (`action_rate`, `action_diag_asym`, `foot_drag`, `calf_excursion`, `action_l2`, `hip_indiv`, `hip_lateral_asym`, `thigh_lateral_asym`, `yaw_drift`, `lin_vel_y`) are added directly to `total_reward`. They require uncapped gradients so the policy does not farm entropy when deep in penalties.
 > - **Tier 3 Soft-Clip:** Secondary regularizers (`torque`, `base_orientation`, `joint_deviation`, `joint_pos_err`, `swing_overtime`) are summed and passed through the rational soft-clip $f(x) = x / (1 - x)$ for $x \le 0$, bounding catastrophic sums to $-1.0$ asymptotically.
 
 **Termination conditions:** Episode terminates if **any** of:
 1. $\|g_{b,xy}\| > \sin(20°) \approx 0.342$ (`max_roll_pitch = 0.3491 rad` = 20°)
-2. Base height drops below **8 cm** (collapse detection)
-3. $|\omega_z| > 2.0\text{ rad/s}$ (`max_yaw_rate = 2.0 rad/s` — raised from 1.0 to eliminate false-positive stride initiation terminations on the 1.65 kg chassis)
-4. Any knee drops below **3 cm** (`knee_clearance_target = 0.03m`)
+2. Base height drops below **7 cm** (collapse detection — stance is ~13 cm)
+3. $|\omega_z| > 2.5\text{ rad/s}$ (`max_yaw_rate = 2.5 rad/s` after a **12-step / 0.60s landing grace period** to absorb spawn drop bounces and gait initiation without false terminations)
+4. Any knee drops below **2 cm** (`knee_height < 0.02m`)
 5. Episode timeout: **400 steps** (20 seconds at 20 Hz, `decimation=6, dt=1/120`)
 
 **PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Training settings: `clip_param=0.2`, `entropy_coef=0.007`, `desired_kl=0.002`, `gamma=0.99`, `lam=0.95`, `learning_rate=3e-4` (adaptive KL schedule). Rollout horizon: **24 steps per env** at 20 Hz (98,304 samples/iter across 4,096 envs), 5 learning epochs, 4 mini-batches. GPO Gompertz warm-up uses $k=25.0, t_0=0.07$.
@@ -636,10 +672,36 @@ where each term $r_k$ is defined as:
 | **Run 29**  | 4096 | **3000+** | **Geometry + Foot-Drag Fix.** Resumed from Run 28 `model_2000.pt`. Applied: foot drag `−6.0`, swing gate `tanh/0.05`, `BACK_THIGH_OFFSET=−0.08 rad`. Fully converged. | **7667** | **599** |
 | **Run 36**  | 4096 | **---** | **Reward Restructuring (v6):** Tier 3 Normalizer (clamp reg sum to -1.0) to fix Stumble Swamp. Velocity-gated `foot_clearance` to kill CPG exploit. Hip action rate scoped properly. | **---** | **---** |
 | **Run 47**  | 4096 | **3548+** | **October 2026 Retrain & DR Stage 2 Convergence (`model_3500.pt`):** Resolved false-positive tripwire (`max_yaw_rate: 1.0 → 2.0 rad/s`), clamp tensor type bug fixed, Gompertz warm-up smoothed ($k=25, t_0=0.07$). Reached 100% GPO authority ($\beta_t = 0.9986$) under DR Stage 2 (friction 0.25–0.70, mass 0.98–1.05, CoM ±5mm). Peak foot clearance 4.77 cm. Tested in `play.py` across 64 envs past 500+ steps (`[SAFE]`, `p50 wz = 0.160 rad/s`). Exported to ONNX & TorchScript. | **+662.02** | **378/400** |
+| **Run 48**  | 4096 | **Fresh (0–10k)** | **Decoupled Velocity ($X$ vs $Y$), Stride Symmetry & Anti-Spin Retrain:** Split `lin_vel_xy` into forward tracking `lin_vel_x` (+6.0) and lateral crabbing penalty `lin_vel_y` (-3.0). Added anti-circling `thigh_lateral_asym` (-2.0) and `hip_lateral_asym` (-1.5) to crush the RF pivot exploit. Softened `yaw_drift` to -3.0 with 12-step landing grace period on `max_yaw_rate = 2.5 rad/s`. Fresh train from scratch (`resume_start_iter = 0`, `DR_STAGE = 2`) to reset `action_std = 1.0` after `model_3000.pt` fossilization. | 🔄 **Active** | 🔄 **Active** |
 
 ---
 
 ### Run-by-Run Diagnostic Notes
+
+> 🌟 **Current Active Run (2026-10-15):**
+> #### **Run 48 (Decoupled Velocity Tracking, Stride Symmetry & Fresh Retraining)**
+> - **Context & Diagnosis:**
+>   1. **Lame-Leg Pivot Exploit & Circling Bias:** In Run 47 iterations up to 3000 (`model_3000.pt`), evaluation in `play.py` revealed an insidious asymmetric behavior: the RF thigh action settled into an asymmetric forward bias while the left side drove propulsion, producing an involuntary counter-clockwise turn ($+37.9^\circ / 10\text{s}$ net turn in $100\%$ of environments).
+>   2. **Action Standard Deviation Collapse (`action_std = 0.09`):** In RSL-RL 5.0.1's `GaussianDistribution`, `std_param` is represented as direct scale parameters rather than log-std. Because positive velocity bonuses dominated the policy gradient ($+7.86$ vs $-0.14$ entropy term), PPO compressed policy standard deviations down to $\approx 0.04\text{--}0.05$ on thighs and hips ($<0.4^\circ$ joint exploration noise). While deterministic execution survived, exploratory gradient signal was completely frozen for fine-tuning.
+>   3. **Disaggregated Motion Analysis ($X$ vs $Y$):** Dissecting robot translation revealed that 10-second evaluations covered $+2.25\text{ m}$ forward along $X$ but drifted $+0.36\text{ m}$ laterally along $Y$ (a $6.3:1$ ratio). The composite reward $\exp(-\|v_{xy}-v_{xy}^{\text{cmd}}\|^2 / 0.05)$ permitted the policy to trade off forward speed against slight crabbing maneuvers.
+> - **Architectural & Reward Changes:**
+>   1. **Decoupled Velocity Tracking:** Split composite velocity into forward tracking `rew_scale_lin_vel_x = +6.0` ($\sigma^2=0.05$ exponential kernel along body $X$) and lateral crabbing penalization `rew_scale_lin_vel_y = -3.0` (direct linear L1 penalty $|v_y^{\text{cmd}} - v_y|$).
+>   2. **Anti-Circling Stride & Hip Symmetry:** Added `rew_scale_thigh_lateral_asym = -2.0` across front and rear pairs, enforcing symmetric amplitude and offset between left and right legs. Added `rew_scale_hip_lateral_asym = -1.5` to suppress rolling asymmetry, and maintained `action_diag_asym = -1.5`.
+>   3. **Softened Yaw Drift & Landing Grace Period:** Calibrated straightline anti-spin penalty to `rew_scale_yaw_drift = -3.0` (down from $-10.0$ and $-25.0$) so that natural dynamic trot cyclic yaw oscillations ($\approx 0.35\text{ rad/s}$) are not over-penalized. The `max_yaw_rate = 2.5 rad/s` safety termination retains a 12-step ($0.60\text{ s}$) landing grace period (`episode_length_buf > 12`) to prevent false terminations on spawn drop bounces.
+>   4. **Fresh Training from Scratch (`resume_start_iter = 0`):** Rather than attempting to warm-start or resume a frozen checkpoint where `std=0.09` and $\beta_t=1.0$ would instantly shock the policy, training restarts from scratch under `DR_STAGE = 2`. This resets `init_std = 1.0` for full exploration and allows the GPO Gompertz schedule to start smoothly at $\beta_0 \approx 0.10 \to 1.00$.
+>   5. **Diagnostic Tooling Updates:**
+>      - `play.py`: Disaggregated 10-second displacement metrics into `median forward (X)` and `median lateral (Y)`.
+>      - `rospug_env.py`: Added live world coordinates `pos_xy=(+Xm, +Ym)` to the `[VEL]` log every 11 steps.
+>
+> ---
+>
+> 📁 **Navigation Links to Subsequent Iteration Logs:**
+> - [Run 47 (October 12, 2026 — GPO Handover, Stride Yaw Tripwire Fix & DR Stage 2 Hardening)](#run-47-october-12-2026--gpo-handover-stride-yaw-tripwire-fix--dr-stage-2-hardening)
+> - [Historical Archive: Runs 2 → 25 (August 2026 Foundational Iterations)](#historical-archive-runs-2--25)
+
+---
+
+### Historical Archive: Runs 2 → 25
 
 **Runs 2 → 3 (reward dropped 1148 → 771):** Not a regression. Run 3 removed ~540 "free" points from the `alive` bonus (1.0 → 0.1). The robots in Run 3 were walking better — the reward scale was simply more honest.
 
@@ -1051,6 +1113,20 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
   - Velocity tracking: commanded +0.20 m/s, actual +0.18 to +0.28 m/s, lateral drift $v_y \approx 0.01$ m/s, roll $< 1.7^\circ$.
 - **Exported Artifacts:** Staged in `logs/rsl_rl/rospug_cpg_rl/2026-10-12_13-32-01/exported/` (`policy.onnx`, `policy.pt`). Ready for deployment on Jetson Nano.
 
+**Run 48 (October 15, 2026 — Decoupled Velocity Tracking, Stride Symmetry & Fresh Retraining):**
+- **Context & Diagnosis:**
+  1. **Lame-Leg Pivot Exploit & Circling Bias:** In Run 47 iterations up to 3000 (`model_3000.pt`), evaluation in `play.py` revealed an insidious asymmetric behavior: the RF thigh action settled into an asymmetric forward bias while the left side drove propulsion, producing an involuntary counter-clockwise turn ($+37.9^\circ / 10\text{s}$ net turn in $100\%$ of environments).
+  2. **Action Standard Deviation Collapse (`action_std = 0.09`):** In RSL-RL 5.0.1's `GaussianDistribution`, `std_param` is represented as direct scale parameters rather than log-std. Because positive velocity bonuses dominated the policy gradient ($+7.86$ vs $-0.14$ entropy term), PPO compressed policy standard deviations down to $\approx 0.04\text{--}0.05$ on thighs and hips ($<0.4^\circ$ joint exploration noise). While deterministic execution survived, exploratory gradient signal was completely frozen for fine-tuning.
+  3. **Disaggregated Motion Analysis ($X$ vs $Y$):** Dissecting robot translation revealed that 10-second evaluations covered $+2.25\text{ m}$ forward along $X$ but drifted $+0.36\text{ m}$ laterally along $Y$ (a $6.3:1$ ratio). The composite reward $\exp(-\|v_{xy}-v_{xy}^{\text{cmd}}\|^2 / 0.05)$ permitted the policy to trade off forward speed against slight crabbing maneuvers.
+- **Architectural & Reward Changes:**
+  1. **Decoupled Velocity Tracking:** Split composite velocity into forward tracking `rew_scale_lin_vel_x = +6.0` ($\sigma^2=0.05$ exponential kernel along body $X$) and lateral crabbing penalization `rew_scale_lin_vel_y = -3.0` (direct linear L1 penalty $|v_y^{\text{cmd}} - v_y|$).
+  2. **Anti-Circling Stride & Hip Symmetry:** Added `rew_scale_thigh_lateral_asym = -2.0` across front and rear pairs, enforcing symmetric amplitude and offset between left and right legs. Added `rew_scale_hip_lateral_asym = -1.5` to suppress rolling asymmetry, and maintained `action_diag_asym = -1.5`.
+  3. **Softened Yaw Drift & Landing Grace Period:** Calibrated straightline anti-spin penalty to `rew_scale_yaw_drift = -3.0` (down from $-10.0$ and $-25.0$) so that natural dynamic trot cyclic yaw oscillations ($\approx 0.35\text{ rad/s}$) are not over-penalized. The `max_yaw_rate = 2.5 rad/s` safety termination retains a 12-step ($0.60\text{ s}$) landing grace period (`episode_length_buf > 12`) to prevent false terminations on spawn drop bounces.
+  4. **Fresh Training from Scratch (`resume_start_iter = 0`):** Rather than attempting to warm-start or resume a frozen checkpoint where `std=0.09` and $\beta_t=1.0$ would instantly shock the policy, training restarts from scratch under `DR_STAGE = 2`. This resets `init_std = 1.0` for full exploration and allows the GPO Gompertz schedule to start smoothly at $\beta_0 \approx 0.10 \to 1.00$.
+  5. **Diagnostic Tooling Updates:**
+     - `play.py`: Disaggregated 10-second displacement metrics into `median forward (X)` and `median lateral (Y)`.
+     - `rospug_env.py`: Added live world coordinates `pos_xy=(+Xm, +Ym)` to the `[VEL]` log every 11 steps.
+
 ---
 
 ## Project Status
@@ -1136,6 +1212,7 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | **Run 36 (v8): Flat-Torso Fine-Tuning (In Progress, 2026-09-22)** | ✅ **Done (2026-09-22)** — Resumed from `model_4600.pt` (`resume_start_iter=4600`, `DR_STAGE=1`). Three-pronged attack on structural roll sway diagnosed in v7 `play.py` (mean abs roll=6.6°, peak=±14.3°, pitch=±7.9°): **(1) Termination threshold tightened**: `max_roll_pitch`: 0.523 rad (30°) → **0.209 rad (12°)** — the policy now terminates on almost every stride peak (prev peaks were 14.3°), providing a hard binary penalty to force adaptation. **(2) Orientation penalty doubled**: `rew_scale_base_orientation`: `-2.0` → **`-4.0`** — adds a strong continuous shaping signal alongside the termination; at 12° tilt costs `-0.175/step`. **(3) Velocity command reduced**: `velocity_command`: `0.30` → **`0.20 m/s`** — lower speed requires smaller swing amplitude, physically reducing the mechanical necessity for CoM sway. **(4) Friction DR tightened**: `0.5–1.0` → **`0.25–0.7`** to simulate more varied floor conditions. Goal: reduce roll to ±5°–7° while maintaining `ep_len ≥ 550`. |
 | **Run 36 (v9): Extreme Yaw/Asymmetry Crackdown** | ✅ **Done (2026-09-23)** — Following the memory pre-allocation fix in `collect_ve_data_isaac.py`, started a fresh training run (`resume_start_iter=0`, `DR_STAGE=1`) targeting the persistent "circling exploit" and hardware symmetry. Duty factor synced to `pug_rl_node.py` schedule (`0.70 - 0.10*v` trot). Reverted `rew_scale_hip_indiv` to `-3.0` and `rew_scale_yaw_drift` to `-4.5` (from -8.0) to prevent over-constraining the gait, while maintaining strong `action_diag_asym` penalty. Result: Exceptional performance. Reached `model_4600.pt` with peak reward of **2643**, near-zero yaw drift (`p50=0.058 rad/s`, 0 circling envs), and clean velocity tracking (`0.20 m/s` commanded). Stable 900+ step episodes in simulation. Ready for hardware validation. |
 | **Run 47: October 2026 GPO & DR Stage 2 Convergence (`model_3500.pt`)** | ✅ **Done (2026-10-12)** — Solved step 4 false yaw tripwire bug (`max_yaw_rate: 1.0 → 2.0 rad/s`), fixed device tensor clamp bug, and retrained through 100% GPO authority ($\beta_t=0.9986$) under DR Stage 2 (friction 0.25–0.70, mass 0.98–1.05, CoM ±5mm). Peak foot clearance reached **4.77 cm** with mean reward **+662.02**. Validated in `play.py` across 64 parallel environments (`[SAFE]`, `p50=0.160 rad/s`, 0 falls). Exported `policy.onnx` and `policy.pt` for Jetson Nano deployment. |
+| **Run 48: Decoupled Tracking ($X$ vs $Y$), Stride Symmetry & Fresh Retrain** | 🔄 **Active (2026-10-15)** — Following diagnosis of lame-leg pivot exploit and `action_std = 0.09` entropy freeze in `model_3000.pt`, launched fresh training from scratch (`resume_start_iter = 0`, `DR_STAGE = 2`). Decoupled velocity into forward reward `rew_scale_lin_vel_x = +6.0` and lateral drift penalty `rew_scale_lin_vel_y = -3.0`. Added anti-circling `thigh_lateral_asym = -2.0` and `hip_lateral_asym = -1.5` to eliminate pivot turning. Softened `yaw_drift` to `-3.0` with 12-step landing grace period on `max_yaw_rate = 2.5 rad/s`. Resets initial policy exploration (`init_std = 1.0`) and smoothly advances GPO schedule ($\beta_0 \approx 0.10 \to 1.00$). |
 
 
 

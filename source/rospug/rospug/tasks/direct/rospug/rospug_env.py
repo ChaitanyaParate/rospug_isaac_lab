@@ -651,7 +651,10 @@ class RospugEnv(DirectRLEnv):
             cmd = self.velocity_command[0]
             lin_vel = to_tensor(self.robot.data.root_lin_vel_b)[0]
             ang_vel = to_tensor(self.robot.data.root_ang_vel_b)[0]
-            base_h = to_tensor(self.robot.data.root_pos_w)[0, 2].item()
+            root_pos = to_tensor(self.robot.data.root_pos_w)[0]
+            base_x = root_pos[0].item()
+            base_y = root_pos[1].item()
+            base_h = root_pos[2].item()
             grav = to_tensor(self.robot.data.projected_gravity_b)[0]
             roll_est = float(grav[1].item())  # gx ≈ sin(pitch), gy ≈ -sin(roll)
             pitch_est = float(-grav[0].item())
@@ -659,6 +662,7 @@ class RospugEnv(DirectRLEnv):
                 f"[VEL]  step={self.common_step_counter:5d} | "
                 f"cmd=({cmd[0].item():+.2f},{cmd[1].item():+.2f},{cmd[2].item():+.2f}) | "
                 f"act_vx={lin_vel[0].item():+.3f} act_vy={lin_vel[1].item():+.3f} | "
+                f"pos_xy=({base_x:+.2f}m,{base_y:+.2f}m) | "
                 f"yaw_rate={ang_vel[2].item():+.3f} rad/s | "
                 f"height={base_h:.3f}m | "
                 f"roll={roll_est:+.3f} pitch={pitch_est:+.3f}"
@@ -672,7 +676,8 @@ class RospugEnv(DirectRLEnv):
         rews = compute_rewards(
             self.cfg.rew_scale_alive,
             self.cfg.rew_scale_terminated,
-            self.cfg.rew_scale_lin_vel_xy,
+            self.cfg.rew_scale_lin_vel_x,
+            self.cfg.rew_scale_lin_vel_y,
             self.cfg.rew_scale_ang_vel_z,
             self.cfg.rew_scale_action_rate,
             self.cfg.rew_scale_torque,
@@ -725,7 +730,8 @@ class RospugEnv(DirectRLEnv):
         self.extras["log"] = {
             "rew/alive":           rews.alive.mean().item(),
             "rew/termination":     rews.termination.mean().item(),
-            "rew/lin_vel_xy":      rews.lin_vel_xy.mean().item(),
+            "rew/lin_vel_x":       rews.lin_vel_x.mean().item(),
+            "rew/lin_vel_y":       rews.lin_vel_y.mean().item(),
             "rew/ang_vel_z":       rews.ang_vel_z.mean().item(),
             "rew/yaw_drift":       rews.yaw_drift.mean().item(),
             "rew/action_rate":     rews.action_rate.mean().item(),
@@ -831,9 +837,9 @@ class RospugEnv(DirectRLEnv):
         knee_collision = torch.any(knee_height < 0.02, dim=1)
 
         # Terminate if yaw rate exceeds the configured safety limit.
-        # Ignore during initial landing grace period (first 5 steps) so free-fall spawn drop bounces
-        # do not falsely trigger immediate termination at step 2.
-        spinning = (torch.abs(ang_vel_b[:, 2]) > self.cfg.max_yaw_rate) & (self.episode_length_buf > 5)
+        # Ignore during initial landing grace period (first 12 steps, 0.60s) so free-fall spawn drop bounces
+        # and first-stride ground engagement do not falsely trigger immediate termination.
+        spinning = (torch.abs(ang_vel_b[:, 2]) > self.cfg.max_yaw_rate) & (self.episode_length_buf > 12)
 
         # Only log terminations due to physical failure, not timeouts
         terminated = collapsed | over_tilted | knee_collision | spinning
@@ -994,7 +1000,7 @@ from collections import namedtuple
 _RewardTerms = namedtuple(
     "_RewardTerms",
     [
-        "total", "alive", "termination", "lin_vel_xy", "ang_vel_z",
+        "total", "alive", "termination", "lin_vel_x", "lin_vel_y", "ang_vel_z",
         "yaw_drift", "action_rate", "torque",
         "base_height", "base_orientation", "joint_deviation", "joint_pos_err",
         "foot_clearance", "foot_drag", "foot_height",
@@ -1008,7 +1014,8 @@ _RewardTerms = namedtuple(
 def compute_rewards(
     rew_scale_alive: float,
     rew_scale_terminated: float,
-    rew_scale_lin_vel_xy: float,
+    rew_scale_lin_vel_x: float,
+    rew_scale_lin_vel_y: float,
     rew_scale_ang_vel_z: float,
     rew_scale_action_rate: float,
     rew_scale_torque: float,
@@ -1084,14 +1091,13 @@ def compute_rewards(
         torch.square(target_joint_pos - joint_pos), dim=1
     )
 
-    # Linear velocity tracking (x, y) — exponential kernel, σ²=0.25
-    lin_vel_error = torch.sum(
-        torch.square(velocity_command[:, :2] - root_lin_vel_b[:, :2]), dim=1
-    )
-    # σ²=0.05 (tightened from 0.25). At σ²=0.25, standing still with cmd=0.15 earned 91% of
-    # max reward — the policy rationally preferred stillness. At σ²=0.05, standing still earns
-    # only 64%, making forward locomotion genuinely worth pursuing.
-    rew_lin_vel_xy = rew_scale_lin_vel_xy * torch.exp(-lin_vel_error / 0.05)
+    # 1) Forward velocity tracking (x) — exponential kernel, σ²=0.05
+    lin_vel_error_x = torch.square(velocity_command[:, 0] - root_lin_vel_b[:, 0])
+    rew_lin_vel_x = rew_scale_lin_vel_x * torch.exp(-lin_vel_error_x / 0.05)
+
+    # 2) Lateral drift penalty (y) — penalize sideways velocity along body y axis
+    lin_vel_drift_y = torch.abs(velocity_command[:, 1] - root_lin_vel_b[:, 1])
+    rew_lin_vel_y = rew_scale_lin_vel_y * lin_vel_drift_y
 
     # Angular velocity tracking (yaw) — exponential kernel
     # Tightened to σ²=0.01 for straightline walking so turning >0.15 rad/s gives ~0 positive reward.
@@ -1242,7 +1248,8 @@ def compute_rewards(
     total_reward = (
         rew_alive
         + rew_termination
-        + rew_lin_vel_xy
+        + rew_lin_vel_x
+        + rew_lin_vel_y
         + rew_ang_vel_z
         + rew_base_height
         + rew_foot_clearance
@@ -1263,7 +1270,8 @@ def compute_rewards(
         total=total_reward,
         alive=rew_alive,
         termination=rew_termination,
-        lin_vel_xy=rew_lin_vel_xy,
+        lin_vel_x=rew_lin_vel_x,
+        lin_vel_y=rew_lin_vel_y,
         ang_vel_z=rew_ang_vel_z,
         yaw_drift=rew_yaw_drift,
         action_rate=rew_action_rate,

@@ -148,9 +148,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # When narrowed to (16.9, 23.2ms), the policy degrades to reactive flat shuffling
     # because near-perfect observations make minimal-amplitude corrections sufficient.
     max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
-    max_yaw_rate = (
-        1.5  # rad/s (~85.9 deg/s); terminate only at this configured spin-safety limit.
-    )
+    max_yaw_rate = 2.5  # rad/s (~143.2 deg/s); prevents normal high-stepping trot yaw oscillations (~1.8-2.1 rad/s) from triggering false spin terminations.
     resume_start_iter: int = 0
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
@@ -163,10 +161,13 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
 
     # Reward scales
-    rew_scale_lin_vel_xy = 6.0  # Increased velocity bonus
+    rew_scale_lin_vel_x = 6.0  # Reward for forward movement along body x axis
+    rew_scale_lin_vel_y = (
+        -3.0
+    )  # Penalty for lateral drift along body y axis (penalizes crabbing)
     rew_scale_ang_vel_z = 2.0  # Strengthened heading reward with tight σ² kernel
     rew_scale_yaw_drift = (
-        -25.0  # Steep anti-spin penalty; at 0.2 rad/s costs -5.0/step, wiping out circling exploits
+        -3.0  # Calibrated anti-spin penalty (decreased from -10.0); deters steady turning without overpenalizing natural trot yaw oscillations.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
         -0.10  # Fresh training value. The -0.20 (v74) is for fine-tuning only — at that scale during
@@ -180,7 +181,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # Completely crushes the "lame-leg pivot" exploit where RF was frozen to circle.
     )
     rew_scale_hip_lateral_asym = (
-        -0.5  # Penalises |left_hip_mag - right_hip_mag| where left/right = sum of |hip action| per side.
+        -1.5  # Penalises |left_hip_mag - right_hip_mag| where left/right = sum of |hip action| per side.
         # Hardware ground truth: FR_hip (right-front) ran at PWM span=139 vs BL_hip (left-back) at 87
         # across v69/v70/v71 — a persistent 52-unit lateral imbalance that correlates with roll degradation.
     )
