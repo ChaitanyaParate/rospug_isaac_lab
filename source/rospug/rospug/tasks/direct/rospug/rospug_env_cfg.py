@@ -149,13 +149,13 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # because near-perfect observations make minimal-amplitude corrections sufficient.
     max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
     max_yaw_rate = 2.5  # rad/s (~143.2 deg/s); prevents normal high-stepping trot yaw oscillations (~1.8-2.1 rad/s) from triggering false spin terminations.
-    resume_start_iter: int = 0
-    # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt).
+    resume_start_iter: int = 1000
+    # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt, 1000 for model_1000.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
-    max_iterations: int = (
-        10800  # Must match PPORunnerCfg.max_iterations; used by GPO beta_t schedule
-    )
+    gpo_full_authority_iter: int = 3000
+    # ↑ Iteration at which the GPO action transformation reaches 100% full authority (beta_t = 1.0).
+    max_iterations: int = 10800  # Must match PPORunnerCfg.max_iterations
     num_steps_per_env: int = (
         24  # Must match PPORunnerCfg.num_steps_per_env; used by GPO beta_t schedule
     )
@@ -186,8 +186,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # across v69/v70/v71 — a persistent 52-unit lateral imbalance that correlates with roll degradation.
     )
     rew_scale_action_diag_asym = (
-        -1.5  # Restored from -0.10. Enforces strict diagonal trot synchronization
+        -1.5  # Restored from -0.25. Enforces strict diagonal trot synchronization
         # across LF-RB and LB-RF pairs for thigh, hip, calf, and thigh offset.
+        # Critical: Slashing this to -0.25 broke diagonal symmetry and caused left-turn circling (+29.7° yaw).
     )
     rew_scale_hip_indiv = (
         -3.0  # Tripled from -1.0 to crush the LF/RB hip asymmetry exploit seen in v69.

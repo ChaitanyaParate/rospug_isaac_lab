@@ -202,11 +202,14 @@ class RospugEnv(DirectRLEnv):
         # (low gradient variance, fast convergence to local optimum), then
         # gradually expands it. Proven to match or exceed standard PPO
         # asymptotically while being structurally equivalent (same IS ratio).
-        #
-        # Gompertz curve: βt = β_min + (β_max - β_min) * exp(-exp(-k*(t/T - t0)))
-        #   Slower warm-up (k=25, t0=0.07): beta≈0.18 at iter 363 and ≈0.25 at 500,
-        #   delaying broad action authority until the base CPG has time to stabilize.
-        T = float(self.cfg.max_iterations)  # total planned iterations
+        # Gompertz curve: βt = β_min + (β_max - β_min) * exp(-exp(-k*(t/T_gpo - t0)))
+        # Tuned to reach full authority (beta_t = 1.0) at iteration 3000 (T_gpo = 3000, k=7.0, t0=0.33):
+        #   beta≈0.10 at iter 0 (safe CPG baseline)
+        #   beta≈0.44 at iter 1000 (~44% authority)
+        #   beta≈0.76 at iter 1500 (~76% authority)
+        #   beta≈0.92 at iter 2000 (~92% authority)
+        #   beta=1.00 at iter 3000+ (fully open)
+        T_gpo = float(getattr(self.cfg, "gpo_full_authority_iter", 3000))
         # ⚠️ BUG-FIX (resume): common_step_counter resets to 0 when resuming from a
         # checkpoint even though the policy is already at iteration N. This caused the
         # Gompertz schedule to restart at beta_t≈0.11 (fully restricted) for ~200 iters
@@ -223,23 +226,26 @@ class RospugEnv(DirectRLEnv):
             iters_per_diag = int(self.cfg.num_steps_per_env * 100)
             
         t = steps_taken / float(self.cfg.num_steps_per_env) + float(self.cfg.resume_start_iter)
-        k, t0 = 25.0, 0.07
+        k, t0 = 7.0, 0.33
         beta_min, beta_max = 0.1, 1.0
-        f_t = math.exp(-math.exp(-k * (t / T - t0)))
 
         # In play.py, step_counter starts at 0, so beta_t would be stuck at 0.1.
         # We bypass the restriction during evaluation (num_envs is small).
-        if self.num_envs < 100:
+        # When t >= T_gpo (iter 3000+), the GPO gate is fully open (beta_t = 1.0).
+        if self.num_envs < 100 or t >= T_gpo:
             beta_t = 1.0
+            f_t = 1.0
         else:
+            f_t = math.exp(-math.exp(-k * (t / T_gpo - t0)))
             beta_t = beta_min + (beta_max - beta_min) * f_t
+            beta_t = min(beta_max, max(beta_min, beta_t))
 
         # DIAGNOSTIC — prints every 100 RSL-RL iterations to verify beta schedule.
-        # Expected: beta_t≈0.18 at iter 363, ≈0.25 at 500, and ≈0.61 at 1000.
+        # Expected: beta_t≈0.10 at iter 0, ≈0.44 at iter 1000, ≈0.76 at iter 1500, ≈0.92 at iter 2000, 1.00 at iter 3000+.
         if self.num_envs >= 100 and self.common_step_counter % iters_per_diag == 0:
             print(
                 f"[GPO] step={self.common_step_counter:,} "
-                f"| approx_iter={t:.1f}/{T:.0f} "
+                f"| approx_iter={t:.1f}/{T_gpo:.0f} (full_open={T_gpo:.0f}) "
                 f"| f_t={f_t:.4f} "
                 f"| beta_t={beta_t:.4f}"
             )
