@@ -50,15 +50,15 @@ BACK_THIGH_OFFSET = (
 )
 
 # ── Gait definitions ────────────────────────────────────────────────
-# Periods from the current hardware baseline: 1.90 s trot = 38 policy steps/cycle
-# at 20 Hz. Older 0.80 s / 0.50 s values assumed 30 Hz or were not hardware-validated.
+# Match the active hardware launch defaults: 1.00 s trot = 20 policy steps/cycle
+# at 20 Hz. Keep the oscillator period and deployment ~trot_period_s synchronized.
 # duty_factor is computed dynamically in _cpg_to_joints() based on cmd velocity,
 # so it is NOT stored here.
 GAITS = [
     {
         "name": "Trot",
         "gait_id": 1,
-        "period": 1.90,  # Match the stable ~1.9 s hardware trot baseline.
+        "period": 1.25,  # 1.25s period (0.80 Hz) matches hardware v137 (trot_period_s=1.0 with omega_scale=0.8); 500ms swing window.
     },
     {
         "name": "Walk",

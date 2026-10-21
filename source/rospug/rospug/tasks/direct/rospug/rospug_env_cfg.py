@@ -91,7 +91,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         0.0,
         0.0,
     ]  # [v_x, v_y, omega_yaw] m/s, rad/s — reduced from 0.30 to allow flatter trot while suppressing roll sway
-    # Current Trot period is 1.90 s (~0.53 Hz), not the older 2 Hz estimate.
+    # Current Trot period is 1.25 s (25 steps @ 20 Hz, ~500ms swing) matching hardware v137 (1.0s @ omega 0.8).
     # Training range: vx ∈ [0.20, 0.40] with σ²=0.05 reward kernel; validate
     # achievable speed from measured simulation/hardware rather than the old estimate.
     #   Raised floor from 0.0 → 0.20: at cmd=0.15 and σ²=0.25, standing still earned 91%
@@ -115,9 +115,8 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #   sigmoid(0)=0.5 → init_amp = 0.975 rad for ALL 4 legs. Independent
     #   swing/stance command caps prevent this amplitude from directly producing
     #   an unsafe joint excursion.
-    #   Hardware mapping: pug_rl_node.py applies its own cubic polynomial per leg,
-    #   so rear legs still physically move to their 1.65-rad equivalent on hardware.
-    #   The old 1.65 in sim was a hardware-compensation artifact, not a SIM requirement.
+    #   Hardware mapping: pug_rl_node.py applies a calibrated per-leg cubic/LUT
+    #   after these policy bounds; it changes PWM conversion, not the radian cap.
     pmtg_thigh_amp_min: float = 0.06
     pmtg_thigh_amp_max: float = 0.35  # rad (20.05 deg) — hardware safe upper limit
     pmtg_thigh_offset_max: float = (
@@ -127,6 +126,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     pmtg_hip_command_limit: float = (
         0.15  # rad — match deployment's physical ±36-PWM cap
     )
+    pmtg_roll_comp_gain: float = (
+        0.0  # Match deployment K_ROLL=0 by default; policy sees roll in observations.
+    )
     pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
     pmtg_calf_amp_max_front: float = (
         1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
@@ -134,9 +136,12 @@ class RospugEnvCfg(DirectRLEnvCfg):
     pmtg_calf_amp_max_rear: float = (
         1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
     )
-    # No additional per-leg CPG behavior clamp: the policy learns calf amplitude
-    # and the robot USD enforces the modeled mechanical joint limits. Hardware-only
-    # PWM clamps should remain an emergency physical-safety boundary, not the gait.
+    # Match deployment's calf trajectory caps (these are behavior limits, in addition
+    # to the separate per-leg physical-safe joint limits in rospug_env.py).
+    pmtg_calf_stance_amp_max: float = 0.50
+    pmtg_calf_stance_ctrl_limit: float = 0.28
+    pmtg_calf_swing_ctrl_limit_front: float = 0.24
+    pmtg_calf_swing_ctrl_limit_rear: float = 0.28
     ctrl_delay_range_ms = (
         25.0,
         50.0,
@@ -153,8 +158,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt, 1000 for model_1000.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
-    gpo_full_authority_iter: int = 3000
+    gpo_full_authority_iter: int = 2500
     # ↑ Iteration at which the GPO action transformation reaches 100% full authority (beta_t = 1.0).
+    gpo_beta_min: float = 0.25
+    # ↑ Starting authority for GPO (0.25 = 25% authority at iter 0).
+    gpo_beta_max: float = 1.0
     max_iterations: int = 10800  # Must match PPORunnerCfg.max_iterations
     num_steps_per_env: int = (
         24  # Must match PPORunnerCfg.num_steps_per_env; used by GPO beta_t schedule
