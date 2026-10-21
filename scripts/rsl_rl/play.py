@@ -228,7 +228,9 @@ class PhaseAwareGaitDiagnostics:
 
         # Phase determination from dynamic duty schedule & CPG state
         vx_cmd = raw.velocity_command[:, 0]
-        dynamic_duty = torch.clamp(0.75 - 0.10 * torch.abs(vx_cmd), 0.70, 0.75).unsqueeze(1)
+        dynamic_duty = torch.clamp(
+            0.60 - 0.10 * (torch.abs(vx_cmd) - 0.20), 0.52, 0.75
+        ).unsqueeze(1)
         theta = raw.cpg_trot.y
 
         c_amp_min = raw.cfg.pmtg_calf_amp_min

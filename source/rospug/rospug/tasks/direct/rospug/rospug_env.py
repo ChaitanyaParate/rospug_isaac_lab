@@ -70,7 +70,7 @@ class RospugEnv(DirectRLEnv):
         # Shape: (num_envs, 4) — one counter per leg. Reset to 0 when foot touches down.
         self.swing_steps = torch.zeros(self.num_envs, 4, device=self.device)
         # Physical swing-phase mask from the same CPG calf waveform used to build targets.
-        # A negative calf_wave lifts all four legs after applying CALF_SIGN.
+        # Positive calf_wave marks the commanded CPG swing half-cycle before CALF_SIGN.
         self.cpg_swing_mask = torch.zeros(
             self.num_envs, 4, dtype=torch.bool, device=self.device
         )
@@ -197,41 +197,37 @@ class RospugEnv(DirectRLEnv):
         # Instead of executing raw Gaussian samples a_t directly, apply:
         #   ã_t = βt · tanh(a_t / βt)
         #
-        # where βt follows a Gompertz growth curve from β_min=0.1 to β_max=1.0.
+        # where βt follows a Gompertz growth curve from β_min=0.25 to β_max=1.0.
         # This restricts the effective action space during early training
         # (low gradient variance, fast convergence to local optimum), then
         # gradually expands it. Proven to match or exceed standard PPO
         # asymptotically while being structurally equivalent (same IS ratio).
         # Gompertz curve: βt = β_min + (β_max - β_min) * exp(-exp(-k*(t/T_gpo - t0)))
-        # Tuned to reach full authority (beta_t = 1.0) at iteration 3000 (T_gpo = 3000, k=7.0, t0=0.33):
-        #   beta≈0.10 at iter 0 (safe CPG baseline)
-        #   beta≈0.44 at iter 1000 (~44% authority)
-        #   beta≈0.76 at iter 1500 (~76% authority)
-        #   beta≈0.92 at iter 2000 (~92% authority)
-        #   beta=1.00 at iter 3000+ (fully open)
-        T_gpo = float(getattr(self.cfg, "gpo_full_authority_iter", 3000))
+        # Tuned to reach full authority (beta_t = 1.0) at iteration 2500 (T_gpo = 2500, k=7.0, t0=0.33):
+        #   beta≈0.25 at iter 0 (safe CPG baseline + 25% policy authority)
+        #   beta≈0.65 at iter 1000 (~65% authority)
+        #   beta≈0.85 at iter 1500 (~85% authority)
+        #   beta≈0.95 at iter 2000 (~95% authority)
+        #   beta=1.00 at iter 2500+ (fully open)
+        T_gpo = float(getattr(self.cfg, "gpo_full_authority_iter", 2500))
         # ⚠️ BUG-FIX (resume): common_step_counter resets to 0 when resuming from a
         # checkpoint even though the policy is already at iteration N. This caused the
         # Gompertz schedule to restart at beta_t≈0.11 (fully restricted) for ~200 iters
         # after every resume, crippling an already-trained policy.
         # Fix: add cfg.resume_start_iter as a known offset so the schedule correctly
         # positions itself at the checkpoint's true iteration.
-        # ⚠️ GPO BUG-FIX: Make math robust against whether common_step_counter increments
-        # by 1 or by num_envs (which varies by Isaac Lab version).
-        if self.common_step_counter > 0 and self.common_step_counter % self.num_envs == 0:
-            steps_taken = float(self.common_step_counter) / float(self.num_envs)
-            iters_per_diag = int(self.num_envs * self.cfg.num_steps_per_env * 100)
-        else:
-            steps_taken = float(self.common_step_counter)
-            iters_per_diag = int(self.cfg.num_steps_per_env * 100)
+        # In Isaac Lab DirectRLEnv, common_step_counter increments by 1 per env.step().
+        steps_taken = float(self.common_step_counter)
+        iters_per_diag = int(self.cfg.num_steps_per_env * 100)
             
         t = steps_taken / float(self.cfg.num_steps_per_env) + float(self.cfg.resume_start_iter)
         k, t0 = 7.0, 0.33
-        beta_min, beta_max = 0.1, 1.0
+        beta_min = float(getattr(self.cfg, "gpo_beta_min", 0.25))
+        beta_max = float(getattr(self.cfg, "gpo_beta_max", 1.0))
 
-        # In play.py, step_counter starts at 0, so beta_t would be stuck at 0.1.
+        # In play.py, step_counter starts at 0, so beta_t would be stuck at beta_min.
         # We bypass the restriction during evaluation (num_envs is small).
-        # When t >= T_gpo (iter 3000+), the GPO gate is fully open (beta_t = 1.0).
+        # When t >= T_gpo (iter 2500+), the GPO gate is fully open (beta_t = 1.0).
         if self.num_envs < 100 or t >= T_gpo:
             beta_t = 1.0
             f_t = 1.0
@@ -290,7 +286,7 @@ class RospugEnv(DirectRLEnv):
         )  # (4,) broadcast over N envs
         calf_amp = self.cfg.pmtg_calf_amp_min + (
             calf_max - self.cfg.pmtg_calf_amp_min
-        ) * torch.sigmoid(calf_logits)    # (N,4) ∈ [0.40, 0.80/1.65] rad
+        ) * torch.sigmoid(calf_logits)    # (N,4) ∈ [0.40, 1.55] rad
         
         thigh_offset = self.cfg.pmtg_thigh_offset_max * torch.sigmoid(thigh_offset_logits)  # (N,4) ∈ [0.0, +MAX]
 
@@ -409,14 +405,11 @@ class RospugEnv(DirectRLEnv):
         v = torch.abs(self.velocity_command[:, 0])
 
         if gait_id == 1:
-            # Trot: longer support phase to reduce time spent airborne.
-            # MUST be >= 0.50: if duty < 0.50, each diagonal pair has < 50% stance,
-            # so total stance coverage = 2*duty < 1.0 → FLIGHT PHASE where all 4 legs
-            # are airborne simultaneously. At v=0.30: duty=0.425 → 120ms free-fall → 7cm drop
-            # → guaranteed collapse.
-            # 75% nominal support shortens swing time; synced with hardware node.
-            # Higher duty factor = longer stance, shorter swing → more stable ground contact.
-            dynamic_duty_factor = torch.clamp(0.75 - 0.10 * v, 0.70, 0.75)
+            # Match deployment: nominal duty=0.60 at |vx|=0.20, then decrease
+            # by 0.10 per m/s; deployment clamps the result to [0.52, 0.75].
+            dynamic_duty_factor = torch.clamp(
+                0.60 - 0.10 * (v - 0.20), 0.52, 0.75
+            )
             # NOTE: back_calf_amp_mult REMOVED — PMTG calf_amp[:,i] carries per-leg
             # amplitude directly; the 2.0625× rear multiplier is no longer needed.
         else:
@@ -448,18 +441,15 @@ class RospugEnv(DirectRLEnv):
             curr_hip_amp   = hip_signed[:, i] # PMTG: signed amplitude   (N,) ∈ [-0.20, 0.20]
 
             # PMTG: calf amplitude from policy; leg order [lf=0, lb=1, rf=2, rb=3]
-            c_amp = calf_amp[:, i]            # (N,) ∈ [0.40, 0.80] front | [0.40, 1.65] rear
+            c_amp = calf_amp[:, i]            # (N,) ∈ [0.40, 1.55] for all legs
             calf_offset = c_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5))
 
-            # Physical roll compensation:
-            # Positive joint offset on LF/LB/RF/RB produces abduction (outward foot displacement).
-            # When tilted right (roll > 0): right legs abduct (+0.4*roll) and left legs adduct (-0.4*roll).
-            # When tilted left  (roll < 0): left legs abduct (-0.4*roll > 0) and right legs adduct (+0.4*roll < 0).
-            hip_base = torch.zeros_like(roll)
+            # Match deployment's per-side roll correction convention; default gain
+            # is zero, so roll is handled by policy feedback unless configured otherwise.
             if leg in ("lf", "lb"):
-                hip_base = -0.4 * roll
+                hip_base = self.cfg.pmtg_roll_comp_gain * roll
             else:
-                hip_base = 0.4 * roll
+                hip_base = -self.cfg.pmtg_roll_comp_gain * roll
 
             ctrl[:, j_hip] = torch.clamp(
                 hs * (curr_hip_amp * theta[:, cpg_hip]) + hip_base,
@@ -477,17 +467,35 @@ class RospugEnv(DirectRLEnv):
             curr_thigh_offset = thigh_offset[:, i]
             ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + curr_thigh_offset)
 
-            # Calf amplitude is policy-controlled in both stance and swing. The old
-            # fixed 0.50-rad stance ceiling and ±0.28/0.35 waveform clips meant the
-            # policy could not learn a support extension appropriate to each leg;
-            # deployment then needed separate hand-tuned per-servo behavior clamps.
-            # Let the policy use its learned amplitude. Clip only to measured,
-            # per-servo physical-safe command bounds (not the old narrow behavior
-            # windows); the USD joint limits alone are much wider than hardware.
-            # Positive calf_wave corresponds to the swing phase (short duty cycle portion).
+            # Match deployment's stance/swing waveform clips, then apply the
+            # per-leg physical-safe bounds in simulator joint coordinates.
             calf_wave = c_amp * theta[:, cpg_calf] - calf_offset
             self.cpg_swing_mask[:, i] = calf_wave > 0.0
+            stance_amp = torch.minimum(
+                c_amp, torch.full_like(c_amp, self.cfg.pmtg_calf_stance_amp_max)
+            )
+            stance_limit = torch.minimum(
+                stance_amp * torch.sin(math.pi * (dynamic_duty_factor - 0.5)),
+                torch.full_like(c_amp, self.cfg.pmtg_calf_stance_ctrl_limit),
+            )
+            swing_limit_value = (
+                self.cfg.pmtg_calf_swing_ctrl_limit_front
+                if leg in ("lf", "rf")
+                else self.cfg.pmtg_calf_swing_ctrl_limit_rear
+            )
+            swing_limit = torch.full_like(stance_limit, swing_limit_value)
+            # Deployment clips in hardware-semantic coordinates before its
+            # per-leg PWM map. Mirror the asymmetric interval when CALF_SIGN=-1
+            # so the simulator clips the same physical swing/stance directions.
             calf_ctrl = cs * calf_wave
+            if cs > 0:
+                calf_ctrl = torch.clamp(
+                    calf_ctrl, min=-stance_limit, max=swing_limit
+                )
+            else:
+                calf_ctrl = torch.clamp(
+                    calf_ctrl, min=-swing_limit, max=stance_limit
+                )
             calf_safe_min, calf_safe_max = CALF_CTRL_SAFE_LIMITS[leg]
             ctrl[:, j_calf] = torch.clamp(
                 calf_ctrl, min=calf_safe_min, max=calf_safe_max
@@ -503,12 +511,14 @@ class RospugEnv(DirectRLEnv):
         cpg_phase_cos = torch.cos(torch.atan2(y_state, x_state))
 
         # ── Observation noise injection (CASE 2025 Table II) ──────────────
-        # Applied only during training (num_envs >= 100). Zero noise in play.py.
-        # Sigma values: lin_vel=0.02, ang_vel=0.01, gravity=0.05, joint_pos=0.05, joint_vel=0.1
+        # Match deployment's forward-velocity proxy exactly: x = commanded vx,
+        # y=z=0. Privileged critic observations below still receive true velocity.
+        # Other actor channels receive training-only noise (zero in play.py).
+        # Sigma values: ang_vel=0.01, gravity=0.05, joint_pos=0.05, joint_vel=0.1
+        root_lin_vel_b = to_tensor(self.robot.data.root_lin_vel_b)
+        lin_vel = torch.zeros_like(root_lin_vel_b)
+        lin_vel[:, 0] = self.velocity_command[:, 0]
         if self.num_envs >= 100:
-            lin_vel = to_tensor(
-                self.robot.data.root_lin_vel_b
-            ) + 0.02 * torch.randn_like(to_tensor(self.robot.data.root_lin_vel_b))
             ang_vel = to_tensor(
                 self.robot.data.root_ang_vel_b
             ) + 0.01 * torch.randn_like(to_tensor(self.robot.data.root_ang_vel_b))
@@ -519,7 +529,6 @@ class RospugEnv(DirectRLEnv):
             joint_pos = self.obs_joint_pos + 0.05 * torch.randn(self.num_envs, 12, device=self.device)
             joint_vel = self.obs_joint_vel + 0.10 * torch.randn(self.num_envs, 12, device=self.device)
         else:
-            lin_vel = to_tensor(self.robot.data.root_lin_vel_b)
             ang_vel = to_tensor(self.robot.data.root_ang_vel_b)
             gravity = to_tensor(self.robot.data.projected_gravity_b)
             # Use software LPF predictions instead of true simulated physics state
@@ -988,7 +997,7 @@ class RospugEnv(DirectRLEnv):
             # Train only for forward motion: vx ∈ [0.20, 0.40] m/s.
             # CRITICAL: Reduced from [0.0, 0.8]. Physical analysis:
             #   max stride = 2 × THIGH_AMP × leg_len = 2×0.375×0.12 = 0.09m (with RL amplitude boost)
-            #   Current trot period is 1.90 s (~0.53 Hz); old 2 Hz speed estimate is stale.
+            #   Current trot period matches deployment at 1.00 s (~1 Hz) and 20 Hz control.
             # Training on 0.60–0.80 m/s is PHYSICALLY IMPOSSIBLE for this robot, causing
             # frustration dynamics where the policy abandons velocity tracking entirely.
             # Raised floor from 0.0 → 0.20 so every episode demands real forward motion.
@@ -1179,8 +1188,8 @@ def compute_rewards(
 
     # ── Swing overtime penalty ────────────────────────────────────────────────
     # Penalizes any foot that stays in the air longer than MAX_SWING_STEPS consecutive steps.
-    # At 20 Hz, 1.90 s period, and vx=0.20–0.40, nominal trot swing is
-    # ~10.3–11.0 steps; the 17-step threshold leaves about 55–65% headroom.
+    # At 20 Hz, 1.00 s period, and vx=0.20–0.40, nominal trot swing is
+    # ~8.0–8.4 steps; the 17-step threshold leaves about 100% headroom.
     # This directly targets the 3-legged balance local optimum where RB was permanently elevated.
     # At 20 overtime steps and foot_height=0.08m, the raw contribution is
     # -0.15 * 20 * 0.08 = -0.24 before the reward-tier normalization.

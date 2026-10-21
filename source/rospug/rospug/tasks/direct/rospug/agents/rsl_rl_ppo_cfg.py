@@ -72,15 +72,15 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         use_clipped_value_loss=True,
         # Fresh training: maintain exploration while the slower GPO warm-up grows
         # authority over the first ~2,700 iterations.
-        # High-stepping pass: restore exploration budget so policy can break out of the shuffle
+        # Restored exploration budget: prevents premature action std collapse (was collapsing to 0.09)
         clip_param=0.2,
-        entropy_coef=0.007,
+        entropy_coef=0.03,
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
         learning_rate=3.0e-4,
         schedule="adaptive",  # Adaptive KL: reduces LR if policy updates too large
         gamma=0.99,  # Discount: horizon ~100 steps at 20 Hz = 5s
         lam=0.95,  # GAE lambda: standard for locomotion tasks
-        desired_kl=0.002,
+        desired_kl=0.01,
         max_grad_norm=1.0,
     )

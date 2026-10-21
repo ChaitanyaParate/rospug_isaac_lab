@@ -1,6 +1,6 @@
 # ROSpug — Isaac Lab Training Pipeline
 
-> **Current training definition (2026-10-15; fresh training configuration):** The active policy uses 16 actions and 60 actor observations. Locomotion rewards have been restructured with decoupled forward velocity tracking (`lin_vel_x`), lateral drift penalization (`lin_vel_y`), anti-circling thigh symmetry (`thigh_lateral_asym`), hip lateral balance (`hip_lateral_asym`), and calibrated straightline anti-spin penalties (`yaw_drift = -3.0`). For fresh training from iteration 0, `resume_start_iter = 0` anchors the GPO Gompertz warm-up schedule ($\beta_0 \approx 0.10 \to 1.00$). The control rate is 20 Hz, trot period 1.90 s, duty schedule `clamp(0.75 - 0.10·|vx|, 0.70, 0.75)`, and nominal clearance target 2.5 cm. Policy-selected calf amplitude drives both CPG phases, subject to per-servo command bounds derived from calibrated end-stops with a 30-PWM margin: LF `[-0.5960, +0.4583]`, RF `[-0.7847, +0.6002]`, LB `[-0.4408, +0.5199]`, RB `[-0.5401, +0.6100]` rad. These are modeled safety limits, not preferred gait targets; verify calibration frame and signs before hardware use.
+> **Current training definition (2026-10-21; active hardware-synchronized configuration):** The active policy uses 16 actions and 60 actor observations. Locomotion rewards feature decoupled forward velocity tracking (`lin_vel_x = +6.0`), lateral crabbing penalty (`lin_vel_y = -3.0`), anti-circling thigh symmetry (`thigh_lateral_asym = -2.0`), hip lateral balance (`hip_lateral_asym = -1.5`), and diagonal synchronization (`action_diag_asym = -1.5`). The control rate is 20 Hz (`dt = 50ms`), trot period **1.25 s** ($0.80\text{ Hz}$, 500 ms swing duration @ 20 Hz, matching hardware run v137 effective cadence $T_{\text{eff}} = 1.00 / 0.8 = 1.25\text{ s}$ to eliminate micro-stepping), dynamic duty schedule `clamp(0.60 - 0.10·(|vx| - 0.20), 0.52, 0.75)`, and nominal clearance target 2.5 cm. Observation channel `lin_vel[3:6]` follows deployment's commanded velocity proxy ($v_x = \text{cmd\_vx}, v_y=v_z=0$), while the privileged critic receives true un-noised body velocity. GPO Gompertz warm-up initiates with authority $\beta_{\min} = \mathbf{0.25}$ (25% starting authority) and opens to $\beta_{\max} = \mathbf{1.00}$ over $T_{\text{gpo}} = \mathbf{2,500}$ iterations. PPO uses `entropy_coef = 0.03`, `desired_kl = 0.01`, and `max_grad_norm = 1.0`. Evaluated golden checkpoint: **`model_1800.pt`** ($\beta_t = 0.953$, forward speed $0.212\text{ m/s}$ on $0.20\text{ m/s}$ command, net yaw drift $+1.2^\circ$, lateral drift $6.7\text{ cm}$, stance slip reduced by $18\text{--}22\%$, all 4 feet clearing $\ge 5.2\text{ cm}$).
 
 Foot-tip position and velocity are estimated from calf-link pose and velocity using fixed local offsets; clearance further assumes a flat ground plane at world Z=0 and subtracts a 3.8 mm resting-height correction. The near-ground contact gate uses clearance and vertical speed, so it is a geometric estimate—not a measured force/contact signal. Validate each leg’s point offset and resting baseline before treating these diagnostics as ground truth. Isaac's `THIGH_SIGN` and `CALF_SIGN` are joint-local coordinates; deployment uses hardware-semantic commands, thigh PWM polarity, and per-leg calf cubic calibration. The narrower v130+ deployment PWM windows are separate interim hardware constraints, not the training policy's target range.
 
@@ -506,30 +506,49 @@ cd rospug
     --num_envs=4096 \
     --max_iterations=10000
 
-# Resume from latest checkpoint
+# Resume from specific checkpoint (set resume_start_iter in rospug_env_cfg.py first!)
 /home/chaitanya/isaacsim-env/bin/python scripts/rsl_rl/train.py \
     --task=Template-Rospug-Direct-v0 \
     --num_envs=4096 \
-    --max_iterations=2000 \
-    --resume
-
-# Resume from specific checkpoint
-/home/chaitanya/isaacsim-env/bin/python scripts/rsl_rl/train.py \
-    --task=Template-Rospug-Direct-v0 \
-    --num_envs=4096 \
-    --max_iterations=2000 \
-    --resume \
-    --load_run=<timestamp> \
-    --checkpoint=model_999.pt
+    --checkpoint=/path/to/checkpoint/model_1000.pt \
+    --max_iterations=2500
 ```
 
-### Play / Visualize
+### Play / Visualize & Export
 
 ```bash
-# Watch the trained robot (4 envs, live Omniverse window)
+# Evaluate checkpoint (64 envs with phase-aware ground-truth gait diagnostics)
+# Automatically exports policy.onnx, policy.onnx.data, and policy.pt into exported/
 /home/chaitanya/isaacsim-env/bin/python scripts/rsl_rl/play.py \
     --task=Template-Rospug-Direct-v0 \
-    --num_envs=4
+    --num_envs=64 \
+    --checkpoint=/home/chaitanya/rospug/logs/rsl_rl/rospug_cpg_rl/2026-10-21_14-32-23/model_1800.pt
+```
+
+### Velocity Estimator (VE) Data Collection
+
+```bash
+# Collect 800k steps of 50-step proprioceptive history windows (2,700-dim) for SYNLOCO-VE
+/home/chaitanya/isaacsim-env/bin/python collect_ve_data_isaac.py \
+    --checkpoint /home/chaitanya/rospug/logs/rsl_rl/rospug_cpg_rl/2026-10-21_14-32-23/model_1800.pt \
+    --n_steps 800000 \
+    --hist_len 50 \
+    --output /home/chaitanya/rospug-cpg-rl/ve_data_training/ve_dataset
+
+# Train SYNLOCO-VE estimator in rospug-cpg-rl
+cd /home/chaitanya/rospug-cpg-rl/ve_data_training
+python train_ve.py --data_dir ./ve_dataset --epochs 660
+```
+
+### Hardware Deployment
+
+```bash
+# 1. Copy exported ONNX and JIT models to pug_bringup
+cp /home/chaitanya/rospug/logs/rsl_rl/rospug_cpg_rl/2026-10-21_14-32-23/exported/policy.onnx* /home/chaitanya/rospug-cpg-rl/src/pug_bringup/scripts/exported/
+cp /home/chaitanya/rospug/logs/rsl_rl/rospug_cpg_rl/2026-10-21_14-32-23/exported/policy.pt    /home/chaitanya/rospug-cpg-rl/src/pug_bringup/scripts/exported/
+
+# 2. Launch on physical hardware with synchronized 1.25s cadence (matching simulation)
+roslaunch pug_bringup pug_rl_hw.launch cmd_vx:=0.20 trot_period_s:=1.25
 ```
 
 ---
@@ -673,13 +692,36 @@ where each term $r_k$ is defined as:
 | **Run 36**  | 4096 | **---** | **Reward Restructuring (v6):** Tier 3 Normalizer (clamp reg sum to -1.0) to fix Stumble Swamp. Velocity-gated `foot_clearance` to kill CPG exploit. Hip action rate scoped properly. | **---** | **---** |
 | **Run 47**  | 4096 | **3548+** | **October 2026 Retrain & DR Stage 2 Convergence (`model_3500.pt`):** Resolved false-positive tripwire (`max_yaw_rate: 1.0 → 2.0 rad/s`), clamp tensor type bug fixed, Gompertz warm-up smoothed ($k=25, t_0=0.07$). Reached 100% GPO authority ($\beta_t = 0.9986$) under DR Stage 2 (friction 0.25–0.70, mass 0.98–1.05, CoM ±5mm). Peak foot clearance 4.77 cm. Tested in `play.py` across 64 envs past 500+ steps (`[SAFE]`, `p50 wz = 0.160 rad/s`). Exported to ONNX & TorchScript. | **+662.02** | **378/400** |
 | **Run 48**  | 4096 | **1000+ (Golden Checkpoint `model_1000.pt`)** | **Decoupled Velocity ($X$ vs $Y$), Stride Symmetry & Anti-Spin Retrain:** Split `lin_vel_xy` into forward tracking `lin_vel_x` (+6.0) and lateral crabbing penalty `lin_vel_y` (-3.0). Added anti-circling `thigh_lateral_asym` (-2.0), `hip_lateral_asym` (-1.5), and diagonal sync `action_diag_asym` (-1.5). Reached **`model_1000.pt`**: net yaw **`-4.1°` / 10s**, forward:lateral ratio **`38.2 : 1`** (+2.33m fwd, +0.06m lat), true clearance **1.4–1.9 cm** (5.6 cm apex, 63–75% airborne), zero hip saturation ($<0.06$ rad). Validated deployment-ready: exported ONNX/JIT and collected 800k VE steps. Post-1000 autopsy identified circling when `action_diag_asym` was relaxed to -0.25; restored -1.5, raised calf floor to 0.65 rad, and calibrated GPO to fully open at iter 3000. | **+1186.82** (iter 5500) / **`model_1000`** validated | **395.4 / 400** |
+| **Run 49**  | 4096 | **1800+ (Golden Checkpoint `model_1800.pt`)** | **Hardware Cadence Sync (1.25s) & GPO $\beta_t=0.95$ Convergence:** Synchronized CPG trot period to **1.25 s** ($0.80\text{ Hz}$, 500 ms swing time @ 20 Hz) matching hardware run v137 ($T_{\text{eff}} = 1.00 / 0.8 = 1.25\text{ s}$), eliminating micro-stepping. GPO Gompertz warmup initialized at $\beta_{\min} = 0.25$ over $T_{\text{gpo}} = 2500$. Observation linear velocity aligned to deployment commanded-velocity proxy. PPO entropy budget restored (`entropy_coef = 0.03`, `desired_kl = 0.01`, `max_grad_norm = 1.0`). Reached **`model_1800.pt`**: reward **`+799.95`**, forward speed **`0.212 m/s`** (command 0.20 m/s), net yaw drift **`+1.2°`** (down 78%), lateral drift **`6.7 cm`** over 2.1 m trot, stance slip reduced by **18–22%** across all feet, all 4 feet clearing **$\ge 5.2\text{ cm}$** apex, zero knee collisions / falls. Validated deployment-ready: exported ONNX/JIT and collected 800k VE steps. | **+799.95** (iter 1800) | **399.0 / 400** |
 
 ---
 
 ### Run-by-Run Diagnostic Notes
 
-> 🌟 **Current Active Run (2026-10-15 → 2026-10-16):**
-> #### **Run 48 (Decoupled Velocity Tracking, Stride Symmetry, `model_1000.pt` Validation & GPO 3000 Calibration)**
+> 🌟 **Current Active Run (2026-10-21):**
+> #### **Run 49 (Hardware Cadence Synchronization at 1.25s, GPO Authority Handover to $\beta_t = 0.953$, and `model_1800.pt` Validation)**
+> - **Context & Diagnosis:**
+>   1. **Micro-Stepping Autopsy at 1.00s Period:** In earlier testing at a 1.00s CPG period, at 20 Hz control rate (50 ms steps), nominal swing phase was only 7 steps (350 ms). Because of the 25–50 ms control delay, servo communication latency, and mechanical rise time, 350 ms was largely swallowed by phase lag, causing the policy to fall into a micro-stepping local optimum (only clearing 2.8 mm with 21.8 cm/s ground slip).
+>   2. **Hardware Run v137 Ground Truth:** Reviewing hardware run v137 revealed that successful deployment ran `trot_period_s:=1.00` with `open_loop_omega_scale:=0.8` (or `cpg_omega_scale:=0.8`), which mathematically equals an effective period of $T_{\text{eff}} = 1.00 / 0.8 = \mathbf{1.25\text{ s}}$ ($0.80\text{ Hz}$). Synchronizing the CPG period in `cpg.py` to **1.25 s** expands swing time to 10 full steps (500 ms), giving the physical servos sufficient time to achieve high ground clearance ($>5\text{ cm}$).
+>   3. **GPO Starting Authority Calibration:** Starting authority was calibrated to $\beta_{\min} = \mathbf{0.25}$ (up from 0.10) to give the policy immediate shaping authority over the 1.25s CPG while still bounding exploratory thrashing. `resume_start_iter` was fixed to ensure seamless schedule continuity on resume.
+>   4. **PPO Exploration Budget:** Raised `entropy_coef = 0.03`, `desired_kl = 0.01`, and enforced `max_grad_norm = 1.0`. `action_std` stabilized at $0.10\text{--}0.13$, maintaining exploration variance throughout the GPO ramp.
+>   5. **Observation Alignment:** Actor linear velocity channel `lin_vel[3:6]` follows deployment's commanded velocity proxy ($v_x = \text{cmd\_vx}, v_y=v_z=0$), while the privileged critic receives true un-noised body velocity.
+> - **Milestone Progressions (Iter 400 $\to$ 1800):**
+>   - **Iter 400:** $\beta_t = 0.278$, reward $-1138.48 \to$ survival 399.0/400, `action_std = 0.28`, critic value loss converged from 83,000 to 914.
+>   - **Iter 700 (`model_700.pt`):** $\beta_t = 0.432$, reward flipped positive to **$+272.75$**, forward speed $0.222\text{ m/s}$ (command $0.20$), height $0.108\text{ m}$. LF/RB apex $6.4\text{ cm}$, LB/RF apex $1.7\text{ cm}$.
+>   - **Iter 1000 (`model_1000.pt`):** $\beta_t = 0.657$, reward surged to **$+710.72$**, value loss down to 50.01. Diagonal asymmetry dropped 58%. All 4 feet reached $\ge 5.2\text{ cm}$ clearance.
+>   - **Iter 1500 (`model_1500.pt`):** $\beta_t = 0.895$, reward reached **$+788.93$**, forward velocity tracking reward hit a record $5.111 / 6.0$, max foot lift $8.2\text{ cm}$.
+>   - **Iter 1800 (`model_1800.pt` — Golden Checkpoint):** $\beta_t = \mathbf{0.9527}$ (95.3% full authority).
+>     - **Forward Tracking:** Velocity $0.212\text{ m/s}$ on $0.20\text{ m/s}$ command (within 6%).
+>     - **Yaw Drift:** Median net yaw **$+1.2^\circ$** (78% reduction from $+5.4^\circ$, $36/28$ left/right balance).
+>     - **Lateral Crabbing:** Reduced to **$6.7\text{ cm}$** over $2.1\text{ m}$ forward trot.
+>     - **Stance Slip Reduction:** Front slip dropped from $20.2 \to \mathbf{16.55\text{ cm/s}}$ (-18%); rear slip dropped from $11.9 \to \mathbf{9.21\text{ cm/s}}$ (-22%).
+>     - **Ground Clearance:** All 4 feet clear $\ge \mathbf{5.2\text{ cm}}$ apex. Zero knee collisions (`knees_cm = [13.1, 13.0, 12.9, 12.9]`).
+>     - **Export & VE Collection:** Exported `policy.onnx` and `policy.pt`. Collected 800,000 steps ($2,700$-dim input) for SYNLOCO-VE training.
+>
+> ---
+>
+> #### **Run 48 (Decoupled Velocity Tracking, Stride Symmetry, `model_1000.pt` Validation & GPO 3000 Calibration — 2026-10-15 → 2026-10-16)**
 > - **Context & Diagnosis:**
 >   1. **Lame-Leg Pivot Exploit & Circling Bias:** In Run 47 iterations up to 3000 (`model_3000.pt`), evaluation in `play.py` revealed an insidious asymmetric behavior: the RF thigh action settled into an asymmetric forward bias while the left side drove propulsion, producing an involuntary counter-clockwise turn ($+37.9^\circ / 10\text{s}$ net turn in $100\%$ of environments).
 >   2. **Action Standard Deviation Collapse (`action_std = 0.09`):** In RSL-RL 5.0.1's `GaussianDistribution`, `std_param` is represented as direct scale parameters rather than log-std. Because positive velocity bonuses dominated the policy gradient ($+7.86$ vs $-0.14$ entropy term), PPO compressed policy standard deviations down to $\approx 0.04\text{--}0.05$ on thighs and hips ($<0.4^\circ$ joint exploration noise). While deterministic execution survived, exploratory gradient signal was completely frozen for fine-tuning.
