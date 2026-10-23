@@ -89,12 +89,14 @@ class RospugEnv(DirectRLEnv):
         self.action_history = torch.zeros(self.num_envs, self.max_delay_steps + 1, 12, device=self.device)
         self.action_history_idx = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.env_delay_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.env_delay_ratio = torch.zeros(self.num_envs, 1, device=self.device)
 
         # ── Software LPF for observation feedback (matches pug_rl_node.py) ─────
         self.obs_joint_pos = torch.zeros(self.num_envs, 12, device=self.device)
         self.obs_joint_vel = torch.zeros(self.num_envs, 12, device=self.device)
-        self.actuator_tau = 0.04
+        self.actuator_tau = torch.full((self.num_envs, 1), 0.04, device=self.device)
         self.lpf_alpha = (self.cfg.sim.dt * self.cfg.decimation) / (self.actuator_tau + (self.cfg.sim.dt * self.cfg.decimation))
+        self.gravity_bias = torch.zeros(self.num_envs, 3, device=self.device)
 
         # ── Calf backlash (four-bar linkage hysteresis) ───────────────────────
         # Physical deadband: 3°–5° (0.052–0.087 rad) per hw_characterisation_angles.json Test 13.
@@ -225,10 +227,23 @@ class RospugEnv(DirectRLEnv):
         beta_min = float(getattr(self.cfg, "gpo_beta_min", 0.25))
         beta_max = float(getattr(self.cfg, "gpo_beta_max", 1.0))
 
-        # In play.py, step_counter starts at 0, so beta_t would be stuck at beta_min.
-        # We bypass the restriction during evaluation (num_envs is small).
+        # In play.py, step_counter starts at 0.
+        # If resume_start_iter > 0 is configured, match the checkpoint's actual training beta_t.
+        # Otherwise, assume full open authority (beta_t = 1.0) for fully trained policies.
         # When t >= T_gpo (iter 2500+), the GPO gate is fully open (beta_t = 1.0).
-        if self.num_envs < 100 or t >= T_gpo:
+        if self.num_envs < 100:
+            if self.cfg.resume_start_iter > 0:
+                t_eval = float(self.cfg.resume_start_iter)
+                if t_eval >= T_gpo:
+                    beta_t, f_t = 1.0, 1.0
+                else:
+                    f_t = math.exp(-math.exp(-k * (t_eval / T_gpo - t0)))
+                    beta_t = beta_min + (beta_max - beta_min) * f_t
+                    beta_t = min(beta_max, max(beta_min, beta_t))
+            else:
+                beta_t = 1.0
+                f_t = 1.0
+        elif t >= T_gpo:
             beta_t = 1.0
             f_t = 1.0
         else:
@@ -375,10 +390,13 @@ class RospugEnv(DirectRLEnv):
         env_indices = torch.arange(self.num_envs, device=self.device)
         self.action_history[env_indices, self.action_history_idx] = target_pos
 
-        # Read from history buffer with delay (modulo = allocated capacity = max_delay_steps + 1)
+        # Read from history buffer with continuous sub-step delay interpolation
         buf_cap = self.max_delay_steps + 1
-        read_idx = (self.action_history_idx - self.env_delay_steps) % buf_cap
-        delayed_target_pos = self.action_history[env_indices, read_idx]
+        curr_idx = self.action_history_idx
+        prev_idx = (self.action_history_idx - 1) % buf_cap
+        curr_target = self.action_history[env_indices, curr_idx]
+        prev_target = self.action_history[env_indices, prev_idx]
+        delayed_target_pos = (1.0 - self.env_delay_ratio) * curr_target + self.env_delay_ratio * prev_target
 
         # ── Update software LPF observation state ──
         rel_ctrl = delayed_target_pos - to_tensor(self.robot.data.default_joint_pos)
@@ -524,7 +542,7 @@ class RospugEnv(DirectRLEnv):
             ) + 0.01 * torch.randn_like(to_tensor(self.robot.data.root_ang_vel_b))
             gravity = to_tensor(
                 self.robot.data.projected_gravity_b
-            ) + 0.05 * torch.randn_like(to_tensor(self.robot.data.projected_gravity_b))
+            ) + self.gravity_bias + 0.03 * torch.randn_like(to_tensor(self.robot.data.projected_gravity_b))
             # Use software LPF predictions instead of true simulated physics state
             joint_pos = self.obs_joint_pos + 0.05 * torch.randn(self.num_envs, 12, device=self.device)
             joint_vel = self.obs_joint_vel + 0.10 * torch.randn(self.num_envs, 12, device=self.device)
@@ -941,11 +959,20 @@ class RospugEnv(DirectRLEnv):
             env_ids = self.robot._ALL_INDICES
         super()._reset_idx(env_ids)
 
-        joint_pos = self.robot.data.default_joint_pos[env_ids]
-        joint_vel = self.robot.data.default_joint_vel[env_ids]
+        if self.num_envs >= 100:
+            joint_pos = self.robot.data.default_joint_pos[env_ids] + torch.empty(
+                (len(env_ids), 12), device=self.device
+            ).uniform_(-0.06, 0.06)
+            joint_vel = torch.empty((len(env_ids), 12), device=self.device).uniform_(-0.3, 0.3)
 
-        default_root_state = self.robot.data.default_root_state[env_ids]
-        default_root_state[:, :3] += self.scene.env_origins[env_ids]
+            default_root_state = self.robot.data.default_root_state[env_ids].clone()
+            default_root_state[:, :3] += self.scene.env_origins[env_ids]
+            default_root_state[:, 7:10] += torch.empty((len(env_ids), 3), device=self.device).uniform_(-0.05, 0.05)
+        else:
+            joint_pos = self.robot.data.default_joint_pos[env_ids]
+            joint_vel = self.robot.data.default_joint_vel[env_ids]
+            default_root_state = self.robot.data.default_root_state[env_ids].clone()
+            default_root_state[:, :3] += self.scene.env_origins[env_ids]
 
         self.robot.write_root_pose_to_sim(default_root_state[:, :7], env_ids)
         self.robot.write_root_velocity_to_sim(default_root_state[:, 7:], env_ids)
@@ -959,10 +986,8 @@ class RospugEnv(DirectRLEnv):
         self.swing_steps[env_ids] = 0.0
         self.cpg_swing_mask[env_ids] = False
 
-        # Sample delay steps for the reset environments (in CONTROL-step units)
-        min_steps = int(math.floor(self.cfg.ctrl_delay_range_ms[0] / self.ctrl_dt_ms))
-        max_steps = int(math.ceil(self.cfg.ctrl_delay_range_ms[1] / self.ctrl_dt_ms))
-        self.env_delay_steps[env_ids] = torch.randint(min_steps, max_steps + 1, (len(env_ids),), device=self.device)
+        # Sample continuous delay ratio (representing 16.5 ms to 40.0 ms of RTT delay on hardware)
+        self.env_delay_ratio[env_ids] = torch.empty((len(env_ids), 1), device=self.device).uniform_(0.33, 0.80)
 
         # Reset action history buffer with default pose
         default_joint_targets = torch.zeros(len(env_ids), 12, device=self.device)
@@ -977,9 +1002,20 @@ class RospugEnv(DirectRLEnv):
         self.calf_last_pos[env_ids] = 0.0
         self.calf_last_dir[env_ids] = 0.0
 
-        # Reset software LPF state
+        # Reset software LPF state and randomize actuator tau & gravity bias
         self.obs_joint_pos[env_ids] = 0.0
         self.obs_joint_vel[env_ids] = 0.0
+        if self.num_envs >= 100:
+            self.actuator_tau[env_ids] = torch.empty((len(env_ids), 1), device=self.device).uniform_(0.03, 0.065)
+            self.gravity_bias[env_ids] = torch.empty((len(env_ids), 3), device=self.device).uniform_(-0.03, 0.03)
+            # Persistent Y bias from hw characterisation (+0.07 rad ≈ 0.73 m/s² / 9.81)
+            self.gravity_bias[env_ids, 1] += torch.empty((len(env_ids),), device=self.device).uniform_(-0.02, 0.04)
+        else:
+            self.actuator_tau[env_ids] = 0.04
+            self.gravity_bias[env_ids] = 0.0
+        self.lpf_alpha[env_ids] = (self.cfg.sim.dt * self.cfg.decimation) / (
+            self.actuator_tau[env_ids] + (self.cfg.sim.dt * self.cfg.decimation)
+        )
 
         # Record base height at episode start (for Bug-1 verification).
         # All envs in env_ids have just been written with default_root_state,
@@ -1161,8 +1197,9 @@ def compute_rewards(
         foot_height / max(foot_clearance_target, 1e-6), 0.0, 1.5
     )
     swing_weight = cpg_swing_mask.to(dtype=foot_height.dtype)
+    forward_vel_gate = torch.clamp(root_lin_vel_b[:, 0] / (velocity_command[:, 0] + 1e-5), 0.0, 1.0).unsqueeze(1)
     rew_foot_height = rew_scale_foot_height * torch.sum(
-        swing_weight * swing_gate * clearance_fraction, dim=1
+        swing_weight * clearance_fraction, dim=1  # Removed forward_vel_gate: was blocking reward when actual speed < command speed
     )
 
     # Penalize horizontal foot-tip speed only while the foot is likely planted on the ground.
@@ -1178,8 +1215,14 @@ def compute_rewards(
         torch.square(calf_target_delta), dim=1
     )
 
-    # Disable old clearance term to prevent mixing unnormalized signals
-    rew_foot_clearance = torch.zeros_like(rew_foot_height)
+    # Foot clearance reward: bonus for any airborne foot exceeding the clearance target.
+    # Uses CPG swing mask to only reward actual swing feet, not spurious air time.
+    # This provides a sparse "did we clear the ground" signal complementing the
+    # continuous foot_height ramp above.
+    above_target = (foot_height > foot_clearance_target).float()  # (N,4)
+    rew_foot_clearance = rew_scale_foot_clearance * torch.sum(
+        swing_weight * above_target, dim=1
+    )
 
     # ── Knee Collision Penalty ────────────────────────────────────────────────
     # Massive penalty if the knee drops below target (e.g. 5cm), preventing "resting on knees"
@@ -1212,8 +1255,23 @@ def compute_rewards(
     hip_diag_diff   = torch.abs(actions[:, 4] - actions[:, 7]) + torch.abs(actions[:, 5] - actions[:, 6])
     calf_diag_diff  = torch.abs(actions[:, 8] - actions[:, 11]) + torch.abs(actions[:, 9] - actions[:, 10])
     offset_diag_diff = torch.abs(actions[:, 12] - actions[:, 15]) + torch.abs(actions[:, 13] - actions[:, 14])
-    
-    rew_action_diag_asym = rew_scale_action_diag_asym * (thigh_diag_diff + hip_diag_diff + calf_diag_diff + offset_diag_diff)
+
+    # Inter-pair diagonal balance: Pair 1 (LF+RB) vs Pair 2 (LB+RF)
+    # Enforces that both diagonal trot pairs execute matching stride amplitudes and offsets.
+    # Prevents the "limping trot" where one pair lifts/strides (e.g. 6cm) while the other drags (<1cm).
+    thigh_pair_diff = torch.abs((actions[:, 0] + actions[:, 3]) - (actions[:, 1] + actions[:, 2]))
+    offset_pair_diff = torch.abs((actions[:, 12] + actions[:, 15]) - (actions[:, 13] + actions[:, 14]))
+    # BUGFIX: calf_pair_diff was missing. Policy exploited this by using calf_amp≈-1.4 for Pair1 (LF+RB)
+    # and calf_amp≈-0.4 for Pair2 (LB+RF). Each pair was internally symmetric so calf_diag_diff≈0,
+    # but Pair2 never lifted above 1.1cm. At iter 1200 this gave measured clearance: LF=6.17cm, LB=1.43cm, RF=1.11cm, RB=6.16cm.
+    calf_pair_diff = torch.abs((actions[:, 8] + actions[:, 11]) - (actions[:, 9] + actions[:, 10]))
+    # hip_pair_diff prevents one diagonal pair from using aggressive lateral correction while the other stays neutral
+    hip_pair_diff = torch.abs((actions[:, 4] + actions[:, 7]) - (actions[:, 5] + actions[:, 6]))
+
+    rew_action_diag_asym = rew_scale_action_diag_asym * (
+        thigh_diag_diff + hip_diag_diff + calf_diag_diff + offset_diag_diff
+        + thigh_pair_diff + offset_pair_diff + calf_pair_diff + hip_pair_diff
+    )
 
     # ── Per-leg individual hip L2 (v57 circles fix) ─────────────────────────
     # Complements rew_hip_asym: fires on each hip dim independently so a single

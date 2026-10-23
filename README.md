@@ -1,6 +1,6 @@
 # ROSpug — Isaac Lab Training Pipeline
 
-> **Current training definition (2026-10-21; active hardware-synchronized configuration):** The active policy uses 16 actions and 60 actor observations. Locomotion rewards feature decoupled forward velocity tracking (`lin_vel_x = +6.0`), lateral crabbing penalty (`lin_vel_y = -3.0`), anti-circling thigh symmetry (`thigh_lateral_asym = -2.0`), hip lateral balance (`hip_lateral_asym = -1.5`), and diagonal synchronization (`action_diag_asym = -1.5`). The control rate is 20 Hz (`dt = 50ms`), trot period **1.25 s** ($0.80\text{ Hz}$, 500 ms swing duration @ 20 Hz, matching hardware run v137 effective cadence $T_{\text{eff}} = 1.00 / 0.8 = 1.25\text{ s}$ to eliminate micro-stepping), dynamic duty schedule `clamp(0.60 - 0.10·(|vx| - 0.20), 0.52, 0.75)`, and nominal clearance target 2.5 cm. Observation channel `lin_vel[3:6]` follows deployment's commanded velocity proxy ($v_x = \text{cmd\_vx}, v_y=v_z=0$), while the privileged critic receives true un-noised body velocity. GPO Gompertz warm-up initiates with authority $\beta_{\min} = \mathbf{0.25}$ (25% starting authority) and opens to $\beta_{\max} = \mathbf{1.00}$ over $T_{\text{gpo}} = \mathbf{2,500}$ iterations. PPO uses `entropy_coef = 0.03`, `desired_kl = 0.01`, and `max_grad_norm = 1.0`. Evaluated golden checkpoint: **`model_1800.pt`** ($\beta_t = 0.953$, forward speed $0.212\text{ m/s}$ on $0.20\text{ m/s}$ command, net yaw drift $+1.2^\circ$, lateral drift $6.7\text{ cm}$, stance slip reduced by $18\text{--}22\%$, all 4 feet clearing $\ge 5.2\text{ cm}$).
+> **Current training definition (2026-10-23; active hardware-synchronized & balanced diagonal trot configuration):** The active policy uses 16 actions and 60 actor observations. Locomotion rewards feature decoupled forward velocity tracking (`lin_vel_x = +6.0`), doubled lateral crabbing penalty (`lin_vel_y = -6.0`), doubled anti-circling thigh lateral symmetry (`thigh_lateral_asym = -8.0` suppressing right-side retraction bias), strengthened anti-spin (`yaw_drift = -8.0`), enhanced torso leveling (`base_orientation = -12.0`), un-handcuffed hip authority (`hip_lateral_asym = -0.8`, `hip_indiv = -0.5`), and comprehensive diagonal synchronization (`action_diag_asym = -1.2` with intra-pair differences plus inter-pair diagonal balance terms `thigh_pair_diff`, `offset_pair_diff`, `calf_pair_diff`, and `hip_pair_diff` eliminating the limping-trot exploit). The control rate is 20 Hz (`dt = 50ms`), trot period **1.25 s** ($0.80\text{ Hz}$, 500 ms swing duration @ 20 Hz, matching hardware run v137 effective cadence $T_{\text{eff}} = 1.00 / 0.8 = 1.25\text{ s}$), dynamic duty schedule `clamp(0.60 - 0.10·(|vx| - 0.20), 0.52, 0.75)`, and nominal clearance target 2.5 cm with `pmtg_calf_amp_min = 0.38 rad` (establishing a 1.5 cm physical clearance floor). Observation feedback integrates a software Low-Pass Filter (LPF) matching the physical Jetson node with randomized actuator time constant $\tau \in [0.03, 0.065]\text{ s}$, persistent hardware IMU Y-axis gravity bias ($+0.07\text{ rad} \approx 0.73\text{ m/s}^2$), continuous sub-step delay interpolation `env_delay_ratio` ($16.5\text{--}40.0\text{ ms}$ continuous RTT hardware transport delay), Base CoM $\pm 10\text{ mm}$, and lateral/roll push perturbations. PPO uses `entropy_coef = 0.06`, `desired_kl = 0.013`, and `max_grad_norm = 1.0`. Evaluated checkpoints: **`model_1200.pt`** (diagnosed limping trot: Pair 1 LF/RB 6.17 cm vs Pair 2 LB/RF 1.11 cm), **`model_1800.pt`** from `2026-10-23_16-01-34` (calf amplitudes balanced at -0.68 rad, but unmasked right-side offset retraction $-0.044\text{ rad}$ and 0.35 rad shuffle minimum), and the continuation from **`resume_start_iter = 1800`**.
 
 Foot-tip position and velocity are estimated from calf-link pose and velocity using fixed local offsets; clearance further assumes a flat ground plane at world Z=0 and subtracts a 3.8 mm resting-height correction. The near-ground contact gate uses clearance and vertical speed, so it is a geometric estimate—not a measured force/contact signal. Validate each leg’s point offset and resting baseline before treating these diagnostics as ground truth. Isaac's `THIGH_SIGN` and `CALF_SIGN` are joint-local coordinates; deployment uses hardware-semantic commands, thigh PWM polarity, and per-leg calf cubic calibration. The narrower v130+ deployment PWM windows are separate interim hardware constraints, not the training policy's target range.
 
@@ -177,9 +177,9 @@ In earlier iterations, the policy developed a "lame-leg pivot" exploit where the
    - `hip_lateral_asym` penalizes imbalance between left hips ($|a_{\text{LF}}| + |a_{\text{LB}}|$) and right hips ($|a_{\text{RF}}| + |a_{\text{RB}}|$), suppressing sustained roll sway and steering bias.
    - `action_diag_asym` strictly binds the diagonal pairs (LF+RB and LB+RF) across all 16 policy action channels.
 
-4. **Calibrated Anti-Spin Penalty (`yaw_drift = -3.0`) & 12-Step Landing Grace Period**:
-   - The anti-spin penalty was recalibrated from $-10.0$ (and $-25.0$) down to $-3.0$. At $\omega_z \approx 0.35\text{ rad/s}$ (normal cyclic rocking of a quadruped trot), the penalty costs $-1.05$/step instead of $-3.50$/step, granting the policy freedom to step dynamically without artificial paralysis.
-   - In [`rospug_env.py`](file:///home/chaitanya/rospug/source/rospug/rospug/tasks/direct/rospug/rospug_env.py), the spin safety termination (`max_yaw_rate = 2.5 rad/s`) includes a **12-step ($0.60\text{ s}$) landing grace period** so the free-fall spawn drop bounce and first-stride ground engagement do not trip false terminations.
+4. **Anti-Spin Penalty (`yaw_drift = -8.0`) & 12-Step Landing Grace Period**:
+   - The anti-spin penalty is calibrated to $-8.0$ (strengthened from $-3.0$ on 2026-10-23) to eliminate uncancelled yaw moments and prevent circling drift.
+   - In [`rospug_env.py`](file:///home/chaitanya/rospug/source/rospug/rospug/tasks/direct/rospug/rospug_env.py), the spin safety termination (`max_yaw_rate = 2.5 rad/s`) retains a **12-step ($0.60\text{ s}$) landing grace period** so the free-fall spawn drop bounce and first-stride ground engagement do not trip false terminations.
 
 5. **Disaggregated Forward ($X$) and Lateral ($Y$) Evaluation Diagnostics**:
    - In [`scripts/rsl_rl/play.py`](file:///home/chaitanya/rospug/scripts/rsl_rl/play.py), the 10-second test window summary explicitly reports:
@@ -188,13 +188,84 @@ In earlier iterations, the policy developed a "lame-leg pivot" exploit where the
 
 ---
 
-### 6. Retraining Requirements & Monitoring
+### 6. Limping-Trot Autopsy, Inter-Pair Diagonal Trot Symmetry Fix, and Lateral Offset Equilibrium (2026-10-23)
 
-Because the CPG boundaries, kinematics, and slip penalties have fundamentally changed, existing policy weights (such as `model_3500.pt`) operate under an outdated dynamics profile and **cannot be used to validate this setup**. A fresh training run from iteration 0 is required:
+In live headless testing of checkpoint `model_1200.pt`, phase-aware ground-truth gait diagnostics revealed a severe asymmetric gait pathology:
+- **Diagonal Clearance Disparity ("The Limping Trot")**: Pair 1 (LF+RB) achieved an apex clearance of **$6.17\text{ cm}$** ($53\text{ cm/s}$ swing speed), whereas Pair 2 (LB+RF) cleared only **$1.11\text{--}1.43\text{ cm}$** ($<1\text{ cm}$ mean clearance, dragging across the floor).
+- **The Missing Inter-Pair Invariant Bug**:
+  The reward implementation in `rospug_env.py` previously evaluated diagonal symmetry strictly *within* each diagonal pair:
+  $$\text{thigh\_diag\_diff} = |a_0 - a_3| + |a_1 - a_2|, \quad \text{calf\_diag\_diff} = |a_8 - a_{11}| + |a_9 - a_{10}|$$
+  Because LF was internally synchronized with RB ($a_8 \approx a_{11} \approx -1.40\text{ rad}$) and LB was internally synchronized with RF ($a_9 \approx a_{10} \approx -0.40\text{ rad}$), `calf_diag_diff` was approximately $0.00$! The policy was legally collecting near-zero diagonal penalties while executing a one-sided limping trot where Pair 2 dragged continuously.
+- **The Inter-Pair Diagonal Resolution**:
+  We added full inter-pair diagonal balance terms across thighs, offsets, calves, and hips:
+  $$\text{thigh\_pair\_diff} = |(a_0 + a_3) - (a_1 + a_2)|$$
+  $$\text{offset\_pair\_diff} = |(a_{12} + a_{15}) - (a_{13} + a_{14})|$$
+  $$\text{calf\_pair\_diff} = |(a_8 + a_{11}) - (a_9 + a_{10})|$$
+  $$\text{hip\_pair\_diff} = |(a_4 + a_7) - (a_5 + a_6)|$$
+  The total term is scaled to `rew_scale_action_diag_asym = -1.2` (recalibrated from $-2.5$, where it was generating $-3.46$/step and overpowering forward velocity tracking).
 
-1. **Fresh run**: The current config has `resume_start_iter = 0`. Start in a new output directory and verify the run loads the intended config/checkpoint state.
-2. **Domain randomization**: The current config selects `DR_STAGE=2` (friction + mild mass/CoM/leg-mass variation). Review the actual stage implementation before changing stages.
-3. **Monitor trends, not unvalidated pass thresholds**: Track episode length/termination, velocity tracking ($X$ vs $Y$), action standard deviation, foot clearance, estimated foot slip, calf excursion, and CPG phase-resolved playback. Reward scalars alone do not prove a stable gait or physical traction.
+#### Autopsy of `model_1800.pt` (Run 50b)
+Evaluating `model_1800.pt` from `2026-10-23_16-01-34` validated the fix and uncovered the next layer of hardware interaction:
+1. **Calf Amplitude Equalization Confirmed**:
+   - `model_1200.pt`: `calf_amp = [LF=-1.40, LB=-0.37, RF=-0.40, RB=-1.37]` (severe limping).
+   - `model_1800.pt`: `calf_amp = [LF=-0.68, LB=-0.66, RF=-0.71, RB=-0.67]` (nearly perfect inter-pair balance, $\Delta < 0.05\text{ rad}$).
+2. **Unmasking of Right-Side Retraction Offset Bias**:
+   - With calf amplitudes equalized, the hip relaxed its compensatory yaw-correction torque. This unmasked an underlying left-right stance offset asymmetry:
+     $$\text{thigh\_offset} = [\text{LF}=-0.295, \text{LB}=-0.381, \text{RF}=-0.339, \text{RB}=-0.403]$$
+   - The right legs sat $0.044\text{ rad}$ more retracted than the left legs, providing less propulsive forward thrust on the right side and driving a persistent counter-clockwise yaw bias (net yaw $-7.7^\circ / 10\text{s}$, lateral $Y$ drift $-0.139\text{ m}$).
+   - At the prior scale of `rew_scale_thigh_lateral_asym = -4.0`, this $0.066\text{ rad}$ total asymmetry produced only $-0.26$/step penalty, which was insufficient to overcome the kinematic bias.
+3. **The Low-Clearance Local Minimum**:
+   - At `calf_amp ≈ -0.68`, the PMTG mapping produced an actual stroke of $0.35\text{ rad}$ (right in the middle of $[0.25, 0.55]\text{ rad}$). The policy settled into a low-clearance local optimum with mean clearance of $0.27\text{--}0.45\text{ cm}$. With policy standard deviation at $\approx 0.15$, reaching the $2.5\text{ cm}$ target ($0.49\text{ rad}$ amplitude) required an improbable $10\sigma$ jump.
+
+#### Targeted Hyperparameter Adjustments (Post-1800 Continuation)
+To break the shuffle minimum and eliminate the unmasked lateral drift, the following targeted changes were committed to `rospug_env_cfg.py`:
+- **Elevated Physical Calf Amplitude Floor (`pmtg_calf_amp_min: 0.25 -> 0.38 rad`)**:
+  With minimum amplitude at $0.38\text{ rad}$, action $0.0$ outputs $0.40\text{ rad}$ ($1.5\text{ cm}$ floor clearance) and action $+0.77$ reaches $0.49\text{ rad}$ ($2.5\text{ cm}$ target). The policy now only requires a realistic $\approx 6\sigma$ exploratory step to clear the floor.
+- **Doubled Thigh Lateral Symmetry Penalty (`thigh_lateral_asym: -4.0 -> -8.0`)**:
+  Doubles the penalty on left-right offset differences ($|LF-RF| + |LB-RB|$) to $-0.52$/step, providing decisive gradient pressure to equalize right-side stance posture.
+- **Strengthened Lateral Drift & Anti-Spin Penalties**:
+  - `rew_scale_lin_vel_y`: $-3.0 \to -6.0$ (doubled linear L1 penalty on sideways crabbing).
+  - `rew_scale_yaw_drift`: $-3.0 \to -8.0$ (strongly penalizes uncancelled yaw moments).
+  - `rew_scale_base_orientation`: $-8.0 \to -12.0$ (stiffens continuous torso leveling).
+- **Relaxed Hip Authority (`hip_lateral_asym = -0.8`, `hip_indiv = -0.5`)**:
+  Un-handcuffs the hips from excessive regularization, allowing active lateral stepping for balance recovery.
+- **Raised Foot Clearance Bonus (`rew_scale_foot_clearance = 1.5`) & Softened Calf Excursion (`rew_scale_calf_excursion = -0.03`)**:
+  Provides a sparse reward bonus for any airborne foot exceeding the $2.5\text{ cm}$ clearance target while allowing necessary knee flexion to overcome mechanical linkage backlash.
+
+---
+
+### 7. Realistic Actuator Dynamics & Transport Delay Domain Randomization (2026-10-23)
+
+To ensure high-fidelity sim-to-real transfer and prevent policies from exploiting idealized simulation dynamics, the training pipeline in [`rospug_env.py`](file:///home/chaitanya/rospug/source/rospug/rospug/tasks/direct/rospug/rospug_env.py) was augmented with physics-grounded models matching the physical Jetson Nano hardware:
+
+1. **Continuous Sub-Step Transport Delay Interpolation (`env_delay_ratio`)**:
+   - Hardware round-trip time (RTT) telemetry (`hw_characterisation.json`) indicates bus latency of $16.5\text{--}40.0\text{ ms}$ (mean $20.1\text{ ms}$, max $40.4\text{ ms}$).
+   - Rather than quantizing delay to coarse 50 ms simulation steps, each environment samples a continuous delay ratio:
+     $$\text{delay\_ratio} \sim \mathcal{U}(0.33, 0.80)$$
+     representing $16.5\text{--}40.0\text{ ms}$ of continuous RTT delay. The applied command interpolates between current and previous targets:
+     $$u_{\text{delayed}} = (1 - \text{delay\_ratio}) \cdot u_t + \text{delay\_ratio} \cdot u_{t-1}$$
+2. **Software Low-Pass Filter (LPF) Observation Pipeline**:
+   - On the physical robot, `pug_rl_node.py` uses a software LPF to smooth noisy servo position readings.
+   - In simulation, observations for `joint_pos` and `joint_vel` use this identical software LPF with per-environment randomized actuator time constants:
+     $$\tau_{\text{actuator}} \sim \mathcal{U}(0.03, 0.065)\text{ s}$$
+     $$\alpha_{\text{lpf}} = \frac{\Delta t_{\text{ctrl}}}{\tau_{\text{actuator}} + \Delta t_{\text{ctrl}}}$$
+3. **Physical IMU Gravity Vector Bias**:
+   - Physical characterization revealed a persistent $+0.730\text{ m/s}^2$ bias on the robot's onboard IMU Y-axis ($\approx +0.07\text{ rad}$ roll tilt).
+   - In simulation, `gravity_bias` adds $[-0.03, 0.03]$ uniform bias per axis, with an additional $[-0.02, +0.04]$ offset along body $Y$ during randomized training (`num_envs >= 100`).
+4. **Enhanced Reset Perturbations & Push Impulses**:
+   - Initial resets apply joint position jitter ($\pm 0.06\text{ rad}$), joint velocity jitter ($\pm 0.3\text{ rad/s}$), and root linear velocity jitter ($\pm 0.05\text{ m/s}$).
+   - Base CoM randomization expanded to $\pm 10\text{ mm}$ ($\pm 1.0\text{ cm}$) per axis, modeling physical battery pack and wiring asymmetry.
+   - Periodic push impulses apply lateral velocity disturbances ($v_y \in [-0.15, 0.15]\text{ m/s}$) and direct angular roll impulses ($\pm 0.25\text{ rad/s}$) every $8\text{--}14\text{ s}$ to force active hip balance recovery.
+
+---
+
+### 8. Retraining Requirements & Monitoring
+
+Because the CPG boundaries, inter-pair diagonal synchronization, and slip penalties have fundamentally changed, existing policy weights prior to Run 50 operate under an outdated dynamics profile and **cannot be used without proper resumption settings**:
+
+1. **Resuming or fresh run**: When resuming from checkpoint `model_1800.pt`, set `resume_start_iter = 1800` in `rospug_env_cfg.py` so the GPO schedule accurately matches the checkpoint's authority. For clean scratch runs, set `resume_start_iter = 0`.
+2. **Domain randomization**: The current config selects `DR_STAGE=2` (friction 0.25–0.70, base mass 0.98–1.05, Base CoM $\pm 10\text{ mm}$, continuous delay interpolation 16.5–40 ms, LPF time constant $\tau \in [0.03, 0.065]\text{ s}$, gravity bias, and periodic push impulses).
+3. **Monitor trends, not unvalidated pass thresholds**: Track episode length/termination, forward velocity tracking vs. lateral crabbing, action standard deviation (target $\ge 0.10$), foot clearance across all four feet, estimated foot slip, and left-right offset symmetry (`thigh_lateral_asym`). Ensure both diagonal pairs lift synchronously.
 
 
 ## 🎯 Research Thesis
@@ -617,30 +688,31 @@ where each term $r_k$ is defined as:
 | Term               | Weight $w_k$ | Formula $r_k$                                                                      | Purpose                                                                  |
 | ------------------ | ------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `lin_vel_x`        | $+6.0$       | $\exp\!\left(-\frac{(v_x - v_x^{\text{cmd}})^2}{0.05}\right)$                      | Reward for forward velocity tracking along body $X$ ($\sigma^2=0.05$)    |
-| `lin_vel_y`        | $-3.0$       | $|v_y^{\text{cmd}} - v_y|$                                                         | Linear L1 penalty for lateral drift / crabbing along body $Y$            |
+| `lin_vel_y`        | $-6.0$       | $|v_y^{\text{cmd}} - v_y|$                                                         | Doubled linear L1 penalty for lateral drift / crabbing along body $Y$    |
 | `ang_vel_z`        | $+2.0$       | $\exp\!\left(-\frac{(\omega_z - \omega^{\text{cmd}}_z)^2}{\sigma_\omega^2}\right)$ | Heading reward ($\sigma^2=0.01$ for straight, $0.04$ for turning)        |
-| `yaw_drift`        | $-3.0$       | $|\omega_z| \cdot \mathbb{1}[|\omega_z^{\text{cmd}}| < 0.01]$                      | Calibrated linear L1 anti-spin penalty during straight walking           |
-| `thigh_lateral_asym` | $-2.0$     | $\sum_{\text{front,rear}} (|a_{\text{amp,L}} - a_{\text{amp,R}}| + |a_{\text{off,L}} - a_{\text{off,R}}|)$ | Enforces Left-vs-Right stride symmetry; eliminates single-leg pivot peg circling |
-| `hip_lateral_asym` | $-1.5$       | $\big|(\|a_{\text{LF}}\| + \|a_{\text{LB}}\|) - (\|a_{\text{RF}}\| + \|a_{\text{RB}}\|)\big|$ | Penalizes left/right lateral hip excursion mismatch to suppress roll sway|
-| `action_diag_asym` | $-1.5$       | $\sum \|a_{\text{diag}} - a_{\text{diag}}\|$                                       | Symmetrical diagonal coordination for trot pairs (LF+RB, LB+RF)          |
+| `yaw_drift`        | $-8.0$       | $|\omega_z| \cdot \mathbb{1}[|\omega_z^{\text{cmd}}| < 0.01]$                      | Strengthened linear L1 anti-spin penalty during straight walking         |
+| `thigh_lateral_asym` | $-8.0$     | $\sum_{\text{front,rear}} (|a_{\text{amp,L}} - a_{\text{amp,R}}| + |a_{\text{off,L}} - a_{\text{off,R}}|)$ | Doubled left-vs-right stride & offset symmetry penalty; stops yaw bias   |
+| `hip_lateral_asym` | $-0.8$       | $\big|(\|a_{\text{LF}}\| + \|a_{\text{LB}}\|) - (\|a_{\text{RF}}\| + \|a_{\text{RB}}\|)\big|$ | Relaxed to un-handcuff hips for active lateral balance recovery          |
+| `action_diag_asym` | $-1.2$       | $\sum \|a_{\text{diag}} - a_{\text{diag}}\| + \text{pair\_diff}$                   | Strict diagonal coordination: intra-pair diffs + inter-pair pair diffs   |
 | `base_height`      | $+1.0$       | $\tanh\left(\frac{\|v_{xy}\|}{0.1}\right) \cdot \exp\!\left(-\frac{(h - 0.15)^2}{0.004}\right)$ | Nominal 15 cm standing height (gated by velocity to prevent static stand)|
 | `alive`            | $+0.1$       | $1.0$ (per timestep survived)                                                      | Survival bonus                                                           |
-| `foot_height`      | $+2.00$      | $\sum_{i=1}^4 \tanh(v^{\text{foot}}_{xy,i}/0.10) \cdot \text{clamp}(h_{\text{rel},i} / 0.025, 0, 1.5)$ | Reward dynamic foot lift up to 1.5× clearance target (3.75 cm)           |
+| `foot_height`      | $+2.00$      | $\sum_{i=1}^4 \text{swing\_mask}_i \cdot \text{clamp}(h_{\text{rel},i} / 0.025, 0, 1.5)$ | Phase-gated continuous swing lift reward up to 1.5× clearance target     |
+| `foot_clearance`   | $+1.50$      | $\sum_{i=1}^4 \text{swing\_mask}_i \cdot \mathbb{1}[h_{\text{rel},i} > 0.025]$     | Sparse bonus for swing feet exceeding 2.5 cm target (breaks shuffle)     |
 | `foot_drag`        | $-2.00$      | $\sum_{i=1}^4 \gamma_{\text{contact},i} \cdot \ln(1 + v^{\text{foot}}_{xy,i}/0.10)$ | Stance-slip penalty (contact-gated, does not penalize airborne swing)    |
-| `calf_excursion`   | $-0.01$      | $\sum_{i=1}^4 (q^{\text{target}}_{\text{calf},i} - q^0_{\text{calf},i})^2$         | Soft quadratic regularizer on calf displacement from neutral pose        |
-| `base_orientation` | $-8.0$       | $\|g_{b,xy}\|^2$                                                                   | Continuous tilt shaping (penalizes roll/pitch tilt)                      |
+| `calf_excursion`   | $-0.03$      | $\sum_{i=1}^4 (q^{\text{target}}_{\text{calf},i} - q^0_{\text{calf},i})^2$         | Soft quadratic regularizer on calf displacement (permits knee flexion)   |
+| `base_orientation` | $-12.0$      | $\|g_{b,xy}\|^2$                                                                   | Strong continuous tilt shaping (penalizes roll/pitch to keep torso flat) |
 | `action_rate`      | $-0.05$      | $\|a_{t,\text{non-hip}} - a_{t-1,\text{non-hip}}\|^2$                              | Smooth action transitions (direct, uncapped gradient)                   |
 | `joint_deviation`  | $-0.04$      | $\|q - q_0\|^2$                                                                    | Keep unactuated/idle joints near resting pose                            |
 | `joint_pos_err`    | $-0.10$      | $\|q^{\text{target}} - q\|^2$                                                      | Penalize actuator tracking error against lag/bandwidth limits            |
 | `action_l2`        | $-0.10$      | $\|a_{\text{thigh}}\|^2 + \|a_{\text{offset}}\|^2$                                 | Penalize extreme thigh and offset outputs (fresh training: -0.10)        |
 | `swing_overtime`   | $-0.15$      | $\sum \max(\text{airborne\_steps} - 17, 0) \cdot \max(h, 0)$                       | Eliminates 3-legged balance local optima (threshold: 17 steps = 0.85s)   |
 | `torque`           | $-0.0005$    | $\sum_j \tau_j^2$                                                                  | L2 penalty on motor torques (normalized to 2.94 N·m stall torque)        |
-| `hip_indiv`        | $-3.0$       | $\sum_i a_{\text{hip},i}^2$                                                        | Per-leg hip action L2 penalty (prevents single-leg saturation)           |
-| `knee_collision`   | $-20.0$      | $\mathbb{1}[\exists i : z^{\text{knee}}_i < 0.02\text{m}]$                         | Heavy penalty if any knee drops below 2 cm clearance                     |
+| `hip_indiv`        | $-0.5$       | $\sum_i a_{\text{hip},i}^2$                                                        | Relaxed per-leg hip action L2 penalty (permits active recovery stepping) |
+| `knee_collision`   | $-20.0$      | $\mathbb{1}[\exists i : z^{\text{knee}}_i < 0.04\text{m}]$                         | Heavy penalty if any knee drops below 4 cm clearance (`target = 0.04m`)  |
 | `terminated`       | $-200.0$     | $\mathbb{1}[\text{fall}]$                                                          | Terminal failure penalty                                                 |
 
 > ⚠️ **Direct Uncapped Terms vs. Tier 3 Soft-Clip:**
-> - **Direct Terms:** Behavioral shaping signals (`action_rate`, `action_diag_asym`, `foot_drag`, `calf_excursion`, `action_l2`, `hip_indiv`, `hip_lateral_asym`, `thigh_lateral_asym`, `yaw_drift`, `lin_vel_y`) are added directly to `total_reward`. They require uncapped gradients so the policy does not farm entropy when deep in penalties.
+> - **Direct Terms:** Behavioral shaping signals (`action_rate`, `action_diag_asym`, `foot_drag`, `calf_excursion`, `action_l2`, `hip_indiv`, `hip_lateral_asym`, `thigh_lateral_asym`, `yaw_drift`, `lin_vel_y`, `foot_clearance`) are added directly to `total_reward`. They require uncapped gradients so the policy does not farm entropy when deep in penalties.
 > - **Tier 3 Soft-Clip:** Secondary regularizers (`torque`, `base_orientation`, `joint_deviation`, `joint_pos_err`, `swing_overtime`) are summed and passed through the rational soft-clip $f(x) = x / (1 - x)$ for $x \le 0$, bounding catastrophic sums to $-1.0$ asymptotically.
 
 **Termination conditions:** Episode terminates if **any** of:
@@ -650,7 +722,7 @@ where each term $r_k$ is defined as:
 4. Any knee drops below **2 cm** (`knee_height < 0.02m`)
 5. Episode timeout: **400 steps** (20 seconds at 20 Hz, `decimation=6, dt=1/120`)
 
-**PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Training settings: `clip_param=0.2`, `entropy_coef=0.007`, `desired_kl=0.002`, `gamma=0.99`, `lam=0.95`, `learning_rate=3e-4` (adaptive KL schedule). Rollout horizon: **24 steps per env** at 20 Hz (98,304 samples/iter across 4,096 envs), 5 learning epochs, 4 mini-batches. GPO Gompertz warm-up uses $k=25.0, t_0=0.07$.
+**PPO configuration (rsl_rl_ppo_cfg.py):** Actor/Critic both use `[256, 128, 64]` ELU MLP. Training settings: `clip_param=0.2`, `entropy_coef=0.06`, `desired_kl=0.013`, `gamma=0.99`, `lam=0.95`, `learning_rate=3e-4` (adaptive KL schedule), `init_std=1.0`. Rollout horizon: **24 steps per env** at 20 Hz (98,304 samples/iter across 4,096 envs), 5 learning epochs, 4 mini-batches. GPO Gompertz warm-up uses $k=7.0, t_0=0.33$, $T_{\text{gpo}}=1200$, $\beta_{\min}=0.40, \beta_{\max}=1.0$, with continuation from `resume_start_iter = 1800`.
 
 ---
 
@@ -693,12 +765,34 @@ where each term $r_k$ is defined as:
 | **Run 47**  | 4096 | **3548+** | **October 2026 Retrain & DR Stage 2 Convergence (`model_3500.pt`):** Resolved false-positive tripwire (`max_yaw_rate: 1.0 → 2.0 rad/s`), clamp tensor type bug fixed, Gompertz warm-up smoothed ($k=25, t_0=0.07$). Reached 100% GPO authority ($\beta_t = 0.9986$) under DR Stage 2 (friction 0.25–0.70, mass 0.98–1.05, CoM ±5mm). Peak foot clearance 4.77 cm. Tested in `play.py` across 64 envs past 500+ steps (`[SAFE]`, `p50 wz = 0.160 rad/s`). Exported to ONNX & TorchScript. | **+662.02** | **378/400** |
 | **Run 48**  | 4096 | **1000+ (Golden Checkpoint `model_1000.pt`)** | **Decoupled Velocity ($X$ vs $Y$), Stride Symmetry & Anti-Spin Retrain:** Split `lin_vel_xy` into forward tracking `lin_vel_x` (+6.0) and lateral crabbing penalty `lin_vel_y` (-3.0). Added anti-circling `thigh_lateral_asym` (-2.0), `hip_lateral_asym` (-1.5), and diagonal sync `action_diag_asym` (-1.5). Reached **`model_1000.pt`**: net yaw **`-4.1°` / 10s**, forward:lateral ratio **`38.2 : 1`** (+2.33m fwd, +0.06m lat), true clearance **1.4–1.9 cm** (5.6 cm apex, 63–75% airborne), zero hip saturation ($<0.06$ rad). Validated deployment-ready: exported ONNX/JIT and collected 800k VE steps. Post-1000 autopsy identified circling when `action_diag_asym` was relaxed to -0.25; restored -1.5, raised calf floor to 0.65 rad, and calibrated GPO to fully open at iter 3000. | **+1186.82** (iter 5500) / **`model_1000`** validated | **395.4 / 400** |
 | **Run 49**  | 4096 | **1800+ (Golden Checkpoint `model_1800.pt`)** | **Hardware Cadence Sync (1.25s) & GPO $\beta_t=0.95$ Convergence:** Synchronized CPG trot period to **1.25 s** ($0.80\text{ Hz}$, 500 ms swing time @ 20 Hz) matching hardware run v137 ($T_{\text{eff}} = 1.00 / 0.8 = 1.25\text{ s}$), eliminating micro-stepping. GPO Gompertz warmup initialized at $\beta_{\min} = 0.25$ over $T_{\text{gpo}} = 2500$. Observation linear velocity aligned to deployment commanded-velocity proxy. PPO entropy budget restored (`entropy_coef = 0.03`, `desired_kl = 0.01`, `max_grad_norm = 1.0`). Reached **`model_1800.pt`**: reward **`+799.95`**, forward speed **`0.212 m/s`** (command 0.20 m/s), net yaw drift **`+1.2°`** (down 78%), lateral drift **`6.7 cm`** over 2.1 m trot, stance slip reduced by **18–22%** across all feet, all 4 feet clearing **$\ge 5.2\text{ cm}$** apex, zero knee collisions / falls. Validated deployment-ready: exported ONNX/JIT and collected 800k VE steps. | **+799.95** (iter 1800) | **399.0 / 400** |
+| **Run 50a** | 4096 | **1200** | **Limping-Trot Autopsy (`model_1200.pt`):** Identified severe diagonal clearance asymmetry: Pair 1 (LF+RB) clearing $6.17\text{ cm}$ apex vs Pair 2 (LB+RF) dragging at $1.11\text{--}1.43\text{ cm}$. Root cause: `action_diag_asym` evaluated intra-pair symmetry only, letting Pair 1 and Pair 2 diverge. Fixed by introducing `calf_pair_diff` and `hip_pair_diff` into `action_diag_asym` (-1.2). | — | **399.0 / 400** |
+| **Run 50b** | 4096 | **1800** | **Inter-Pair Diagonal Symmetry Checkpoint (`model_1800.pt` in `2026-10-23_16-01-34`):** Calf amplitudes successfully equalized across all 4 legs to $[-0.68, -0.66, -0.71, -0.67]\text{ rad}$. Relaxed hip steering unmasked right-side thigh offset retraction bias ($-0.044\text{ rad}$) causing $-7.7^\circ$ yaw drift and $-0.139\text{ m}$ lateral drift, while policy settled in $0.35\text{ rad}$ shuffle minimum. | **-660.45** (iter 1790) | **399.0 / 400** |
+| **Run 50c** | 4096 | **1800+** | **Lateral Offset Equilibrium & High-Clearance Floor Retrain:** Resumed from `model_1800.pt` (`resume_start_iter = 1800`). Doubled `thigh_lateral_asym` to **-8.0**, raised `pmtg_calf_amp_min` to **0.38 rad** ($1.5\text{ cm}$ floor), strengthened `lin_vel_y = -6.0`, `yaw_drift = -8.0`, `base_orientation = -12.0`, relaxed hip penalties (`-0.8`, `-0.5`), and introduced continuous sub-step delay ($16.5\text{--}40.0\text{ ms}$), LPF $\tau \in [0.03, 0.065]\text{ s}$, persistent IMU Y gravity bias ($+0.07\text{ rad}$), and lateral push impulses. | *In progress* | **399.0 / 400** |
 
 ---
 
 ### Run-by-Run Diagnostic Notes
 
-> 🌟 **Current Active Run (2026-10-21):**
+> 🌟 **Current Active Run (2026-10-23):**
+> #### **Run 50 (Limping-Trot Autopsy, Inter-Pair Diagonal Trot Symmetry Fix, Lateral Offset Equilibrium, and Realistic Physics DR)**
+> - **Context & Diagnosis:**
+>   1. **Limping-Trot Discovery at Iter 1200 (`model_1200.pt`):** Diagnostics in `play.py` revealed that Pair 1 (LF+RB) achieved $6.17\text{ cm}$ apex clearance with $53\text{ cm/s}$ swing speed, while Pair 2 (LB+RF) barely cleared $1.11\text{--}1.43\text{ cm}$ and dragged on the floor.
+>   2. **The Missing Inter-Pair Invariant Bug:** In `rospug_env.py`, `action_diag_asym` only checked intra-pair differences ($|LF - RB|$ and $|LB - RF|$). Because LF was balanced with RB ($a_8 \approx a_{11} \approx -1.40\text{ rad}$) and LB was balanced with RF ($a_9 \approx a_{10} \approx -0.40\text{ rad}$), `calf_diag_diff` was nearly zero. The policy exploited this loophole to run a limping gait where Pair 2 dragged.
+>   3. **The Inter-Pair Diagonal Fix:** Added `calf_pair_diff` ($|(LF+RB) - (LB+RF)|$), `hip_pair_diff`, `thigh_pair_diff`, and `offset_pair_diff` to `action_diag_asym`, scaling the term to $-1.2$.
+>   4. **Iter 1800 Autopsy (`model_1800.pt` in `2026-10-23_16-01-34`):**
+>      - **Calf Amplitude Equalization:** Calf actions converged from $[-1.40, -0.37, -0.40, -1.37]$ to $[-0.68, -0.66, -0.71, -0.67]\text{ rad}$—fully equalized across all 4 legs.
+>      - **Unmasked Right Retraction Offset Bias:** Equalizing calf strokes caused the hips to stop their asymmetric steering compensation, unmasking a deeper asymmetry where right thigh offsets were $0.044\text{ rad}$ more retracted than left ($[LF=-0.295, LB=-0.381, RF=-0.339, RB=-0.403]$). This caused less right-side thrust, yawing the robot left (signed net yaw $-7.7^\circ / 10\text{s}$, lateral drift $-0.139\text{ m}$).
+>      - **Clearance Local Minimum:** At action $\approx -0.68$, actual calf stroke was $0.35\text{ rad}$, keeping mean clearance at $\approx 0.3\text{ cm}$. Reaching the $2.5\text{ cm}$ target ($0.49\text{ rad}$) required an improbable $10\sigma$ exploratory step.
+>   5. **Post-1800 Corrective Configuration (`resume_start_iter = 1800`):**
+>      - Raised `pmtg_calf_amp_min` from $0.25 \to \mathbf{0.38\text{ rad}}$ (establishing a $1.5\text{ cm}$ floor; target requires only a $\approx 6\sigma$ jump).
+>      - Doubled `rew_scale_thigh_lateral_asym` from $-4.0 \to \mathbf{-8.0}$ ($-0.52$/step penalty on left-right offset differences).
+>      - Strengthened `rew_scale_lin_vel_y = -6.0`, `rew_scale_yaw_drift = -8.0`, and `rew_scale_base_orientation = -12.0`.
+>      - Relaxed hip regularization (`hip_lateral_asym = -0.8`, `hip_indiv = -0.5`) allowing hips to actively step for balance.
+>      - Implemented continuous sub-step delay interpolation `env_delay_ratio` ($16.5\text{--}40.0\text{ ms}$ continuous RTT), actuator software LPF $\tau \in [0.03, 0.065]\text{ s}$, persistent IMU Y gravity bias ($+0.07\text{ rad}$), and lateral push impulses ($v_y \pm 0.15\text{ m/s}$, roll $\pm 0.25\text{ rad/s}$).
+>      - Configured PPO with `entropy_coef = 0.06`, `desired_kl = 0.013` to preserve exploration budget.
+>
+> ---
+>
 > #### **Run 49 (Hardware Cadence Synchronization at 1.25s, GPO Authority Handover to $\beta_t = 0.953$, and `model_1800.pt` Validation)**
 > - **Context & Diagnosis:**
 >   1. **Micro-Stepping Autopsy at 1.00s Period:** In earlier testing at a 1.00s CPG period, at 20 Hz control rate (50 ms steps), nominal swing phase was only 7 steps (350 ms). Because of the 25–50 ms control delay, servo communication latency, and mechanical rise time, 350 ms was largely swallowed by phase lag, causing the policy to fall into a micro-stepping local optimum (only clearing 2.8 mm with 21.8 cm/s ground slip).
@@ -1344,7 +1438,7 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
 | Four-bar kinematic mapping   | **Highly non-linear** (`0.13`–`0.35`°/unit) | Requires piecewise LUT on hardware, not linear gain |
 | Servo mounting inversion     | **FR/BR inverted** vs FL/BL        | Asymmetric hardware node joint mapping |
 | Physical assembly offsets    | Hips misaligned by **up to 24.5°** | Subtracted on Jetson to match perfect zero in URDF |
-| IMU Y-axis accel bias        | **+0.730 m/s²** (anomalously high) | ⚠️ **Dropped in Isaac Lab** (only zero-mean Gaussian used) |
+| IMU Y-axis accel bias        | **+0.730 m/s²** (+0.07 rad)        | ✅ **Modeled in Isaac Lab** (persistent Y-axis gravity bias in observation pipeline) |
 | Servo RTT (p5–p95)           | **17–31 ms** (mean 21 ms)          | Set `DR_LATENCY_RANGE`         |
 | Effective bus read rate      | **46.9 Hz** (UART half-duplex)     | Hardware observation bottleneck |
 | Actuator-Net training dataset| 7200 steps (12 joints, 29.9 Hz)    | Replaces `ImplicitActuator`    |

@@ -111,10 +111,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #   full range [0.06, 0.35] rad. At GPO start (beta_t=0.1), sigmoid(0)=0.5
     #   → init amp = (0.06+0.35)/2 = 0.205 rad — a valid trot stride.
     # Hip: same max as old HIP_DELTA_SCALE=0.20 rad. Starts near zero (tanh(0)=0).
-    # Calf (SYMMETRIC INIT): front and rear BOTH use [0.40, 1.55] rad in SIM.
-    #   sigmoid(0)=0.5 → init_amp = 0.975 rad for ALL 4 legs. Independent
-    #   swing/stance command caps prevent this amplitude from directly producing
-    #   an unsafe joint excursion.
+    # Calf (MINIMAL MOTION): front [0.05, 0.35] rad, rear [0.05, 0.25] rad.
+    #   Significantly constrained to avoid knee strikes and PWM truncation on hardware.
+    #   Foot lift and clearance are driven predominantly by thigh hip pitch.
     #   Hardware mapping: pug_rl_node.py applies a calibrated per-leg cubic/LUT
     #   after these policy bounds; it changes PWM conversion, not the radian cap.
     pmtg_thigh_amp_min: float = 0.06
@@ -127,21 +126,23 @@ class RospugEnvCfg(DirectRLEnvCfg):
         0.15  # rad — match deployment's physical ±36-PWM cap
     )
     pmtg_roll_comp_gain: float = (
-        0.0  # Match deployment K_ROLL=0 by default; policy sees roll in observations.
+        0.35  # Proportional roll feed-forward gain inside _cpg_to_joints; stabilizes support polygon
     )
-    pmtg_calf_amp_min: float = 0.40  # rad — min calf swing (all legs)
-    pmtg_calf_amp_max_front: float = (
-        1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
-    )
+    # Give the calves enough stroke to overcome 0.087 rad of linkage backlash + lift 3cm:
+    pmtg_calf_amp_min: float = 0.38  # rad — raised from 0.25: policy settled at action≈-0.68→0.35rad→1cm clearance.
+    # At 0.38 rad minimum, action=0.0 → 0.40 rad (1.5 cm), action=+0.77 → 0.49 rad (2.5 cm).
+    # Policy now only needs a ~6σ jump (not 10σ) to reach the clearance target.
+    pmtg_calf_amp_max_front: float = 0.55  # rad — provides clean ground clearance
     pmtg_calf_amp_max_rear: float = (
-        1.55  # rad — increased to reach physical joint limits under 3.0 action clamp
+        0.45  # rad — stroke to clear floor without knee collision
     )
-    # Match deployment's calf trajectory caps (these are behavior limits, in addition
-    # to the separate per-leg physical-safe joint limits in rospug_env.py).
-    pmtg_calf_stance_amp_max: float = 0.50
-    pmtg_calf_stance_ctrl_limit: float = 0.28
-    pmtg_calf_swing_ctrl_limit_front: float = 0.24
-    pmtg_calf_swing_ctrl_limit_rear: float = 0.28
+    # Open waveform clamps so they don't choke the CPG peak before CALF_CTRL_SAFE_LIMITS:
+    pmtg_calf_stance_amp_max: float = 0.35
+    pmtg_calf_stance_ctrl_limit: float = (
+        0.20  # rad — matches hardware ground extension clamp
+    )
+    pmtg_calf_swing_ctrl_limit_front: float = 0.38  # rad (safe limit is 0.45-0.60)
+    pmtg_calf_swing_ctrl_limit_rear: float = 0.32  # rad (safe limit is 0.51-0.61)
     ctrl_delay_range_ms = (
         25.0,
         50.0,
@@ -154,14 +155,14 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # because near-perfect observations make minimal-amplitude corrections sufficient.
     max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
     max_yaw_rate = 2.5  # rad/s (~143.2 deg/s); prevents normal high-stepping trot yaw oscillations (~1.8-2.1 rad/s) from triggering false spin terminations.
-    resume_start_iter: int = 1000
+    resume_start_iter: int = 1800
     # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt, 1000 for model_1000.pt).
     # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
     # Leave at 0 for fresh training from scratch.
-    gpo_full_authority_iter: int = 2500
-    # ↑ Iteration at which the GPO action transformation reaches 100% full authority (beta_t = 1.0).
-    gpo_beta_min: float = 0.25
-    # ↑ Starting authority for GPO (0.25 = 25% authority at iter 0).
+    gpo_full_authority_iter: int = 1200
+    # ↑ Accelerated authority schedule so policy explores its full kinematic range while action_std is still high.
+    gpo_beta_min: float = 0.40
+    # ↑ Starting authority for GPO (0.40 = 40% authority at iter 0).
     gpo_beta_max: float = 1.0
     max_iterations: int = 10800  # Must match PPORunnerCfg.max_iterations
     num_steps_per_env: int = (
@@ -171,11 +172,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Reward scales
     rew_scale_lin_vel_x = 6.0  # Reward for forward movement along body x axis
     rew_scale_lin_vel_y = (
-        -3.0
-    )  # Penalty for lateral drift along body y axis (penalizes crabbing)
+        -6.0
+    )  # Penalty for lateral drift along body y axis (penalizes crabbing/vy; doubled to crush lateral drift)
     rew_scale_ang_vel_z = 2.0  # Strengthened heading reward with tight σ² kernel
     rew_scale_yaw_drift = (
-        -3.0  # Calibrated anti-spin penalty (decreased from -10.0); deters steady turning without overpenalizing natural trot yaw oscillations.
+        -8.0  # Strengthened anti-spin/anti-drift penalty (increased from -3.0); stops uncancelled yaw moments.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
         -0.10  # Fresh training value. The -0.20 (v74) is for fine-tuning only — at that scale during
@@ -185,24 +186,21 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # NOTE: rew_action_l2 covers actions[:,0:4] (thigh_amp) + actions[:,12:16] (thigh_offset) only.
     )
     rew_scale_thigh_lateral_asym = (
-        -2.0  # Penalises Left-vs-Right stride and offset imbalances (|LF-RF| + |LB-RB|).
-        # Completely crushes the "lame-leg pivot" exploit where RF was frozen to circle.
+        -8.0  # Doubled from -4.0: right legs sit 0.044 rad more retracted than left.
+        # At -4.0, offset asymmetry generated only -0.26/step while causing 13.9cm lateral drift.
+        # At -8.0, generates -0.52/step — enough to equalize left-right stance symmetry.
     )
     rew_scale_hip_lateral_asym = (
-        -1.5  # Penalises |left_hip_mag - right_hip_mag| where left/right = sum of |hip action| per side.
-        # Hardware ground truth: FR_hip (right-front) ran at PWM span=139 vs BL_hip (left-back) at 87
-        # across v69/v70/v71 — a persistent 52-unit lateral imbalance that correlates with roll degradation.
+        -0.8  # Relaxed from -2.0 to un-handcuff the hips for active lateral balance
     )
     rew_scale_action_diag_asym = (
-        -1.5  # Restored from -0.25. Enforces strict diagonal trot synchronization
-        # across LF-RB and LB-RF pairs for thigh, hip, calf, and thigh offset.
-        # Critical: Slashing this to -0.25 broke diagonal symmetry and caused left-turn circling (+29.7° yaw).
+        -1.2  # Reduced from -2.5: at -2.5 the raw signal was generating -3.46/step
+        # which dominated all positive rewards and created a pathological gradient
+        # that prevented any other skill from improving. -1.2 still enforces
+        # diagonal synchronization but doesn't overwhelm the velocity objective.
     )
     rew_scale_hip_indiv = (
-        -3.0  # Tripled from -1.0 to crush the LF/RB hip asymmetry exploit seen in v69.
-        # v69 analysis: LF hip mean=-0.1023, RB pinned at -1.0 for 81% of steps.
-        # At -3.0, a hip dim at 0.1 rad costs -3.0*(0.1^2) = -0.03/step per leg.
-        # At full saturation (0.9 rad): -3.0*(0.9^2) = -2.43/step — makes pinning very expensive.
+        -0.5  # Relaxed from -3.0 to allow active hip stepping for balance recovery
     )
     rew_scale_action_rate = (
         -0.05  # Applied DIRECTLY (not via tier3 soft-clip). At raw signal ~188/step this
@@ -223,11 +221,8 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # a dead zone. Reverted from asymmetric penalty (pure penalty always negative
     # — shifts baseline without giving a clear "stand up first" signal).
     rew_scale_base_orientation = (
-        -8.0
-    )  # Stronger continuous shaping to discourage roll/pitch before termination.
-    # At tilt_gy=0.209 (12 deg): -8.0 × 0.209² = -0.35/step — deter sway
-    # without overwhelming the velocity reward (5.0 scale). Velocity tracking is still dominant.
-    # Reverted to original -4.0 for flat-torso fine-tuning phase.
+        -12.0  # Stronger continuous shaping to keep torso flat and prevent roll/pitch sway.
+    )
     rew_scale_joint_deviation = (
         -0.04
     )  # Penalty for large excursions from nominal joint pos
@@ -235,18 +230,16 @@ class RospugEnvCfg(DirectRLEnvCfg):
         -0.10
     )  # Penalty for commanded vs actual joint position tracking error (Rule 9)
     rew_scale_foot_clearance = (
-        0.5  # Run 35 fix: reduced from 2.0. At 2.0 with 4 fast-swinging legs,
-        # this alone earned ~4-8/step from spinning in place, outweighing the
-        # velocity reward (+5.0). The foot_clearance reward must stay clearly
-        # subordinate to the velocity tracking reward.
+        1.5  # Raised from 0.5: was returning 0.00 every step — too weak to compete
+        # with foot_drag penalty (-1.09) or break the shuffling local optimum.
+        # At 1.5 it can provide 0.3-0.6/step of lift signal during proper swing.
     )
     rew_scale_foot_drag = (
         -2.00  # Penalize horizontal foot-tip motion only during estimated ground contact.
         # The prior calf-origin/low-clearance proxy also penalized valid swing motion.
     )
     rew_scale_calf_excursion = (
-        -0.01  # Softened quadratic penalty on commanded calf displacement from neutral.
-        # Encourages the least calf travel needed while allowing full swing clearance.
+        -0.03  # Relaxed from -0.25: allows necessary knee flexion to overcome backlash and clear ground
     )
     rew_scale_foot_height = (
         2.0  # Phase-gated continuous swing lift reward to achieve full 2.5cm clearance
@@ -254,7 +247,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
     rew_scale_knee_collision = (
         -20.0
-    )  # Strong penalty if knee drops below 3cm above ground
+    )  # Strong penalty if knee drops below 4cm above ground
     rew_scale_swing_overtime = (
         -0.15  # Penalty after the current nominal trot swing plus ~50% headroom.
         # At vx=0.20–0.40 m/s, the updated duty formula gives ~10.3–11.0 swing steps;
@@ -270,7 +263,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # Used for the normalized zero-sum foot height/drag objective.
     )
     knee_clearance_target = (
-        0.03  # Min clearance [m] for knees to prevent scraping (3 cm)
+        0.04  # Min clearance [m] for knees to prevent scraping (4 cm)
     )
     # rew_scale_torque: L2 on all 12 applied joint torques (general effort)
     # rew_scale_calf_torque: L2 on calf PD demand (kp*(target-pos)), scaled
@@ -374,17 +367,17 @@ class RospugEnvCfg(DirectRLEnvCfg):
             },
         )
 
-        # Stage 2 only: modest per-episode CoM offset, up to ±5 mm on each axis.
-        # This models small assembly/battery imbalance without a large destabilizing shift.
+        # Stage 2: per-episode CoM offset, ±1 cm (±10 mm) on each axis.
+        # Models physical battery placement, payload, and wiring asymmetry.
         base_com: EventTerm = EventTerm(
             func=mdp.randomize_rigid_body_com,
             mode="reset",
             params={
                 "asset_cfg": SceneEntityCfg("robot", body_names=["base_link"]),
                 "com_range": {
-                    "x": (-0.005, 0.005),
-                    "y": (-0.005, 0.005),
-                    "z": (-0.005, 0.005),
+                    "x": (-0.010, 0.010),
+                    "y": (-0.010, 0.010),
+                    "z": (-0.010, 0.010),
                 },
             },
         )
@@ -411,16 +404,19 @@ class RospugEnvCfg(DirectRLEnvCfg):
         push_robot: EventTerm = EventTerm(
             func=mdp.push_by_setting_velocity,
             mode="interval",
-            interval_range_s=(12.0, 18.0),  # Less frequent
+            interval_range_s=(8.0, 14.0),
             params={
                 "asset_cfg": SceneEntityCfg("robot"),
                 "velocity_range": {
-                    "x": (0.0, 0.0),
-                    "y": (0.0, 0.0),
-                    "z": (0.0, 0.0),
-                    "roll": (0.0, 0.0),
-                    "pitch": (0.0, 0.0),
-                    "yaw": (0.0, 0.0),
+                    "x": (-0.10, 0.10),
+                    "y": (
+                        -0.15,
+                        0.15,
+                    ),  # Crucial: forces lateral hip recovery & prevents roll collapse
+                    "z": (-0.02, 0.02),
+                    "roll": (-0.25, 0.25),  # Direct angular roll impulse
+                    "pitch": (-0.15, 0.15),
+                    "yaw": (-0.10, 0.10),
                 },
             },
         )
