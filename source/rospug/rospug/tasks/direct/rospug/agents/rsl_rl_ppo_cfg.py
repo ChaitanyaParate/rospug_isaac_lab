@@ -51,7 +51,11 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         hidden_dims=[256, 128, 64],
         activation="elu",
         obs_normalization=True,
-        distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=1.0),
+        distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(
+            init_std=1.0,
+            # std_type="log" is incompatible with scalar checkpoints (different param name).
+            # Collapse prevention is via entropy_coef=0.055 + reduced diag_asym reward scale.
+        ),
     )
 
     # ── Critic (value) network ────────────────────────────────────────────────
@@ -74,13 +78,15 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         # authority over the first ~2,700 iterations.
         # Restored exploration budget: prevents premature action std collapse (was collapsing to 0.09)
         clip_param=0.2,
-        entropy_coef=0.03,
+        entropy_coef=0.06,  # 0.08 caused runaway std growth (1.78→2.87 in 26 iters, reward→-43K).
+        # Original iter-1200 collapse was due to diag_asym dominating rewards (now fixed at -1.2).
+        # 0.005 prevents std collapse without overwhelming the surrogate loss.
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
         learning_rate=3.0e-4,
         schedule="adaptive",  # Adaptive KL: reduces LR if policy updates too large
         gamma=0.99,  # Discount: horizon ~100 steps at 20 Hz = 5s
         lam=0.95,  # GAE lambda: standard for locomotion tasks
-        desired_kl=0.01,
+        desired_kl=0.013,  # Relaxed from 0.010: gives more room to re-explore after std collapse
         max_grad_norm=1.0,
     )
