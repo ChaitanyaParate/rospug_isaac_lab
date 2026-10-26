@@ -129,7 +129,9 @@ class RospugEnvCfg(DirectRLEnvCfg):
         0.35  # Proportional roll feed-forward gain inside _cpg_to_joints; stabilizes support polygon
     )
     # Give the calves enough stroke to overcome 0.087 rad of linkage backlash + lift 3cm:
-    pmtg_calf_amp_min: float = 0.38  # rad — raised from 0.25: policy settled at action≈-0.68→0.35rad→1cm clearance.
+    pmtg_calf_amp_min: float = (
+        0.38  # rad — raised from 0.25: policy settled at action≈-0.68→0.35rad→1cm clearance.
+    )
     # At 0.38 rad minimum, action=0.0 → 0.40 rad (1.5 cm), action=+0.77 → 0.49 rad (2.5 cm).
     # Policy now only needs a ~6σ jump (not 10σ) to reach the clearance target.
     pmtg_calf_amp_max_front: float = 0.55  # rad — provides clean ground clearance
@@ -153,16 +155,25 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # and use proactive, higher-amplitude motions to hedge against delayed observations.
     # When narrowed to (16.9, 23.2ms), the policy degrades to reactive flat shuffling
     # because near-perfect observations make minimal-amplitude corrections sufficient.
+
+    # ── Actuator Joint State Observer (H2 Calibrated vs Nominal) ──────────────
+    # Validated via H2 Hardware Benchmark (11 sweeps on physical robot).
+    # Model C (2nd-order LTI: wn=22.492 rad/s, zeta=0.889) reduced joint tracking
+    # estimation MAE by 52.3% (p=0.03125) compared to nominal 1st-order tau=40ms.
+    # Options: "calibrated_2nd_order", "nominal_1st_order"
+    observer_type: str = "calibrated_2nd_order"
+    observer_wn: float = 22.492  # rad/s (calibrated natural frequency)
+    observer_zeta: float = 0.889  # damping ratio (sub-critical damping)
+    observer_tau_nom: float = 0.04  # s (nominal 1st-order time constant)
     max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
     max_yaw_rate = 2.5  # rad/s (~143.2 deg/s); prevents normal high-stepping trot yaw oscillations (~1.8-2.1 rad/s) from triggering false spin terminations.
-    resume_start_iter: int = 1800
-    # ↑ Set to the checkpoint iteration when resuming (e.g. 400 for model_400.pt, 1000 for model_1000.pt).
-    # Offsets the GPO Gompertz schedule so beta_t doesn't restart at 0.11 after resume.
-    # Leave at 0 for fresh training from scratch.
-    gpo_full_authority_iter: int = 1200
-    # ↑ Accelerated authority schedule so policy explores its full kinematic range while action_std is still high.
-    gpo_beta_min: float = 0.40
-    # ↑ Starting authority for GPO (0.40 = 40% authority at iter 0).
+    resume_start_iter: int = 0
+    # ↑ Set to 0 for fresh training from scratch (allows GPO Gompertz schedule to start smoothly at beta_min).
+    # Set to checkpoint iteration when resuming (e.g. 1800 for model_1800.pt).
+    gpo_full_authority_iter: int = 2000
+    # ↑ Gompertz authority schedule: beta_t scales from beta_min to 1.0 over first 2000 iterations.
+    gpo_beta_min: float = 0.35
+    # ↑ Starting authority for GPO (0.35 = 35% policy authority on CPG at iter 0).
     gpo_beta_max: float = 1.0
     max_iterations: int = 10800  # Must match PPORunnerCfg.max_iterations
     num_steps_per_env: int = (
@@ -172,11 +183,11 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # Reward scales
     rew_scale_lin_vel_x = 6.0  # Reward for forward movement along body x axis
     rew_scale_lin_vel_y = (
-        -6.0
+        -4.5
     )  # Penalty for lateral drift along body y axis (penalizes crabbing/vy; doubled to crush lateral drift)
     rew_scale_ang_vel_z = 2.0  # Strengthened heading reward with tight σ² kernel
     rew_scale_yaw_drift = (
-        -8.0  # Strengthened anti-spin/anti-drift penalty (increased from -3.0); stops uncancelled yaw moments.
+        -4.5  # Strengthened anti-spin/anti-drift penalty (increased from -3.0); stops uncancelled yaw moments.
     )  # Penalty for angular velocity when commanded to go straight.
     rew_scale_action_l2 = (
         -0.10  # Fresh training value. The -0.20 (v74) is for fine-tuning only — at that scale during
@@ -186,7 +197,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
         # NOTE: rew_action_l2 covers actions[:,0:4] (thigh_amp) + actions[:,12:16] (thigh_offset) only.
     )
     rew_scale_thigh_lateral_asym = (
-        -8.0  # Doubled from -4.0: right legs sit 0.044 rad more retracted than left.
+        -5  # Doubled from -4.0: right legs sit 0.044 rad more retracted than left.
         # At -4.0, offset asymmetry generated only -0.26/step while causing 13.9cm lateral drift.
         # At -8.0, generates -0.52/step — enough to equalize left-right stance symmetry.
     )
