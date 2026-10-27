@@ -78,7 +78,7 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         # authority over the first ~2,700 iterations.
         # Restored exploration budget: prevents premature action std collapse (was collapsing to 0.09)
         clip_param=0.2,
-        entropy_coef=0.0275,  # Calibrated scratch training entropy: sustains healthy exploration std without surrogate divergence
+        entropy_coef=0.0225,  # Calibrated scratch training entropy: sustains healthy exploration std without surrogate divergence
         num_learning_epochs=5,
         num_mini_batches=4,  # 98304 / 4 = 24576 samples per mini-batch
         learning_rate=3.0e-4,

@@ -85,7 +85,7 @@ class RospugEnv(DirectRLEnv):
         # measured in control-step units (not physics substep units).
         # control_dt_ms = sim.dt * decimation * 1000 = (1/120) * 6 * 1000 = 50 ms at 20 Hz.
         self.ctrl_dt_ms = self.cfg.sim.dt * self.cfg.decimation * 1000.0
-        self.max_delay_steps = max(1, int(math.ceil(self.cfg.ctrl_delay_range_ms[1] / self.ctrl_dt_ms)))
+        self.max_delay_steps = max(2, int(math.ceil(self.cfg.ctrl_delay_range_ms[1] / self.ctrl_dt_ms)))
         self.action_history = torch.zeros(self.num_envs, self.max_delay_steps + 1, 12, device=self.device)
         self.action_history_idx = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.env_delay_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
@@ -415,14 +415,27 @@ class RospugEnv(DirectRLEnv):
 
         # Read from history buffer with continuous sub-step delay interpolation
         buf_cap = self.max_delay_steps + 1
-        curr_idx = self.action_history_idx
-        prev_idx = (self.action_history_idx - 1) % buf_cap
-        curr_target = self.action_history[env_indices, curr_idx]
-        prev_target = self.action_history[env_indices, prev_idx]
-        delayed_target_pos = (1.0 - self.env_delay_ratio) * curr_target + self.env_delay_ratio * prev_target
+        # d is continuous delay in units of control steps: delay_time / dt_ctrl
+        d = self.env_delay_ratio  # shape: (num_envs, 1)
+        s = torch.floor(d).long()  # integer steps
+        f = d - s.float()          # fractional sub-step remainder in [0, 1)
+
+        curr_idx = self.action_history_idx.unsqueeze(1)    # (num_envs, 1)
+        idx_a = ((curr_idx - s) % buf_cap).squeeze(1)       # (num_envs,)
+        idx_b = ((curr_idx - s - 1) % buf_cap).squeeze(1)   # (num_envs,)
+
+        target_a = self.action_history[env_indices, idx_a]  # (num_envs, 12)
+        target_b = self.action_history[env_indices, idx_b]  # (num_envs, 12)
+        delayed_target_pos = (1.0 - f) * target_a + f * target_b
 
         # ── Update software observer state ──
-        rel_ctrl = delayed_target_pos - to_tensor(self.robot.data.default_joint_pos)
+        # Observer input routing (resolving observer-path confound for RSS 2027):
+        # By default, observer receives immediate target_pos (matching deployment in pug_rl_node.py line 2197).
+        # If observer_receives_delayed_target=True, observer receives delayed_target_pos.
+        if getattr(self.cfg, "observer_receives_delayed_target", False):
+            rel_ctrl = delayed_target_pos - to_tensor(self.robot.data.default_joint_pos)
+        else:
+            rel_ctrl = target_pos - to_tensor(self.robot.data.default_joint_pos)
         dt_ctrl = self.cfg.sim.dt * self.cfg.decimation
         if self.observer_type == "calibrated_2nd_order":
             new_pos = (
@@ -1024,12 +1037,21 @@ class RospugEnv(DirectRLEnv):
         self.swing_steps[env_ids] = 0.0
         self.cpg_swing_mask[env_ids] = False
 
-        # Sample continuous delay ratio (representing 16.5 ms to 40.0 ms of RTT delay on hardware)
-        self.env_delay_ratio[env_ids] = torch.empty((len(env_ids), 1), device=self.device).uniform_(0.33, 0.80)
+        # Sample continuous delay ratio based on configured plant_delay_mode (RSS 2027 H3 arms)
+        delay_mode = getattr(self.cfg, "plant_delay_mode", "nominal_delay")
+        if delay_mode == "matched_50ms":
+            # Exact 50 ms (1 control step) transport dead time matching Step 0 hardware measurement
+            self.env_delay_ratio[env_ids] = torch.ones((len(env_ids), 1), device=self.device)
+        elif delay_mode == "broad_randomized":
+            # Broad domain randomization: 20 ms to 80 ms (ratio in [0.40, 1.60])
+            self.env_delay_ratio[env_ids] = torch.empty((len(env_ids), 1), device=self.device).uniform_(0.40, 1.60)
+        else:
+            # Nominal legacy baseline: 16.5 ms to 40.0 ms (ratio in [0.33, 0.80])
+            self.env_delay_ratio[env_ids] = torch.empty((len(env_ids), 1), device=self.device).uniform_(0.33, 0.80)
 
         # Reset action history buffer with default pose
-        default_joint_targets = torch.zeros(len(env_ids), 12, device=self.device)
-        self.action_history[env_ids] = default_joint_targets.unsqueeze(1).expand(-1, self.max_delay_steps, -1)
+        default_joint_targets = to_tensor(self.robot.data.default_joint_pos)[env_ids]
+        self.action_history[env_ids] = default_joint_targets.unsqueeze(1).expand(-1, self.action_history.shape[1], -1)
         self.action_history_idx[env_ids] = 0
 
         # Sample calf backlash per-env (uniform in [lo, hi] rad) and zero deadband state

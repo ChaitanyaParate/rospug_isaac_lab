@@ -156,12 +156,15 @@ class RospugEnvCfg(DirectRLEnvCfg):
     # When narrowed to (16.9, 23.2ms), the policy degrades to reactive flat shuffling
     # because near-perfect observations make minimal-amplitude corrections sufficient.
 
-    # ── Actuator Joint State Observer (H2 Calibrated vs Nominal) ──────────────
-    # Validated via H2 Hardware Benchmark (11 sweeps on physical robot).
-    # Model C (2nd-order LTI: wn=22.492 rad/s, zeta=0.889) reduced joint tracking
-    # estimation MAE by 52.3% (p=0.03125) compared to nominal 1st-order tau=40ms.
-    # Options: "calibrated_2nd_order", "nominal_1st_order"
-    observer_type: str = "calibrated_2nd_order"
+    # ── H3 Sim-to-Real Latency Mitigation Experimental Arms (RSS 2027) ─────────
+    # Configures the training plant delay and observation path across the 5 ablation arms:
+    #   Arm 1 (Nominal Baseline): plant_delay_mode="nominal_delay", observer_type="nominal_1st_order", observer_receives_delayed_target=False
+    #   Arm 3 (Matched Plant Delay, Nominal Observer): plant_delay_mode="matched_50ms", observer_type="nominal_1st_order", observer_receives_delayed_target=False
+    #   Arm 4 (Fully Matched Treatment): plant_delay_mode="matched_50ms", observer_type="calibrated_2nd_order", observer_receives_delayed_target=False
+    #   Arm 5 (Broad Delay Domain Randomization): plant_delay_mode="broad_randomized", observer_type="nominal_1st_order", observer_receives_delayed_target=False
+    plant_delay_mode: str = "nominal_delay"
+    observer_receives_delayed_target: bool = False
+    observer_type: str = "nominal_1st_order"
     observer_wn: float = 22.492  # rad/s (calibrated natural frequency)
     observer_zeta: float = 0.889  # damping ratio (sub-critical damping)
     observer_tau_nom: float = 0.04  # s (nominal 1st-order time constant)
