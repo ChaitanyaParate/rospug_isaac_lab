@@ -56,18 +56,24 @@ ARM_CONFIGS = {
 
 def update_env_cfg(arm_key: str):
     cfg = ARM_CONFIGS[arm_key]
-    cfg_file = os.path.join(ROSPUG_ROOT, "source/rospug/rospug/tasks/direct/rospug/rospug_env_cfg.py")
+    cfg_file = os.path.join(
+        ROSPUG_ROOT, "source/rospug/rospug/tasks/direct/rospug/rospug_env_cfg.py"
+    )
     with open(cfg_file, "r") as f:
         lines = f.readlines()
 
     new_lines = []
     for line in lines:
         if line.strip().startswith("plant_delay_mode:"):
-            new_lines.append(f'    plant_delay_mode: str = "{cfg["plant_delay_mode"]}"\n')
+            new_lines.append(
+                f'    plant_delay_mode: str = "{cfg["plant_delay_mode"]}"\n'
+            )
         elif line.strip().startswith("observer_type:"):
             new_lines.append(f'    observer_type: str = "{cfg["observer_type"]}"\n')
         elif line.strip().startswith("observer_receives_delayed_target:"):
-            new_lines.append(f'    observer_receives_delayed_target: bool = {cfg["observer_receives_delayed_target"]}\n')
+            new_lines.append(
+                f'    observer_receives_delayed_target: bool = {cfg["observer_receives_delayed_target"]}\n'
+            )
         else:
             new_lines.append(line)
 
@@ -83,7 +89,7 @@ def find_checkpoint(arm_key: str, seed: int):
     if not matching_dirs:
         raise FileNotFoundError(f"No run directory found matching {pattern}")
     target_dir = matching_dirs[-1]
-    
+
     for ckpt_name in ["model_2999.pt", "model_3000.pt", "model_2000.pt"]:
         candidate = os.path.join(target_dir, ckpt_name)
         if os.path.exists(candidate):
@@ -92,17 +98,48 @@ def find_checkpoint(arm_key: str, seed: int):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="ROSpug Phase 2 Checkpoint Replay Runner")
-    parser.add_argument("--arm", type=str, default="arm4", choices=list(ARM_CONFIGS.keys()),
-                        help="Arm to evaluate (default: arm4)")
-    parser.add_argument("--seed", type=int, default=101, choices=[42, 101, 2026, 31415],
-                        help="Seed checkpoint to load (default: 101)")
-    parser.add_argument("--num_envs", type=int, default=16, help="Number of parallel visual environments")
-    parser.add_argument("--viz", type=str, default="kit", choices=["kit", "rerun", "viser", "none"],
-                        help="Visualizer backend to launch GUI (default: kit for Omniverse GUI window)")
-    parser.add_argument("--headless", action="store_true", help="Force headless execution without GUI display")
+    parser = argparse.ArgumentParser(
+        description="ROSpug Phase 2 Checkpoint Replay Runner"
+    )
+    parser.add_argument(
+        "--arm",
+        type=str,
+        default="arm4",
+        choices=list(ARM_CONFIGS.keys()),
+        help="Arm to evaluate (default: arm4)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=101,
+        choices=[42, 101, 2026, 31415],
+        help="Seed checkpoint to load (default: 101)",
+    )
+    parser.add_argument(
+        "--num_envs",
+        type=int,
+        default=16,
+        help="Number of parallel visual environments",
+    )
+    parser.add_argument(
+        "--viz",
+        type=str,
+        default="newton",
+        choices=["newton", "rerun", "viser", "none"],
+        help="Visualizer backend to launch GUI (default: newton for Omniverse GUI window)",
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Force headless execution without GUI display",
+    )
     parser.add_argument("--video", action="store_true", help="Record video headlessly")
-    parser.add_argument("--video_length", type=int, default=500, help="Length of recorded video in steps")
+    parser.add_argument(
+        "--video_length",
+        type=int,
+        default=500,
+        help="Length of recorded video in steps",
+    )
     args = parser.parse_args()
 
     # 1. Update config
@@ -116,7 +153,8 @@ def main():
     python_bin = sys.executable
     play_script = os.path.join(ROSPUG_ROOT, "scripts/rsl_rl/play.py")
     cmd = [
-        python_bin, play_script,
+        python_bin,
+        play_script,
         "--task=Template-Rospug-Direct-v0",
         f"--num_envs={args.num_envs}",
         f"--checkpoint={ckpt_path}",
