@@ -162,7 +162,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #   Arm 3 (Matched Plant Delay, Nominal Observer): plant_delay_mode="matched_50ms", observer_type="nominal_1st_order", observer_receives_delayed_target=False
     #   Arm 4 (Fully Matched Treatment): plant_delay_mode="matched_50ms", observer_type="calibrated_2nd_order", observer_receives_delayed_target=False
     #   Arm 5 (Broad Delay Domain Randomization): plant_delay_mode="broad_randomized", observer_type="nominal_1st_order", observer_receives_delayed_target=False
-    plant_delay_mode: str = "nominal_delay"
+    plant_delay_mode: str = "broad_randomized"
     observer_receives_delayed_target: bool = False
     observer_type: str = "nominal_1st_order"
     observer_wn: float = 22.492  # rad/s (calibrated natural frequency)
