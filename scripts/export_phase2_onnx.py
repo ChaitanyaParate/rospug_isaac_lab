@@ -94,12 +94,23 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, verbose: bool = Fal
     traced_model = torch.jit.script(jit_model)
     traced_model.save(jit_path)
 
+    # Also mirror into run directory root so the onnx files reside directly in respective run folders
+    parent_dir = os.path.dirname(output_dir)
+    if os.path.basename(output_dir) == "exported" and os.path.isdir(parent_dir):
+        for item in ["policy.onnx", "policy.onnx.data", "policy.pt"]:
+            src = os.path.join(output_dir, item)
+            dst = os.path.join(parent_dir, item)
+            if os.path.exists(src):
+                shutil.copy2(src, dst)
+        print(f"  [MIRRORED] -> {parent_dir}")
+
     # List outputs and file sizes
     files = sorted(os.listdir(output_dir))
     print(f"  [EXPORTED] -> {output_dir}")
     for f in files:
         fpath = os.path.join(output_dir, f)
         print(f"    - {f} ({os.path.getsize(fpath):,} bytes)")
+
 
 
 def deploy_to_hardware(source_exported_dir: str, target_dir: str = HARDWARE_EXPORT_DIR):
