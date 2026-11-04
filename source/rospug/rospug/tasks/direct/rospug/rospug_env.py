@@ -36,6 +36,7 @@ def to_tensor(x):
     return x
 
 
+from .command_sampling import sample_commands
 from .rospug_env_cfg import RospugEnvCfg
 
 # Hardware-calibrated calf command bounds, expressed as semantic joint-control
@@ -134,6 +135,7 @@ class RospugEnv(DirectRLEnv):
         self.velocity_command = torch.tensor(
             self.cfg.velocity_command, device=self.device
         ).repeat(self.num_envs, 1)
+        self.cmd_resample_counter = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
 
         # CPG controllers
         self.cpg_trot = VectorizedCPGController(self.num_envs, 1, self.device)
@@ -206,9 +208,34 @@ class RospugEnv(DirectRLEnv):
         light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
         light_cfg.func("/World/Light", light_cfg)
 
+    def _sample_velocity_commands(self, env_ids: Sequence[int] | torch.Tensor):
+        n = len(env_ids)
+        if n == 0 or self.num_envs < 100:
+            return
+        self.velocity_command[env_ids] = sample_commands(
+            n,
+            vx_range=self.cfg.cmd_vx_range,
+            vy_range=self.cfg.cmd_vy_range,
+            yaw_range=self.cfg.cmd_yaw_range,
+            mode_probs=self.cfg.cmd_mode_probs,
+            pivot_fraction=self.cfg.cmd_pivot_fraction,
+            device=self.device,
+        )
+
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self.previous_actions = self.actions.clone()
         self.actions = actions.clone()
+
+        # Mid-episode command resampling (Stage 1 omnidirectional exploration)
+        if self.num_envs >= 100:
+            self.cmd_resample_counter += 1
+            ctrl_dt = self.cfg.sim.dt * self.cfg.decimation
+            resample_interval_steps = max(20, int(getattr(self.cfg, "cmd_resample_interval_s", 5.0) / ctrl_dt))
+            resample_mask = self.cmd_resample_counter >= resample_interval_steps
+            if resample_mask.any():
+                resample_ids = resample_mask.nonzero(as_tuple=True)[0]
+                self._sample_velocity_commands(resample_ids)
+                self.cmd_resample_counter[resample_ids] = 0
 
     def _apply_action(self) -> None:
         dt = self.cfg.sim.dt * self.cfg.decimation  # Full control-step dt (e.g. 1/120 × 6 = 1/20 s at 20 Hz)
@@ -344,8 +371,8 @@ class RospugEnv(DirectRLEnv):
             _lo = torch.tensor([
                 # hips [lf=0, lb=1, rf=2, rb=3]
                 (325 - 500) / _R,   # lf_hip
-                (500 - 550) / _R,   # lb_hip  (BL formula: 500-PWM_HI)
-                (500 - 655) / _R,   # rf_hip  (FR formula: 500-PWM_HI)
+                (500 - 655) / _R,   # lb_hip  (BL formula: 500-PWM_HI; PWM_HI=685-30=655)
+                (500 - 655) / _R,   # rf_hip  (FR formula: 500-PWM_HI; PWM_HI=685-30=655)
                 (330 - 500) / _R,   # rb_hip
                 # thighs [lf=4, lb=5, rf=6, rb=7]
                 (260 - 700) / _R,   # lf_thigh
@@ -366,7 +393,7 @@ class RospugEnv(DirectRLEnv):
                 (550 - 500) / _R,   # lf_hip
                 (500 - 465) / _R,   # lb_hip
                 (500 - 440) / _R,   # rf_hip
-                (500 - 500) / _R,   # rb_hip
+                (550 - 500) / _R,   # rb_hip  (BR_hip PWM_HI=580-30=550 -> +0.209 rad outward)
                 # thighs
                 (855 - 700) / _R,   # lf_thigh
                 (700 - 240) / _R,   # lb_thigh
@@ -471,7 +498,17 @@ class RospugEnv(DirectRLEnv):
     ) -> torch.Tensor:
         # ctrl is in JOINT ordering (type-grouped: all hips, all thighs, all calves)
         ctrl = torch.zeros(theta.shape[0], 12, device=theta.device, dtype=theta.dtype)
-        v = torch.abs(self.velocity_command[:, 0])
+        cmd_vx = self.velocity_command[:, 0]
+        cmd_vy = self.velocity_command[:, 1]
+        cmd_wz = self.velocity_command[:, 2]
+        v = torch.abs(cmd_vx) + torch.abs(cmd_vy) + 0.15 * torch.abs(cmd_wz)
+
+        # Forward velocity scaling of policy thigh stride (1.0 at nominal vx=0.20 m/s, 0.0 for pure pivot/crab)
+        nom_vx = getattr(self.cfg, "cpg_nom_vx", 0.20)
+        k_yaw_thigh = getattr(self.cfg, "cpg_k_yaw_thigh", 0.11)
+        k_yaw_hip = getattr(self.cfg, "cpg_k_yaw_hip", 0.08)
+        k_crab_hip = getattr(self.cfg, "cpg_k_crab_hip", 1.50)
+        vx_scale = torch.clamp(cmd_vx / max(nom_vx, 1e-4), 0.0, 1.4)
 
         if gait_id == 1:
             # Match deployment: nominal duty=0.60 at |vx|=0.20, then decrease
@@ -520,21 +557,34 @@ class RospugEnv(DirectRLEnv):
             else:
                 hip_base = -self.cfg.pmtg_roll_comp_gain * roll
 
+            # Kinematic CPG Hip Prior (Oncilla AA turning + lateral crabbing):
+            # Oscillates in phase with theta[:, cpg_thigh] (sweeps -1 -> +1 during swing,
+            # +1 -> -1 during stance; see visualize_gaits.py phi[h, t] = 0.0).
+            # ctrl[j_hip] > 0 is outward (abduction) for all 4 legs in both sim and hardware:
+            #   - Crabbing (cmd_vy > 0 Left): left legs (lf, lb) step outward (+1), right legs (rf, rb) inward (-1).
+            #   - AA Turning (cmd_wz > 0 CCW/Left): front legs step left (lf=+1, rf=-1), rear legs step right (lb=-1, rb=+1).
+            aa_sign = 1.0 if leg in ("lf", "rb") else -1.0
+            crab_sign = 1.0 if leg in ("lf", "lb") else -1.0
+            kin_hip_amp = aa_sign * k_yaw_hip * cmd_wz + crab_sign * k_crab_hip * cmd_vy
+
             ctrl[:, j_hip] = torch.clamp(
-                hs * (curr_hip_amp * theta[:, cpg_hip]) + hip_base,
+                (hs * curr_hip_amp + kin_hip_amp) * theta[:, cpg_thigh] + hip_base,
                 -self.cfg.pmtg_hip_command_limit,
                 self.cfg.pmtg_hip_command_limit,
             )
 
             # Thigh: pure oscillation delta from default_joint_pos (= init_state).
-            # The forward lean (lf=-0.15, rf=+0.15 in URDF) lives ONLY in init_state.
-            # FRONT_THIGH_OFFSET MUST be 0.0 — any nonzero value inside ts*(amp*theta+offset)
-            # self-cancels: ts*offset = +0.15 for lf (ts=-1), -0.15 for rf (ts=+1),
-            # which exactly undoes the init_state ±0.15 lean, producing straight legs.
-            # Deployment uses a shared forward-positive hardware command; its left/right
-            # PWM conversion supplies the equivalent mirrored-coordinate transform.
+            # Kinematic CPG Differential Steering Prior (ASL + Tank pivot):
+            # When cmd_wz > 0 (CCW/Left turn), right legs (+1) increase forward stride
+            # and left legs (-1) decrease/reverse stride. At cmd_vx=0, vx_scale=0 -> tank pivot in place.
+            side_sign = -1.0 if leg in ("lf", "lb") else 1.0
+            eff_thigh_amp = torch.clamp(
+                curr_thigh_amp * vx_scale + side_sign * k_yaw_thigh * cmd_wz,
+                -0.45,
+                0.45,
+            )
             curr_thigh_offset = thigh_offset[:, i]
-            ctrl[:, j_thigh] = ts * (curr_thigh_amp * theta[:, cpg_thigh] + curr_thigh_offset)
+            ctrl[:, j_thigh] = ts * (eff_thigh_amp * theta[:, cpg_thigh] + curr_thigh_offset)
 
             # Match deployment's stance/swing waveform clips, then apply the
             # per-leg physical-safe bounds in simulator joint coordinates.
@@ -587,6 +637,7 @@ class RospugEnv(DirectRLEnv):
         root_lin_vel_b = to_tensor(self.robot.data.root_lin_vel_b)
         lin_vel = torch.zeros_like(root_lin_vel_b)
         lin_vel[:, 0] = self.velocity_command[:, 0]
+        lin_vel[:, 1] = self.velocity_command[:, 1]
         if self.num_envs >= 100:
             ang_vel = to_tensor(
                 self.robot.data.root_ang_vel_b
@@ -803,6 +854,7 @@ class RospugEnv(DirectRLEnv):
             - to_tensor(self.robot.data.default_joint_pos)[:, self.calf_joint_indices],
             knee_height,
             self.swing_steps,
+            self.cfg.asym_relax_scale,
         )
 
         total_reward = rews.total
@@ -1088,25 +1140,10 @@ class RospugEnv(DirectRLEnv):
         reset_heights = self.robot.data.root_pos_w[env_ids, 2]
         self._episode_start_height[env_ids] = reset_heights.detach()
 
-        # Command Randomization
-        # During training, randomize velocity commands to learn omnidirectional locomotion.
-        # During play.py evaluation (num_envs < 100), keep the configured command so the
-        # policy receives a consistent, visible velocity goal to track.
+        # Command Randomization (Stage 1 Omnidirectional)
         if self.num_envs >= 100:
-            num_reset = len(env_ids)
-            # Train only for forward motion: vx ∈ [0.20, 0.40] m/s.
-            # CRITICAL: Reduced from [0.0, 0.8]. Physical analysis:
-            #   max stride = 2 × THIGH_AMP × leg_len = 2×0.375×0.12 = 0.09m (with RL amplitude boost)
-            #   Current trot period matches deployment at 1.00 s (~1 Hz) and 20 Hz control.
-            # Training on 0.60–0.80 m/s is PHYSICALLY IMPOSSIBLE for this robot, causing
-            # frustration dynamics where the policy abandons velocity tracking entirely.
-            # Raised floor from 0.0 → 0.20 so every episode demands real forward motion.
-            # At vx=0.20 cmd with σ²=0.05, standing still earns only 30% of max velocity reward.
-            vx = torch.zeros(num_reset, device=self.device).uniform_(0.20, 0.40)
-            vy = torch.zeros(num_reset, device=self.device)
-            yaw = torch.zeros(num_reset, device=self.device)
-
-            self.velocity_command[env_ids] = torch.stack([vx, vy, yaw], dim=1)
+            self._sample_velocity_commands(env_ids)
+            self.cmd_resample_counter[env_ids] = 0
         # else: keep self.velocity_command as set from cfg (default: [1.0, 0.0, 0.0])
 
 
@@ -1171,6 +1208,7 @@ def compute_rewards(
     calf_target_delta: torch.Tensor,  # (num_envs, 4) — calf targets relative to neutral
     knee_height: torch.Tensor,  # (num_envs, 4)  — Z height of knee joints
     swing_steps: torch.Tensor,  # (num_envs, 4)  — consecutive steps each foot has been airborne
+    asym_relax_scale: float = 1.0,  # residual weight of diag/pair symmetry terms when turning/crabbing
 ) -> "_RewardTerms":
     rew_alive = rew_scale_alive * (1.0 - reset_terminated.float())
     rew_termination = rew_scale_terminated * reset_terminated.float()
@@ -1332,6 +1370,9 @@ def compute_rewards(
     # hip_pair_diff prevents one diagonal pair from using aggressive lateral correction while the other stays neutral
     hip_pair_diff = torch.abs((actions[:, 4] + actions[:, 7]) - (actions[:, 5] + actions[:, 6]))
 
+    # With the Kinematic CPG differential steering & crabbing prior handling nominal
+    # turning/crabbing inside _cpg_to_joints(), the policy's residual actions should stay
+    # diagonally and laterally balanced across all commands (1.0 full symmetry regularization).
     rew_action_diag_asym = rew_scale_action_diag_asym * (
         thigh_diag_diff + hip_diag_diff + calf_diag_diff + offset_diag_diff
         + thigh_pair_diff + offset_pair_diff + calf_pair_diff + hip_pair_diff
