@@ -162,7 +162,7 @@ class RospugEnvCfg(DirectRLEnvCfg):
     #   Arm 3 (Matched Plant Delay, Nominal Observer): plant_delay_mode="matched_50ms", observer_type="nominal_1st_order", observer_receives_delayed_target=False
     #   Arm 4 (Fully Matched Treatment): plant_delay_mode="matched_50ms", observer_type="calibrated_2nd_order", observer_receives_delayed_target=False
     #   Arm 5 (Broad Delay Domain Randomization): plant_delay_mode="broad_randomized", observer_type="nominal_1st_order", observer_receives_delayed_target=False
-    plant_delay_mode: str = "broad_randomized"
+    plant_delay_mode: str = "nominal_delay"
     observer_receives_delayed_target: bool = False
     observer_type: str = "nominal_1st_order"
     observer_wn: float = 22.492  # rad/s (calibrated natural frequency)
@@ -170,9 +170,29 @@ class RospugEnvCfg(DirectRLEnvCfg):
     observer_tau_nom: float = 0.04  # s (nominal 1st-order time constant)
     max_roll_pitch = 0.3491  # 20 deg; terminate unsafe high-tilt episodes earlier
     max_yaw_rate = 2.5  # rad/s (~143.2 deg/s); prevents normal high-stepping trot yaw oscillations (~1.8-2.1 rad/s) from triggering false spin terminations.
+
+    # ── Omnidirectional Command & Kinematic CPG Tuning (Stage 1) ──────────────
+    cmd_vx_range: tuple = (0.0, 0.28)
+    cmd_vy_range: tuple = (-0.08, 0.08)
+    cmd_yaw_range: tuple = (-0.45, 0.45)
+    cmd_mode_probs: tuple = (0.40, 0.35, 0.15, 0.10)  # straight | arcs | crab | omni
+    cmd_pivot_fraction: float = 0.5  # share of the omni mode that is pure stop-and-pivot
+    # Full symmetry regularization (1.0) on policy residual actions since kinematic CPG
+    # handles turning/crabbing directly inside _cpg_to_joints().
+    asym_relax_scale: float = 1.0
+    cmd_resample_interval_s: float = 5.0  # Mid-episode command resampling (100 steps @ 20Hz)
+
+    # Analytical CPG differential steering & lateral crabbing prior (Option 2):
+    # Injects ASL/Tank differential thigh stride + Oncilla AA hip splay + lateral crabbing
+    # directly into _cpg_to_joints() in phase with theta_thigh (mirrors visualize_gaits.py).
+    cpg_nom_vx: float = 0.20  # Nominal forward velocity [m/s] for 1.0x thigh stride scaling
+    cpg_k_yaw_thigh: float = 0.11  # rad/(rad/s): calibrated so cmd_yaw causes 1:1 physical yaw rate
+    cpg_k_yaw_hip: float = 0.08  # rad/(rad/s): Oncilla AA fore/hind hip splay per unit cmd_yaw
+    cpg_k_crab_hip: float = 1.50  # rad/(m/s): calibrated so cmd_vy causes 1:1 physical lateral speed
+
     resume_start_iter: int = 0
     # ↑ Set to 0 for fresh training from scratch (allows GPO Gompertz schedule to start smoothly at beta_min).
-    # Set to checkpoint iteration when resuming (e.g. 1800 for model_1800.pt).
+    # Set to checkpoint iteration when resuming (e.g. 3000 for model_2999.pt to give 100% GPO authority).
     gpo_full_authority_iter: int = 2000
     # ↑ Gompertz authority schedule: beta_t scales from beta_min to 1.0 over first 2000 iterations.
     gpo_beta_min: float = 0.35

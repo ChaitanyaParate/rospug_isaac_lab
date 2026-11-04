@@ -1597,6 +1597,14 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
   - **Checkpoint incompatibility**: Action space change (12 → 16) requires a completely fresh run from `resume_start_iter = 0`. Cannot hot-resume any 12-dim checkpoint.
   - **Hardware node update required**: `pug_rl_node.py` must unpack all 16 actions and apply per-leg `dynamic_duty_factor` in its own CPG-to-joints loop.
 
+- **[ ] Stage 2B: Learned End-to-End High-Level RL Navigator in Isaac Lab** _(future research extension)_
+
+  While Stage 2A deploys a classical reactive navigator + closed-loop IMU heading PID in ROS (`pug_highlevel_controller.py`), Stage 2B will implement a hierarchical learned policy in Isaac Lab:
+  * **Architecture:** High-level network runs at 4 Hz ($\Delta t = 0.25\text{ s}$), stepping the frozen Stage 1 low-level omnidirectional policy (`arm1_omni_seed_2026`) at 20 Hz.
+  * **Observation Space (42 dims):** 36-ray 2D simulated LiDAR ray-caster ($[-100^\circ, +100^\circ]$, max range 3.0 m with simulated chassis pitch/roll tilt noise) + goal distance/heading error vector + IMU gyro $z$.
+  * **Action Space (3 dims):** $[v_x, v_y, \omega_z]$ velocity setpoints bounded to $[0.0, 0.25] \times [-0.08, 0.08] \times [-0.45, 0.45]$.
+  * **Objective:** Autonomous navigation through complex dynamic mazes and cluttered obstacle environments without manual heuristics.
+
 
 ---
 
