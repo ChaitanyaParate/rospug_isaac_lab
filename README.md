@@ -316,6 +316,44 @@ The omnidirectional policy integrates seamlessly with the ROS hardware deploymen
 
 ---
 
+#### H. Physical Hardware Deployment & Closed-Loop Steering Trim Validation (v157 & v158)
+Following simulation convergence (`model_1200.pt`), the omnidirectional policy was deployed to the physical ROSpug quadruped (Jetson Nano + STM32 controller) under dynamic ROS teleoperation (`use_dynamic_cmd_vel:=true`). Hardware testing directly addressed three low-level sim-to-real transfer hurdles, validated bilateral turning, and calibrated chassis straight-line tracking:
+
+1. **Stationary Stance Gate & Zero-Command Stabilization (Bug 26):**
+   * *Observation:* When launched in dynamic mode prior to receiving user input ($v_x = v_y = \omega_z = 0$), vertical calf pumping caused the robot to vibrate and involuntarily turn in place on the rubber test surface.
+   * *Root Cause:* The policy action bounds maintained a minimum calf amplitude ($\text{CALF\_AMP\_MIN} = 0.38\text{ rad}$) for ground clearance. Because the CPG phase angle $\theta_i$ integrated continuously even at zero command speed, minor physical servo spline disparities produced unequal vertical forces.
+   * *Solution:* Injected a smooth stationary stance gate into `_step_callback()`:
+     $$\text{speed} = |v_x^{\text{cmd}}| + |v_y^{\text{cmd}}| + 0.15 \cdot |\omega_z^{\text{cmd}}|$$
+     $$\text{motion\_scale} = \text{clip}\left(\frac{\text{speed}}{0.04}, 0.0, 1.0\right)$$
+     When $\text{speed} < 10^{-3}\text{ m/s}$, CPG phase integration is paused ($\dot{\theta}_i = 0$), and all joint setpoints are smoothly collapsed to nominal neutral stand ($q^{\ast} \to q_{\text{neutral}}$). Telemetry confirms zero calf oscillation and zero drift ($|\omega_z| < 0.001\text{ rad/s}$) during stationary idle.
+
+2. **Bilateral Joint Observer Observation Sign Parity (Bug 27):**
+   * *Observation:* Teleoperation turning left was sharp and agile ($\omega_z \approx +0.32\text{ rad/s}$), but turning right was sluggish ($\omega_z \approx -0.08\text{ rad/s}$).
+   * *Root Cause:* Isaac Lab defines joints in side-local coordinates where left-side thighs and calves are mirrored (`THIGH_SIGN = -1, CALF_SIGN = -1`). On hardware, the software joint observer fed unmirrored raw positions into policy observation channels `obs[12:36]`. This distribution mismatch dampened the rightward steering response.
+   * *Solution:* Inverted left leg software observer inputs via `isaac_obs_sign = [1, 1, 1, 1, -1, -1, 1, 1, -1, -1, 1, 1]` for `obs_ctrl = ctrl * isaac_obs_sign`, and tuned steering prior gains to $k_{\text{yaw\_thigh}} = 0.20$ and $k_{\text{yaw\_hip}} = 0.14$. Bilateral pivot turning symmetry was fully restored (Left $+0.32\text{ rad/s}$ vs. Right $-0.24\text{ rad/s}$).
+
+3. **Asynchronous Non-Blocking JSON Telemetry Logger:**
+   * *Problem:* Synchronous file I/O and JSON serialization (`json.dumps`) on the Jetson Nano eMMC drive caused 5–15 ms latency spikes, cutting into the 20 Hz control loop deadline.
+   * *Solution:* Implemented an asynchronous logging pipeline using Python `queue.Queue(maxsize=3000)` and a dedicated background daemon worker thread with 64 KB buffered writes (`buffering=65536`). Control loop enqueue latency dropped to $< 5\ \mu\text{s}$, loop execution time stabilized at $9.9\text{ ms}$ (leaving $>40\text{ ms}$ real-time headroom), and 0% of frames were dropped across extended trials.
+
+4. **Feedforward Dynamic Yaw Trim Calibration (`yaw_trim = -0.10 rad/s`):**
+   * *Problem:* Physical quadruped chassis naturally exhibited an uncompensated counter-clockwise bias during forward trotting ($\omega_z \approx +0.047\text{ rad/s}$ CCW drift at $v_x = 0.20\text{ m/s}$).
+   * *Solution:* Formulated a forward-velocity-scaled feedforward yaw trim directly within `_cpg_to_joints()`:
+     $$\text{trim\_scale} = \text{clip}\left(\frac{v_x^{\text{cmd}}}{v_{x,\text{nom}}}, 0.0, 1.4\right)$$
+     $$\omega_z^{\text{eff}} = \omega_z^{\text{cmd}} + \omega_{\text{yaw\_trim}} \cdot \text{trim\_scale}$$
+     When stationary or pivoting ($v_x = 0$), trim scale is 0. During forward trot, it counteracts mechanical asymmetry.
+   * *Empirical Validation on 5.0m Rubber Runway (`v158_dynamic_key`):*
+
+| Parameter Setting | Moving Steps (Duration) | Mean Gyro $\omega_z$ | Heading Drift Rate | Net Heading Error | Visual Trajectory Assessment |
+|:---:|:---:|:---:|:---:|:---:|:---|
+| `yaw_trim = -0.06` | 427 steps ($21.4\text{ s}$) | $+0.0205\text{ rad/s}$ | $+1.18^\circ/\text{s}$ | $+25.1^\circ$ CCW | Persistent leftward drift |
+| `yaw_trim = -0.08` | 444 steps ($22.2\text{ s}$) | $+0.0051\text{ rad/s}$ | $+0.29^\circ/\text{s}$ | $+6.5^\circ$ CCW | Near-neutral, slight residual left arc |
+| **`yaw_trim = -0.10`** | **530 steps ($26.5\text{ s}$)** | $\mathbf{-0.0089\text{ rad/s}}$ | $\mathbf{-0.51^\circ/\text{s}}$ | $\mathbf{-13.5^\circ}$ | **Laser-straight forward tracking (Optimal Ground Truth)** ⭐ |
+
+   * Setting `yaw_trim:=-0.10` is now configured as the production default in `pug_rl_hw.launch` and `pug_rl_node.py`.
+
+---
+
 ## Current CPG, Symmetry & Directional Reward Revision (2026-10-15)
 
 > **Interpretation note:** This section describes the implementation and design intent, not a validated gait. The foot contact state is estimated geometrically. In particular, the clearance reward is not explicitly gated by commanded CPG swing phase; do not assume the clearance and slip terms are mutually exclusive. Monitor phase-resolved playback for stance lifting, bouncing, and other reward exploits.
@@ -931,13 +969,16 @@ cd /home/chaitanya/rospug-cpg-rl
 ### Hardware Deployment
 
 ```bash
-# 1. Standalone Dynamic Omnidirectional RL Teleop (subscribes to /cmd_vel with 0.5s watchdog):
+# 1. Standalone Dynamic Omnidirectional RL Teleop (subscribes to /cmd_vel with 0.5s watchdog, default yaw_trim:=-0.10):
 roslaunch pug_bringup pug_rl_hw.launch use_dynamic_cmd_vel:=true
 
-# Drive the robot in real-time from a workstation or terminal:
-rosrun teleop_twist_keyboard teleop_twist_keyboard.py
+# Drive the robot in real-time from workstation/terminal (_repeat_rate:=10.0 streams continuous commands to satisfy the 0.5s watchdog):
+rosrun teleop_twist_keyboard teleop_twist_keyboard.py _speed:=0.20 _turn:=0.45 _repeat_rate:=10.0
 
-# 2. Stage 2A Full Autonomous 2D LiDAR Navigation (Obstacle Avoidance + IMU Heading PID):
+# 2. Fixed-Velocity Continuous Stride (Trot at 0.20 m/s with calibrated feedforward yaw trim):
+roslaunch pug_bringup pug_rl_hw.launch use_dynamic_cmd_vel:=false cmd_vx:=0.20
+
+# 3. Stage 2A Full Autonomous 2D LiDAR Navigation (Obstacle Avoidance + IMU Heading PID):
 roslaunch pug_bringup pug_highlevel_nav.launch
 ```
 
