@@ -97,3 +97,10 @@ TRAINING_PLAN.md
 *.pt
 test*
 fix*
+
+# Large external ONNX weights & checkpoint exports
+*.onnx.data
+
+# NVIDIA OpenUSD Asset Packs (downloaded & extracted locally via setup_industrial_assets.py)
+assets/industrial_pack/*
+!assets/industrial_pack/industrial_manifest.json
