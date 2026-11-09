@@ -1,8 +1,100 @@
 # ROSpug — Isaac Lab Training Pipeline
 
-> **Current training definition (2026-11-05; Stage 1 Omnidirectional CPG-RL Locomotion Breakthrough & Phase 2 Sim-to-Real Latency Campaign):** The active policy combines the Phase 2 unconfounded observer routing (`observer_receives_delayed_target = False`) with an **Analytical Kinematic CPG Differential Steering & Lateral Crabbing Prior** ($k_{\text{yaw\_thigh}} = 0.11$, $k_{\text{yaw\_hip}} = 0.08$, $k_{\text{crab\_hip}} = 1.50$, $v_{x,\text{nom}} = 0.20\text{ m/s}$), resolving the historical skid-steer friction lock and enabling true omnidirectional locomotion ($v_x \in [0.0, 0.28]\text{ m/s}$, $v_y \in [-0.08, 0.08]\text{ m/s}$, $\omega_z \in [-0.45, 0.45]\text{ rad/s}$). Under the **Action Symmetry Regularization Contract**, the policy retains 100% action symmetry regularization across all commands, allowing PPO to learn symmetric stabilization residuals while the analytical prior drives gross turning and crabbing. Evaluated on checkpoint `model_1200.pt` across 160 parallel environments in 8 distinct velocity regimes, the controller achieved **0 falls (100% survival)**, $+0.218\text{ rad/s}$ vs $-0.219\text{ rad/s}$ bilateral pivot symmetry (<0.5% error), and 100% crab velocity tracking. Standalone ONNX runtime artifacts (`policy.onnx`, `policy.onnx.data`, `policy.pt`) are deployed into `rospug-cpg-rl`. Interactive keyboard teleoperation is supported via `scripts/visualize_omni_policy.py --teleop`. Fully synchronized with Stage 2A reactive LiDAR obstacle avoidance and closed-loop IMU heading PID in ROS (`pug_highlevel_controller.py`).
+> **Current training definition (2026-11-09; Stage 2B High-Level Neural Navigation & Stage 1 Omnidirectional CPG-RL Locomotion):**
+> 1. **Stage 1 (Locomotion Primitive, 20 Hz):** Combines Phase 2 unconfounded observer routing (`observer_receives_delayed_target = False`) with an **Analytical Kinematic CPG Differential Steering & Lateral Crabbing Prior** ($k_{\text{yaw\_thigh}} = 0.11$, $k_{\text{yaw\_hip}} = 0.08$, $k_{\text{crab\_hip}} = 1.50$, $v_{x,\text{nom}} = 0.20\text{ m/s}$), resolving skid-steer friction lock and enabling true omnidirectional locomotion ($v_x \in [0.0, 0.28]\text{ m/s}$, $v_y \in [-0.08, 0.08]\text{ m/s}$, $\omega_z \in [-0.45, 0.45]\text{ rad/s}$) with 0 falls (100% survival) across 160 parallel test environments (`model_1200.pt`).
+> 2. **Stage 2B (Autonomous Navigation, 4 Hz):** An end-to-end hierarchical PPO navigation policy trained in an **NVIDIA OpenUSD Industrial Assets Pack** warehouse environment (cardboard boxes, wooden crates, and metal safety fencing). Conditioned on 36-sector 2D LiDAR ranges (Oradar MS200 parity), regional front/lateral clearances, and IMU attitude, the policy generates continuous velocity commands $[v_x, v_y, \omega_z]$ to navigate dense obstacle fields over 40-second continuous horizons without collisions. Standalone ONNX runtime artifacts (`highlevel_nav_policy.onnx`, `policy.onnx`) deploy directly into `rospug-cpg-rl`.
 
 Foot-tip position and velocity are estimated from calf-link pose and velocity using fixed local offsets; clearance further assumes a flat ground plane at world Z=0 and subtracts a 3.8 mm resting-height correction. The near-ground contact gate uses clearance and vertical speed, so it is a geometric estimate—not a measured force/contact signal. Validate each leg’s point offset and resting baseline before treating these diagnostics as ground truth. Isaac's `THIGH_SIGN` and `CALF_SIGN` are joint-local coordinates; deployment uses hardware-semantic commands, thigh PWM polarity, and per-leg calf cubic calibration. The narrower v130+ deployment PWM windows are separate interim hardware constraints, not the training policy's target range.
+
+---
+
+## 🧭 Stage 2B: High-Level Neural Navigation & Obstacle Avoidance (2026-11-09)
+
+Following the stabilization of **Stage 1 Omnidirectional CPG-RL Locomotion** (`model_1200.pt` @ 20 Hz), **Stage 2B** trains an end-to-end **High-Level Navigation & Autonomous Obstacle Avoidance Policy** in Isaac Lab. The high-level PPO agent operates at **4 Hz** ($250\text{ ms}$ control loop) on a 48-dimensional observation space (36-sector 2D LiDAR clearances, regional front/lateral clearances, and IMU attitude), outputting continuous body velocity setpoints $[v_x, v_y, \omega_z]$ to the frozen Stage 1 low-level policy.
+
+```
+       ┌─────────────────────────────────────────────────────────────┐
+       │   High-Level Navigation Policy (PPO Actor @ 4 Hz = 250 ms)   │
+       │   Obs (48D): 36 LiDAR Sectors + 3 Regional + IMU + Commands │
+       └──────────────────────────────┬──────────────────────────────┘
+                                      │ Velocity Setpoints [vx, vy, wz]
+                                      ▼
+       ┌─────────────────────────────────────────────────────────────┐
+       │   Frozen Stage 1 Omnidirectional CPG-RL Actor (20 Hz = 50ms)│
+       │   (model_1200.pt: Analytical Kinematic CPG Prior + PPO Res) │
+       └──────────────────────────────┬──────────────────────────────┘
+                                      │ 12 Joint Position Targets
+                                      ▼
+       ┌─────────────────────────────────────────────────────────────┐
+       │     PhysX 5 GPU Simulation / Hardware Servos (120 Hz)       │
+       │     NVIDIA Industrial OpenUSD Arena (406k Triangles)        │
+       └─────────────────────────────────────────────────────────────┘
+```
+
+### 1. Architectural Invariants & Observation/Action Mapping
+
+* **Hierarchical Decimation:**
+  - Physics timestep: $\Delta t = 1/120\text{ s}$ ($120\text{ Hz}$).
+  - Low-level locomotion sub-step: `low_level_decimation = 6` ($\Delta t_\text{ll} = 50\text{ ms} = 20\text{ Hz}$).
+  - High-level navigation step: `high_level_decimation = 5` ($\Delta t_\text{hl} = 250\text{ ms} = 4\text{ Hz}$, total `decimation = 30`).
+* **High-Level Observation Space (48D):**
+  - `norm_lidar (36D)`: Normalized ranges $\in [0, 1]$ pooled from 180 horizontal rays ($[-100^\circ, +100^\circ]$ FoV).
+  - `regional_clr (3D)`: Minimum clearance in front cone ($[-22.2^\circ, +22.2^\circ]$), left flank ($[+22.2^\circ, +100^\circ]$), and right flank ($[-100^\circ, -22.2^\circ]$).
+  - `imu_attitude (3D)`: Chassis roll, pitch, and yaw angular velocity ($\omega_z$).
+  - `current_cmd (3D)` & `prev_cmd (3D)`: Filtered $[v_x, v_y, \omega_z]$ velocity commands from step $t$ and $t-1$.
+* **Privileged Asymmetric Critic (57D):**
+  - Includes policy observation (48D) + privileged simulator ground truth (9D: true linear velocity $\mathbf{v}_b$, true angular velocity $\boldsymbol{\omega}_b$, and regional clearance metrics).
+* **Kinematic Speed-Turn Coupling:**
+  - Prevents dynamic roll tipping and skidding during sharp maneuvers by throttling forward velocity as yaw rate increases:
+    $$v_{x,\text{cap}} = v_{x,\text{max}} \cdot \left(1.0 - 0.45 \cdot \frac{|\omega_z|}{\omega_{z,\text{max}}}\right)$$
+
+---
+
+### 2. NVIDIA OpenUSD Industrial Assets Pack Environment
+
+The obstacle course environment (`industrial_warehouse_terrain`) embeds high-fidelity OpenUSD 3D components from the **NVIDIA Industrial Assets Pack** (`Industrial_NVD@10012.zip`, 1.8 GB):
+* **Asset Ingestion Pipeline (`scripts/setup_industrial_assets.py`):** Automatically extracts the pack into `assets/industrial_pack/` and indexes 26 solid collision assets in `assets/industrial_pack/industrial_manifest.json`.
+* **Geometry Conversion & Scaling:** Converts centimetric USD meshes (`metersPerUnit = 0.01`) into centered `trimesh` collision representations at import time:
+  - `Cardbox_A1..D3`: Realistic stacked cardboard containers ($0.26\text{ m}$ to $0.68\text{ m}$ height).
+  - `WoodenCrate_A1..D1`: Heavy wooden industrial storage crates ($0.55\text{ m}$ to $0.90\text{ m}$ height).
+  - `MetalFencing_A1..A3`: Welded steel safety perimeter fencing ($1.07\text{ m}$ height) with procedural $0.55\text{ m}$ solid kickplate infills to ensure gapless 2D LiDAR interception.
+* **Oradar MS200 Sensor Parity:**
+  - RayCaster origin mounted at `base_link` offset $(+0.0985, 0.0, +0.0954)\text{ m}$ ($z \approx 0.191\text{ m}$ above floor).
+  - 180 horizontal rays across $[-100^\circ, +100^\circ]$ unoccluded forward-lateral FoV ($1.117^\circ$ resolution).
+  - Ray-casting runs strictly at the 4 Hz policy rate (`update_period = 0.24`), avoiding redundant 120 Hz PhysX queries against the 406,116-face mesh.
+
+---
+
+### 3. Continuous 40-Second Autonomous Obstacle Avoidance (Option B)
+
+* **Task Objective:** The quadruped must continuously navigate forward through dense obstacles and corridors for **40.0 seconds** (160 high-level steps), maximizing distance covered while maintaining safe obstacle clearance.
+* **Strict Crash Termination:** Immediate episode termination and $-20.0$ penalty if the chassis safety bubble is breached ($d_\text{min} < 0.22\text{ m}$ against a wall or obstacle), if base height collapses ($z < 0.07\text{ m}$), or if chassis tilt exceeds $23^\circ$ ($\max(|\text{roll}|, |\text{pitch}|) > 0.40\text{ rad}$).
+* **Option B Active Locomotion Shaping:**
+  - **Dominant Forward Velocity Reward (`rew_scale_forward_vel = 12.0`):** Rewards forward speed scaled by front obstacle clearance margin.
+  - **Minimum Cruise Floor (`min_cruise_vx = 0.12 m/s`):** When front clearance is open ($d_\text{front} \ge 0.50\text{ m}$), policy action $a_{vx}$ maps into $[0.12, 0.22]\text{ m/s}$, eliminating the "Cautious Crawler" idle reward-farming failure mode.
+  - **Anti-Stall Penalty (`rew_scale_stall = -4.0`):** Penalizes slow movement ($< 0.14\text{ m/s}$) when the path ahead is open.
+  - **Orientation Regularization (`rew_scale_orientation = -2.0`):** Penalizes $\sin^2(\text{roll}) + \sin^2(\text{pitch})$ to keep the chassis flat.
+
+---
+
+### 4. Interactive Execution, Training & Hardware Deployment
+
+```bash
+# 1. 3D Newton Visualizer (Inspect trained checkpoint or live preview):
+/home/chaitanya/isaacsim-env/bin/python scripts/visualize_nav_policy.py --viz newton --num_envs 4 --checkpoint logs/rsl_rl/rospug_nav_stage2b/<run_name>/model_400.pt
+
+# 2. Headless PPO Retraining (1024 parallel environments, 2000 iterations):
+/home/chaitanya/isaacsim-env/bin/python scripts/run_stage2b_nav_training.py --headless --num_envs 1024 --max_iterations 2000 --run_name nav_stage2b_optionB_active_seed_2026
+
+# 3. Export Standalone ONNX & TorchScript and Deploy to rospug-cpg-rl:
+python3 scripts/export_nav_onnx.py --deploy
+```
+
+* **Exported Deployment Artifacts:**
+  - `highlevel_nav_policy.onnx` & `highlevel_nav_policy.onnx.data` (ONNX Runtime graph).
+  - `highlevel_nav_policy.pt` (TorchScript JIT archive).
+* **Physical ROS Hardware Bridge:**
+  - Launch high-level neural navigation on the physical robot via `roslaunch pug_bringup pug_highlevel_nav.launch mode:=neural`.
 
 ---
 
