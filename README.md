@@ -1,21 +1,21 @@
 # ROSpug — Isaac Lab Training Pipeline
 
-> **Current training definition (2026-11-09; Stage 2B High-Level Neural Navigation & Stage 1 Omnidirectional CPG-RL Locomotion):**
+> **Current training definition (2026-11-10; Stage 2B High-Level Neural Navigation & Stage 1 Omnidirectional CPG-RL Locomotion):**
 > 1. **Stage 1 (Locomotion Primitive, 20 Hz):** Combines Phase 2 unconfounded observer routing (`observer_receives_delayed_target = False`) with an **Analytical Kinematic CPG Differential Steering & Lateral Crabbing Prior** ($k_{\text{yaw\_thigh}} = 0.11$, $k_{\text{yaw\_hip}} = 0.08$, $k_{\text{crab\_hip}} = 1.50$, $v_{x,\text{nom}} = 0.20\text{ m/s}$), resolving skid-steer friction lock and enabling true omnidirectional locomotion ($v_x \in [0.0, 0.28]\text{ m/s}$, $v_y \in [-0.08, 0.08]\text{ m/s}$, $\omega_z \in [-0.45, 0.45]\text{ rad/s}$) with 0 falls (100% survival) across 160 parallel test environments (`model_1200.pt`).
-> 2. **Stage 2B (Autonomous Navigation, 4 Hz):** An end-to-end hierarchical PPO navigation policy trained in an **NVIDIA OpenUSD Industrial Assets Pack** warehouse environment (cardboard boxes, wooden crates, and metal safety fencing). Conditioned on 36-sector 2D LiDAR ranges (Oradar MS200 parity), regional front/lateral clearances, and IMU attitude, the policy generates continuous velocity commands $[v_x, v_y, \omega_z]$ to navigate dense obstacle fields over 40-second continuous horizons without collisions. Standalone ONNX runtime artifacts (`highlevel_nav_policy.onnx`, `policy.onnx`) deploy directly into `rospug-cpg-rl`.
+> 2. **Stage 2B (Autonomous Navigation, 4 Hz, 2.5 m LiDAR + 3-Sided U-Trap Escape):** An end-to-end hierarchical PPO navigation policy trained in an **NVIDIA OpenUSD Industrial Assets Pack** warehouse + **3-Sided U-Trap Arena** environment (`rospug_nav`). Conditioned on `2.5 m`-clipped 36-sector 2D LiDAR ranges (matching Oradar MS200 hardware parity), regional front/lateral clearances, and IMU attitude, the policy outputs continuous velocity commands $[v_x, v_y, \omega_z]$ to cruise clear corridors and execute crisp in-place escape turns out of tight dead-ends over 40-second continuous horizons. Standalone ONNX artifacts (`highlevel_nav_policy.onnx`, `highlevel_nav_policy.pt`) deploy directly into `rospug-cpg-rl`.
 
 Foot-tip position and velocity are estimated from calf-link pose and velocity using fixed local offsets; clearance further assumes a flat ground plane at world Z=0 and subtracts a 3.8 mm resting-height correction. The near-ground contact gate uses clearance and vertical speed, so it is a geometric estimate—not a measured force/contact signal. Validate each leg’s point offset and resting baseline before treating these diagnostics as ground truth. Isaac's `THIGH_SIGN` and `CALF_SIGN` are joint-local coordinates; deployment uses hardware-semantic commands, thigh PWM polarity, and per-leg calf cubic calibration. The narrower v130+ deployment PWM windows are separate interim hardware constraints, not the training policy's target range.
 
 ---
 
-## 🧭 Stage 2B: High-Level Neural Navigation & Obstacle Avoidance (2026-11-09)
+## 🧭 Stage 2B: High-Level Neural Navigation & Obstacle Avoidance (2026-11-10)
 
-Following the stabilization of **Stage 1 Omnidirectional CPG-RL Locomotion** (`model_1200.pt` @ 20 Hz), **Stage 2B** trains an end-to-end **High-Level Navigation & Autonomous Obstacle Avoidance Policy** in Isaac Lab. The high-level PPO agent operates at **4 Hz** ($250\text{ ms}$ control loop) on a 48-dimensional observation space (36-sector 2D LiDAR clearances, regional front/lateral clearances, and IMU attitude), outputting continuous body velocity setpoints $[v_x, v_y, \omega_z]$ to the frozen Stage 1 low-level policy.
+Following the stabilization of **Stage 1 Omnidirectional CPG-RL Locomotion** (`model_1200.pt` @ 20 Hz), **Stage 2B** trains an end-to-end **High-Level Navigation & Autonomous Obstacle Avoidance Policy** in Isaac Lab. The high-level PPO agent operates at **4 Hz** ($250\text{ ms}$ control loop) on a 48-dimensional observation space (36-sector `2.5 m` 2D LiDAR clearances, regional front/lateral clearances, IMU attitude, and current/previous velocity commands), outputting continuous body velocity setpoints $[v_x, v_y, \omega_z]$ to the frozen Stage 1 low-level policy.
 
 ```
        ┌─────────────────────────────────────────────────────────────┐
        │   High-Level Navigation Policy (PPO Actor @ 4 Hz = 250 ms)   │
-       │   Obs (48D): 36 LiDAR Sectors + 3 Regional + IMU + Commands │
+       │   Obs (48D): 36 LiDAR Sectors (<=2.5m) + 3 Reg + IMU + Cmds  │
        └──────────────────────────────┬──────────────────────────────┘
                                       │ Velocity Setpoints [vx, vy, wz]
                                       ▼
@@ -27,7 +27,7 @@ Following the stabilization of **Stage 1 Omnidirectional CPG-RL Locomotion** (`m
                                       ▼
        ┌─────────────────────────────────────────────────────────────┐
        │     PhysX 5 GPU Simulation / Hardware Servos (120 Hz)       │
-       │     NVIDIA Industrial OpenUSD Arena (406k Triangles)        │
+       │     OpenUSD Warehouse (0.45) + 3-Sided U-Trap Arena (0.25)  │
        └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -38,63 +38,84 @@ Following the stabilization of **Stage 1 Omnidirectional CPG-RL Locomotion** (`m
   - Low-level locomotion sub-step: `low_level_decimation = 6` ($\Delta t_\text{ll} = 50\text{ ms} = 20\text{ Hz}$).
   - High-level navigation step: `high_level_decimation = 5` ($\Delta t_\text{hl} = 250\text{ ms} = 4\text{ Hz}$, total `decimation = 30`).
 * **High-Level Observation Space (48D):**
-  - `norm_lidar (36D)`: Normalized ranges $\in [0, 1]$ pooled from 180 horizontal rays ($[-100^\circ, +100^\circ]$ FoV).
-  - `regional_clr (3D)`: Minimum clearance in front cone ($[-22.2^\circ, +22.2^\circ]$), left flank ($[+22.2^\circ, +100^\circ]$), and right flank ($[-100^\circ, -22.2^\circ]$).
+  - `norm_lidar (36D)`: Normalized ranges clipped to `[0.12 m, 2.50 m]` ($\in [0.048, 1.0]$), min-pooled across 180 horizontal rays ($[-100^\circ, +100^\circ]$ FoV, 5 rays per sector).
+  - `regional_clr (3D)`: Minimum clearance in front cone ($[-22.2^\circ, +22.2^\circ]$, sectors `14..21`), left flank ($[+22.2^\circ, +100^\circ]$, sectors `22..35`), and right flank ($[-100^\circ, -22.2^\circ]$, sectors `0..13`).
   - `imu_attitude (3D)`: Chassis roll, pitch, and yaw angular velocity ($\omega_z$).
-  - `current_cmd (3D)` & `prev_cmd (3D)`: Filtered $[v_x, v_y, \omega_z]$ velocity commands from step $t$ and $t-1$.
+  - `current_cmd (3D)` & `prev_cmd (3D)`: EMA-filtered ($\alpha = 0.65$) $[v_x, v_y, \omega_z]$ velocity commands from step $t$ and $t-1$.
 * **Privileged Asymmetric Critic (57D):**
-  - Includes policy observation (48D) + privileged simulator ground truth (9D: true linear velocity $\mathbf{v}_b$, true angular velocity $\boldsymbol{\omega}_b$, and regional clearance metrics).
-* **Kinematic Speed-Turn Coupling:**
-  - Prevents dynamic roll tipping and skidding during sharp maneuvers by throttling forward velocity as yaw rate increases:
-    $$v_{x,\text{cap}} = v_{x,\text{max}} \cdot \left(1.0 - 0.45 \cdot \frac{|\omega_z|}{\omega_{z,\text{max}}}\right)$$
+  - Includes actor observation (48D) + privileged simulator ground truth (9D: true body linear velocity $\mathbf{v}_b$, true body angular velocity $\boldsymbol{\omega}_b$, and regional clearance metrics).
+* **Kinematic Speed-Turn & Front-Braking Safety Envelope:**
+  - **Cruising floor:** When front clearance $d_\text{front} \ge 0.50\text{ m}$, $a_{v_x}$ maps into `[0.12, 0.22] m/s` (`min_cruise_vx = 0.12`). Below `0.50 m`, forward floor drops to `0.0 m/s` to permit pure in-place pivoting.
+  - **Speed-turn cap:** Throttles forward velocity during sharp turns:
+    $$v_{x,\text{cap}} = v_{x,\text{max}} \cdot \left(1.0 - 0.45 \cdot \frac{|\omega_z|}{\omega_{z,\text{max}}}\right), \quad v_{x,\text{max}} = 0.22\text{ m/s}, \; \omega_{z,\text{max}} = 0.35\text{ rad/s}$$
+  - **Front-obstacle braking gate (`rospug_nav_env.py` & `pug_highlevel_controller.py`):** Linearly throttles `front_vx_cap` from `0.22 m/s` down to `0.0 m/s` as $d_\text{front}$ decreases from `0.65 m` to `0.42 m`, preventing forward driving into flat walls or U-shaped dead-ends.
 
 ---
 
-### 2. NVIDIA OpenUSD Industrial Assets Pack Environment
+### 2. NVIDIA OpenUSD Warehouse, 3-Sided U-Traps & 2.5 m LiDAR Parity
 
-The obstacle course environment (`industrial_warehouse_terrain`) embeds high-fidelity OpenUSD 3D components from the **NVIDIA Industrial Assets Pack** (`Industrial_NVD@10012.zip`, 1.8 GB):
-* **Asset Ingestion Pipeline (`scripts/setup_industrial_assets.py`):** Automatically extracts the pack into `assets/industrial_pack/` and indexes 26 solid collision assets in `assets/industrial_pack/industrial_manifest.json`.
-* **Geometry Conversion & Scaling:** Converts centimetric USD meshes (`metersPerUnit = 0.01`) into centered `trimesh` collision representations at import time:
-  - `Cardbox_A1..D3`: Realistic stacked cardboard containers ($0.26\text{ m}$ to $0.68\text{ m}$ height).
-  - `WoodenCrate_A1..D1`: Heavy wooden industrial storage crates ($0.55\text{ m}$ to $0.90\text{ m}$ height).
-  - `MetalFencing_A1..A3`: Welded steel safety perimeter fencing ($1.07\text{ m}$ height) with procedural $0.55\text{ m}$ solid kickplate infills to ensure gapless 2D LiDAR interception.
-* **Oradar MS200 Sensor Parity:**
-  - RayCaster origin mounted at `base_link` offset $(+0.0985, 0.0, +0.0954)\text{ m}$ ($z \approx 0.191\text{ m}$ above floor).
-  - 180 horizontal rays across $[-100^\circ, +100^\circ]$ unoccluded forward-lateral FoV ($1.117^\circ$ resolution).
-  - Ray-casting runs strictly at the 4 Hz policy rate (`update_period = 0.24`), avoiding redundant 120 Hz PhysX queries against the 406,116-face mesh.
+The terrain curriculum (`ROSPUG_NAV_TERRAIN_CFG`) pairs realistic OpenUSD warehouse clutter with dedicated 3-sided dead-end geometry:
+* **Sub-Terrain Mix:**
+  - `industrial_usd_warehouse (proportion = 0.45)`: Embeds 26 solid collision assets from `Industrial_NVD@10012.zip` (`Cardbox_A1..D3`, `WoodenCrate_A1..D1`, `MetalFencing_A1..A3` with $0.55\text{ m}$ LiDAR kickplates) plus 2 embedded outer-ring U-traps.
+  - `three_sided_trap_arena (proportion = 0.25)`: Spawns a primary 3-sided U-trap (`width` $1.45 \to 1.15\text{ m}$, `depth` $1.40 \to 1.15\text{ m}$, wall height $0.58\text{ m}$) directly around/ahead of spawn plus 3 outer U-traps so the policy routinely practices pivoting $180^\circ$ out of dead-ends.
+  - `repeated_boxes (0.15)` & `repeated_pillars (0.15)`: Procedural dense obstacles.
+* **Oradar MS200 2.5 m Range Parity (Sim $\leftrightarrow$ Hardware):**
+  - RayCaster mounted at `base_link` offset $(+0.0985, 0.0, +0.0954)\text{ m}$ ($z \approx 0.191\text{ m}$), 180 rays over $[-100^\circ, +100^\circ]$, `max_distance = 2.5 m` (updated at 4 Hz via `update_period = 0.24`), Gaussian range noise `0.02 m`, and `3%` dropout.
+  - Hardware ROS stack (`rospug-cpg-rl/src/pug_peripherals/config/laser_filter.yaml`, `ms200_scan.launch`, `pug_rl_node.py`, `pug_highlevel_controller.py`) mirrors this exact `2.5 m` upper range limit and `[-100 deg, +100 deg]` sector partition (`0:14` right, `14:22` front, `22:36` left).
 
 ---
 
-### 3. Continuous 40-Second Autonomous Obstacle Avoidance (Option B)
+### 3. Un-Hackable 40-Second Navigation & U-Trap Escape Shaping
 
-* **Task Objective:** The quadruped must continuously navigate forward through dense obstacles and corridors for **40.0 seconds** (160 high-level steps), maximizing distance covered while maintaining safe obstacle clearance.
-* **Strict Crash Termination:** Immediate episode termination and $-20.0$ penalty if the chassis safety bubble is breached ($d_\text{min} < 0.22\text{ m}$ against a wall or obstacle), if base height collapses ($z < 0.07\text{ m}$), or if chassis tilt exceeds $23^\circ$ ($\max(|\text{roll}|, |\text{pitch}|) > 0.40\text{ rad}$).
-* **Option B Active Locomotion Shaping:**
-  - **Dominant Forward Velocity Reward (`rew_scale_forward_vel = 12.0`):** Rewards forward speed scaled by front obstacle clearance margin.
-  - **Minimum Cruise Floor (`min_cruise_vx = 0.12 m/s`):** When front clearance is open ($d_\text{front} \ge 0.50\text{ m}$), policy action $a_{vx}$ maps into $[0.12, 0.22]\text{ m/s}$, eliminating the "Cautious Crawler" idle reward-farming failure mode.
-  - **Anti-Stall Penalty (`rew_scale_stall = -4.0`):** Penalizes slow movement ($< 0.14\text{ m/s}$) when the path ahead is open.
-  - **Orientation Regularization (`rew_scale_orientation = -2.0`):** Penalizes $\sin^2(\text{roll}) + \sin^2(\text{pitch})$ to keep the chassis flat.
+* **Task Objective:** Continuously explore obstructed arenas for **40.0 seconds** (160 high-level steps) without collision ($d_\text{min} < 0.22\text{ m}$), collapse ($z < 0.07\text{ m}$), or tilt ($> 0.40\text{ rad}$), weighted by `-20.0` collision penalty.
+* **Reward Structure (`rospug_nav_env_cfg.py` & `rospug_nav_env.py`):**
+  - **Brisk Forward Cruise (`rew_scale_forward_vel = 12.0`):** Dominant reward for actual body forward velocity weighted by front clearance `(d_front - 0.45) / 1.0`.
+  - **Healthy Corridor Survival (`rew_scale_alive = 0.40`):** Awarded strictly when actively moving in clear space (`lin_vel_x > 0.04 & cmd_vx > 0.14 & d_front >= 0.65`), preventing stationary wall-hugging.
+  - **Un-Hackable 3-Sided Trap & Front Escape Shaping:**
+    - `rew_scale_trap_block = -1.2`: Constant negative urgency cost while blocked on 3 sides (`F < 0.70, L < 0.85, R < 0.85`), ensuring the agent never seeks out traps to farm spin rewards.
+    - `rew_scale_trap_hesitation = -2.0` & `rew_scale_front_hesitation = -1.2`: Penalizes hesitant/weak yaw commands while trapped (`|wz| < 0.30`) or facing a close wall (`F < 0.62`, `|wz| < 0.25`).
+    - `rew_scale_trap_escape = 2.5`: Potential-based progress term on $\Delta d_\text{front} = \text{clamp}(d_{\text{front},t} - d_{\text{front},t-1}, -0.35, +0.35)$ when previously blocked (`prev_d_front < 0.80`), giving zero net payoff for circular spinning while rewarding turning toward open exits.
+  - **Straight Corridor Discipline (`rew_scale_straight_yaw = -1.5`, `rew_scale_straight_vy = -0.50`):** Penalizes unnecessary yaw (`wz^2`) and lateral crab-walking (`(vy / max_vy)^2`) in wide-open corridors (`d_front > 0.85..0.90 m`).
+  - **Safety & Stability (`rew_scale_obstacle_prox = -3.0`, `rew_scale_forward_hazard = -3.5`, `rew_scale_stall = -4.0`, `rew_scale_orientation = -2.0`, `rew_scale_cmd_smooth = -0.50`):** Exponential barrier inside `0.60 m`, front hazard suppression inside `0.65 m`, and anti-stall enforcement in clear corridors.
 
 ---
 
-### 4. Interactive Execution, Training & Hardware Deployment
+### 4. Interactive Execution, Training, Fine-Tuning & Hardware Deployment
 
 ```bash
-# 1. 3D Newton Visualizer (Inspect trained checkpoint or live preview):
-/home/chaitanya/isaacsim-env/bin/python scripts/visualize_nav_policy.py --viz newton --num_envs 4 --checkpoint logs/rsl_rl/rospug_nav_stage2b/<run_name>/model_400.pt
+# 1. Headless PPO Training from Scratch (2048 parallel environments):
+/home/chaitanya/isaacsim-env/bin/python scripts/run_stage2b_nav_training.py \
+    --headless --num_envs 2048 --max_iterations 2000 --seed 2026 \
+    --run_name nav_stage2b_utrap_v2_2p5m_seed_2026
 
-# 2. Headless PPO Retraining (1024 parallel environments, 2000 iterations):
-/home/chaitanya/isaacsim-env/bin/python scripts/run_stage2b_nav_training.py --headless --num_envs 1024 --max_iterations 2000 --run_name nav_stage2b_optionB_active_seed_2026
+# 2. Resume / Low-Entropy Polish Fine-Tune from a Checkpoint (with std_cap clamp):
+/home/chaitanya/isaacsim-env/bin/python scripts/run_stage2b_nav_training.py \
+    --headless --num_envs 2048 --max_iterations 200 --seed 2026 \
+    --resume --load_run 2026-11-10_13-34-30_nav_stage2b_utrap_v2_2p5m_seed_2026 \
+    --checkpoint model_500.pt --std_cap 0.35 \
+    --learning_rate 1.0e-4 --entropy_coef 0.0005 \
+    --run_name nav_stage2b_utrap_v2_finetune_seed_2026
 
-# 3. Export Standalone ONNX & TorchScript and Deploy to rospug-cpg-rl:
-python3 scripts/export_nav_onnx.py --deploy
+# 3. 3D Newton Visualizer (continuous roaming evaluation):
+/home/chaitanya/isaacsim-env/bin/python scripts/visualize_nav_policy.py \
+    --viz newton --num_envs 4 --run nav_stage2b_utrap_v2_finetune_seed_2026
+
+# Optional Visualizer Flags:
+#   --no_collision_reset : Disable collision resets so robot continues navigating even if it brushes an obstacle
+#   --no_reset           : Completely disables all resets (timeout, collision, tilt) for uninterrupted observation
+#   --episode_length_s N : Custom episode horizon (default: unlimited / 100,000s)
+
+# 4. Export Standalone ONNX & TorchScript and Deploy to rospug-cpg-rl:
+python3 scripts/export_nav_onnx.py --run nav_stage2b_utrap_v2_finetune_seed_2026 --deploy
 ```
 
 * **Exported Deployment Artifacts:**
-  - `highlevel_nav_policy.onnx` & `highlevel_nav_policy.onnx.data` (ONNX Runtime graph).
+  - Deployed to `/home/chaitanya/rospug-cpg-rl/src/pug_bringup/scripts/exported_high_level_control/`
+  - `highlevel_nav_policy.onnx` & `highlevel_nav_policy.onnx.data` (ONNX Runtime graph, 48-dim input -> 3-dim action logits).
   - `highlevel_nav_policy.pt` (TorchScript JIT archive).
-* **Physical ROS Hardware Bridge:**
-  - Launch high-level neural navigation on the physical robot via `roslaunch pug_bringup pug_highlevel_nav.launch mode:=neural`.
+* **Physical ROS Hardware Sync & Launch:**
+  - Sync to Jetson (`192.168.149.1`): `bash /home/chaitanya/rospug-cpg-rl/scripts/sync_to_robot.sh`
+  - Launch on robot: `roslaunch pug_bringup pug_highlevel_nav.launch mode:=neural` (`pug_rl_node.py` logs full per-step 36-sector LiDAR clearances and caution/collision flags into JSONL telemetry).
 
 ---
 

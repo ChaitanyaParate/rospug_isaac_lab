@@ -83,6 +83,9 @@ parser.add_argument(
     "--ray-proc-id", "-rid", type=int, default=None, help="Automatically configured by Ray integration, otherwise None."
 )
 parser.add_argument("--external_callback", default=None, help="Fully qualified path to an externally defined callback.")
+parser.add_argument(
+    "--std_cap", type=float, default=None, help="Optional upper clamp for resumed actor distribution.std_param."
+)
 cli_args.add_rsl_rl_args(parser)
 add_launcher_args(parser)
 args_cli, remaining_args = setup_preset_cli(parser)
@@ -236,6 +239,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             print(f"[INFO]: Loading model checkpoint from: {resume_path}")
             # load previously trained model
             runner.load(resume_path)
+            if args_cli.std_cap is not None and hasattr(runner.alg, "actor") and hasattr(runner.alg.actor, "distribution"):
+                dist = runner.alg.actor.distribution
+                if hasattr(dist, "std_param"):
+                    with torch.no_grad():
+                        dist.std_param.clamp_(max=float(args_cli.std_cap))
+                    print(f"[INFO]: Clamped resumed actor std_param <= {args_cli.std_cap}: {dist.std_param.data.tolist()}")
 
         # dump the configuration into log-directory
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)

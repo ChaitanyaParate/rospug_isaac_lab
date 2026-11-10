@@ -71,6 +71,7 @@ class RospugNavEnv(DirectRLEnv):
         self.lidar_sectors = torch.full((self.num_envs, self.cfg.lidar_num_sectors), self.cfg.lidar_max_dist, device=self.device)
         self.raw_lidar_min = torch.full((self.num_envs,), self.cfg.lidar_max_dist, device=self.device)
         self.min_front_clr = torch.full((self.num_envs,), self.cfg.lidar_max_dist, device=self.device)
+        self.prev_min_front_clr = torch.full((self.num_envs,), self.cfg.lidar_max_dist, device=self.device)
         self.min_left_clr = torch.full((self.num_envs,), self.cfg.lidar_max_dist, device=self.device)
         self.min_right_clr = torch.full((self.num_envs,), self.cfg.lidar_max_dist, device=self.device)
 
@@ -206,7 +207,13 @@ class RospugNavEnv(DirectRLEnv):
         # so the robot does not roll or skid when executing high yaw rates
         turn_ratio = torch.abs(target_wz) / max(self.cfg.max_cmd_wz, 1e-4)
         vx_cap = self.cfg.max_cmd_vx * (1.0 - 0.45 * turn_ratio)
-        target_vx = torch.minimum(raw_vx, vx_cap)
+
+        # Front-obstacle braking gate: smoothly throttle max forward speed to 0.0 as front clearance
+        # drops from 0.65m down to 0.42m, preventing forward walking into 3-sided dead-ends/walls
+        front_scale = torch.clamp((self.min_front_clr - 0.42) / (0.65 - 0.42), 0.0, 1.0)
+        front_vx_cap = self.cfg.max_cmd_vx * front_scale
+
+        target_vx = torch.minimum(torch.minimum(raw_vx, vx_cap), front_vx_cap)
 
         target_cmd = torch.stack([target_vx, target_vy, target_wz], dim=-1)
 
@@ -258,7 +265,8 @@ class RospugNavEnv(DirectRLEnv):
         self.episode_distance_walked += step_dist
         self.prev_root_pos_xy = root_pos_after.clone()
 
-        # Process 2D LiDAR ray cast hits
+        # Process 2D LiDAR ray cast hits (preserve previous front clearance for potential-based escape reward)
+        self.prev_min_front_clr = self.min_front_clr.clone()
         self._process_lidar_scan()
 
         # Evaluate terminations & rewards
@@ -572,18 +580,48 @@ class RospugNavEnv(DirectRLEnv):
         hazard = (self.min_front_clr < 0.65).float() * (self.current_cmd_vel[:, 0] / max(self.cfg.max_cmd_vx, 1e-4))
         rew_forward_hazard = self.cfg.rew_scale_forward_hazard * hazard
 
-        # 5. Anti-Stall Penalty: penalize slow walking (<0.14 m/s) when front path is open (>0.65m)
+        # 4b. 3-Sided Trap Escape Shaping (Un-hackable Potential + Urgency):
+        # - Being inside a 3-sided dead-end (Front < 0.70m, Left < 0.85m, Right < 0.85m) carries a
+        #   negative urgency cost (rew_scale_trap_block < 0) so the robot never seeks traps.
+        # - Failing to pivot decisively (|cmd_wz| < 0.30 rad/s) while trapped incurs an extra
+        #   hesitation penalty (rew_scale_trap_hesitation < 0).
+        # - Potential-based progress: expanding front clearance (delta min_front_clr > 0) while
+        #   facing an obstacle (prev_min_front_clr < 0.80m) is rewarded proportionally.
+        three_side_blocked = (
+            (self.min_front_clr < 0.70)
+            & (self.min_left_clr < 0.85)
+            & (self.min_right_clr < 0.85)
+        ).float()
+        yaw_deficit = torch.clamp(0.30 - torch.abs(self.current_cmd_vel[:, 2]), min=0.0) / 0.30
+        rew_trap_block = self.cfg.rew_scale_trap_block * three_side_blocked
+        rew_trap_hesitation = self.cfg.rew_scale_trap_hesitation * three_side_blocked * yaw_deficit
+
+        # Also encourage decisive turning when any front obstacle enters braking zone (< 0.62m)
+        front_only_blocked = ((self.min_front_clr < 0.62).float()) * (1.0 - three_side_blocked)
+        front_yaw_deficit = torch.clamp(0.25 - torch.abs(self.current_cmd_vel[:, 2]), min=0.0) / 0.25
+        rew_front_hesitation = self.cfg.rew_scale_front_hesitation * front_only_blocked * front_yaw_deficit
+
+        valid_step = (self.episode_length_buf > 1).float()
+        was_blocked_front = (self.prev_min_front_clr < 0.80).float() * valid_step
+        front_clr_delta = torch.clamp(self.min_front_clr - self.prev_min_front_clr, -0.35, 0.35)
+        rew_trap_opening = self.cfg.rew_scale_trap_escape * front_clr_delta * was_blocked_front
+        rew_trap_escape = rew_trap_block + rew_trap_hesitation + rew_front_hesitation + rew_trap_opening
+
+        # 5. Anti-Stall Penalty: penalize slow walking or low vx command when front path is open (>0.65m)
         open_corridor = (self.min_front_clr > 0.65).float()
-        stall_deficit = torch.clamp(0.14 - lin_vel_x, min=0.0)
+        stall_deficit = torch.clamp(0.06 - lin_vel_x, min=0.0) + torch.clamp(0.16 - self.current_cmd_vel[:, 0], min=0.0)
         rew_stall = self.cfg.rew_scale_stall * stall_deficit * open_corridor
 
         # 6. Orientation Stability Penalty: penalize roll and pitch tilts to keep chassis flat & stable
         grav = to_tensor(self.robot.data.projected_gravity_b)
         rew_orientation = self.cfg.rew_scale_orientation * torch.sum(torch.square(grav[:, :2]), dim=-1)
 
-        # 7. Straight Path Yaw Penalty: penalize spinning/yawing when path straight ahead is wide open (>0.90m)
+        # 7. Straight Path Yaw & Lateral Velocity Penalties: walk straight without crab-walking when open
         open_front = (self.min_front_clr > 0.90).float()
         rew_straight_yaw = self.cfg.rew_scale_straight_yaw * torch.square(self.current_cmd_vel[:, 2]) * open_front
+        clear_sides = ((self.min_front_clr > 0.85) & (self.min_left_clr > 0.65) & (self.min_right_clr > 0.65)).float()
+        vy_norm_sq = torch.square(self.current_cmd_vel[:, 1] / max(self.cfg.max_cmd_vy, 1e-4))
+        rew_straight_vy = self.cfg.rew_scale_straight_vy * vy_norm_sq * (0.15 + 0.85 * clear_sides)
 
         # 8. Command Smoothness Penalty
         cmd_diff = torch.norm(self.current_cmd_vel - self.prev_cmd_vel, dim=-1)
@@ -593,8 +631,9 @@ class RospugNavEnv(DirectRLEnv):
         collision = self._last_termination_masks["collision"].float()
         rew_collision = self.cfg.rew_scale_collision * collision
 
-        # 10. Active 40-Second Survival Bonus (only awarded when walking forward or actively avoiding an obstacle)
-        active_mask = ((lin_vel_x > 0.08) | (self.min_front_clr < 0.65)).float()
+        # 10. Active 40-Second Survival Bonus: strictly awarded when actively walking in open space
+        # (never awarded for parking/spinning in front of a wall)
+        active_mask = ((lin_vel_x > 0.04) & (self.current_cmd_vel[:, 0] > 0.14) & (self.min_front_clr >= 0.65)).float()
         alive = (1.0 - self.reset_terminated.float()) * active_mask
         rew_alive = self.cfg.rew_scale_alive * alive
 
@@ -603,9 +642,11 @@ class RospugNavEnv(DirectRLEnv):
             + rew_clearance
             + rew_obstacle_prox
             + rew_forward_hazard
+            + rew_trap_escape
             + rew_stall
             + rew_orientation
             + rew_straight_yaw
+            + rew_straight_vy
             + rew_cmd_smooth
             + rew_collision
             + rew_alive
@@ -617,9 +658,11 @@ class RospugNavEnv(DirectRLEnv):
             "nav/rew_clearance": rew_clearance.mean().item(),
             "nav/rew_obstacle_prox": rew_obstacle_prox.mean().item(),
             "nav/rew_forward_hazard": rew_forward_hazard.mean().item(),
+            "nav/rew_trap_escape": rew_trap_escape.mean().item(),
             "nav/rew_stall": rew_stall.mean().item(),
             "nav/rew_orientation": rew_orientation.mean().item(),
             "nav/rew_straight_yaw": rew_straight_yaw.mean().item(),
+            "nav/rew_straight_vy": rew_straight_vy.mean().item(),
             "nav/rew_cmd_smooth": rew_cmd_smooth.mean().item(),
             "nav/rew_collision": rew_collision.mean().item(),
             "nav/rew_alive": rew_alive.mean().item(),
@@ -695,6 +738,7 @@ class RospugNavEnv(DirectRLEnv):
         self.prev_root_pos_xy[env_ids] = default_root_state[:, :2]
         self.raw_lidar_min[env_ids] = self.cfg.lidar_max_dist
         self.min_front_clr[env_ids] = self.cfg.lidar_max_dist
+        self.prev_min_front_clr[env_ids] = self.cfg.lidar_max_dist
         self.min_left_clr[env_ids] = self.cfg.lidar_max_dist
         self.min_right_clr[env_ids] = self.cfg.lidar_max_dist
         self.lidar_sectors[env_ids] = self.cfg.lidar_max_dist

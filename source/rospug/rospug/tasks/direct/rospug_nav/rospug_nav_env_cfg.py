@@ -14,6 +14,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import json
+import math
 from typing import TYPE_CHECKING
 import numpy as np
 
@@ -155,11 +156,44 @@ def _get_industrial_obstacle_paths() -> list[str]:
     return cardboard + crates + fencing
 
 
+def _create_three_sided_u_trap(
+    width: float = 1.30,
+    depth: float = 1.25,
+    wall_h: float = 0.55,
+    wall_t: float = 0.14,
+) -> "trimesh.Trimesh":
+    """Creates a 3-sided U-shaped dead-end block (front wall + left wall + right wall, open at -X)."""
+    import trimesh
+
+    # Front blocking wall at +depth/2 along X, spanning width along Y
+    front_w = trimesh.creation.box(
+        extents=(wall_t, width, wall_h),
+        transform=trimesh.transformations.translation_matrix(
+            [0.5 * depth, 0.0, 0.5 * wall_h]
+        ),
+    )
+    # Left wing wall at +width/2 along Y, spanning depth along X
+    left_w = trimesh.creation.box(
+        extents=(depth, wall_t, wall_h),
+        transform=trimesh.transformations.translation_matrix(
+            [0.0, 0.5 * width - 0.5 * wall_t, 0.5 * wall_h]
+        ),
+    )
+    # Right wing wall at -width/2 along Y, spanning depth along X
+    right_w = trimesh.creation.box(
+        extents=(depth, wall_t, wall_h),
+        transform=trimesh.transformations.translation_matrix(
+            [0.0, -0.5 * width + 0.5 * wall_t, 0.5 * wall_h]
+        ),
+    )
+    return trimesh.util.concatenate([front_w, left_w, right_w])
+
+
 def industrial_warehouse_terrain(
     difficulty: float, cfg: "IndustrialWarehouseTerrainCfg"
 ) -> tuple[list["trimesh.Trimesh"], np.ndarray]:
-    """Generates a warehouse obstacle sub-terrain populated with NVIDIA Industrial Pack OpenUSD meshes
-    plus perimeter corridor walls and a clear central robot spawn platform."""
+    """Generates a warehouse obstacle sub-terrain populated with NVIDIA Industrial Pack OpenUSD meshes,
+    3-sided U-shaped dead-end blocks, perimeter corridor walls, and a central robot spawn platform."""
     import trimesh
     from isaaclab.terrains.trimesh.utils import make_plane
 
@@ -200,7 +234,27 @@ def industrial_warehouse_terrain(
     )
     meshes_list.extend([north_wall, south_wall, east_wall, west_wall])
 
-    # 3. Sample Industrial Pack OpenUSD obstacles (Cardbox A/B/C + MetalFencing)
+    # 3. Embed 1-2 three-sided U-shaped dead-end blocks in the warehouse
+    placed_xy = []
+    num_utraps = 1 if difficulty < 0.5 else 2
+    for ut_idx in range(num_utraps):
+        ut_angle = np.random.uniform(-np.pi, np.pi)
+        ut_dist = np.random.uniform(1.6, 2.5)
+        ux = float(np.clip(origin[0] + ut_dist * np.cos(ut_angle), 1.3, sx - 1.3))
+        uy = float(np.clip(origin[1] + ut_dist * np.sin(ut_angle), 1.3, sy - 1.3))
+        # Orient the U-trap opening towards the spawn origin so walking robots enter the 3-sided block
+        trap_yaw = math.atan2(uy - origin[1], ux - origin[0]) + np.random.uniform(-0.35, 0.35)
+        u_mesh = _create_three_sided_u_trap(
+            width=float(np.random.uniform(1.15, 1.45)),
+            depth=float(np.random.uniform(1.10, 1.40)),
+        )
+        rot_mat = trimesh.transformations.rotation_matrix(trap_yaw, [0.0, 0.0, 1.0])
+        trans_mat = trimesh.transformations.translation_matrix([ux, uy, 0.0])
+        u_mesh.apply_transform(trans_mat @ rot_mat)
+        meshes_list.append(u_mesh)
+        placed_xy.append((ux, uy))
+
+    # 4. Sample Industrial Pack OpenUSD obstacles (Cardbox A/B/C + MetalFencing)
     usd_paths = _get_industrial_obstacle_paths()
     num_obs = int(
         cfg.num_obstacles_start
@@ -208,15 +262,14 @@ def industrial_warehouse_terrain(
     )
     clear_r = cfg.platform_width * 0.5 + 0.35
 
-    placed_xy = []
     for _ in range(num_obs):
-        # Sample valid (x, y) outside the central spawn platform and away from walls
+        # Sample valid (x, y) outside the central spawn platform and away from walls/U-traps
         for _attempt in range(30):
             ox = np.random.uniform(0.8, sx - 0.8)
             oy = np.random.uniform(0.8, sy - 0.8)
             if np.hypot(ox - origin[0], oy - origin[1]) < clear_r:
                 continue
-            if any(np.hypot(ox - px, oy - py) < 0.75 for px, py in placed_xy):
+            if any(np.hypot(ox - px, oy - py) < 0.95 for px, py in placed_xy):
                 continue
             placed_xy.append((ox, oy))
             break
@@ -239,16 +292,88 @@ def industrial_warehouse_terrain(
     return meshes_list, origin
 
 
+def three_sided_trap_terrain(
+    difficulty: float, cfg: "ThreeSidedTrapTerrainCfg"
+) -> tuple[list["trimesh.Trimesh"], np.ndarray]:
+    """Dedicated sub-terrain section with a 3-sided U-shaped block directly around/in front of spawn
+    plus surrounding cul-de-sac pockets to train reliable 3-side blocked escape maneuvers."""
+    import trimesh
+    from isaaclab.terrains.trimesh.utils import make_plane
+
+    meshes_list: list[trimesh.Trimesh] = []
+    sx, sy = cfg.size
+    origin = np.array([0.5 * sx, 0.5 * sy, 0.0], dtype=np.float64)
+
+    ground_plane = make_plane(cfg.size, height=0.0, center_zero=False)
+    meshes_list.append(ground_plane)
+
+    # Perimeter walls
+    wall_h = 0.60
+    wall_t = 0.12
+    for ex, ey, tx, ty in [
+        (sx, wall_t, 0.5 * sx, sy - 0.5 * wall_t),
+        (sx, wall_t, 0.5 * sx, 0.5 * wall_t),
+        (wall_t, sy, sx - 0.5 * wall_t, 0.5 * sy),
+        (wall_t, sy, 0.5 * wall_t, 0.5 * sy),
+    ]:
+        meshes_list.append(
+            trimesh.creation.box(
+                extents=(ex, ey, wall_h),
+                transform=trimesh.transformations.translation_matrix([tx, ty, 0.5 * wall_h]),
+            )
+        )
+
+    # Primary 3-sided U-trap placed right at/ahead of the robot spawn so it immediately experiences
+    # 3-side blockage (Front + Left + Right blocked, Rear open) at random heading angles
+    trap_w = float(1.45 - 0.30 * difficulty)  # narrows from 1.45m down to 1.15m with curriculum
+    trap_d = float(1.40 - 0.25 * difficulty)
+    primary_yaw = float(np.random.uniform(-np.pi, np.pi))
+    primary_trap = _create_three_sided_u_trap(width=trap_w, depth=trap_d, wall_h=0.58, wall_t=0.14)
+    # Offset center slightly forward along primary_yaw so robot spawns inside the U-pocket
+    cx = origin[0] + 0.25 * math.cos(primary_yaw)
+    cy = origin[1] + 0.25 * math.sin(primary_yaw)
+    rot_m = trimesh.transformations.rotation_matrix(primary_yaw, [0.0, 0.0, 1.0])
+    trans_m = trimesh.transformations.translation_matrix([cx, cy, 0.0])
+    primary_trap.apply_transform(trans_m @ rot_m)
+    meshes_list.append(primary_trap)
+
+    # Additional 3-sided U-traps in the outer ring of the arena
+    for k in range(3):
+        ang = primary_yaw + (k + 1) * (2.0 * math.pi / 4.0) + float(np.random.uniform(-0.25, 0.25))
+        dist = float(np.random.uniform(2.1, 2.7))
+        tx = float(np.clip(origin[0] + dist * math.cos(ang), 1.3, sx - 1.3))
+        ty = float(np.clip(origin[1] + dist * math.sin(ang), 1.3, sy - 1.3))
+        sub_trap = _create_three_sided_u_trap(width=1.30, depth=1.20, wall_h=0.55, wall_t=0.14)
+        sub_yaw = math.atan2(ty - origin[1], tx - origin[0])
+        sub_trap.apply_transform(
+            trimesh.transformations.translation_matrix([tx, ty, 0.0])
+            @ trimesh.transformations.rotation_matrix(sub_yaw, [0.0, 0.0, 1.0])
+        )
+        meshes_list.append(sub_trap)
+
+    return meshes_list, origin
+
+
 @configclass
 class IndustrialWarehouseTerrainCfg(SubTerrainBaseCfg):
     """Sub-terrain configuration that embeds NVIDIA OpenUSD Industrial Pack obstacles."""
 
     function = industrial_warehouse_terrain
-    proportion: float = 0.55
+    proportion: float = 0.45
     size: tuple[float, float] = (8.0, 8.0)
     platform_width: float = 1.6
     num_obstacles_start: int = 4
     num_obstacles_end: int = 12
+
+
+@configclass
+class ThreeSidedTrapTerrainCfg(SubTerrainBaseCfg):
+    """Dedicated sub-terrain configuration with 3-sided U-shaped dead-end blocks."""
+
+    function = three_sided_trap_terrain
+    proportion: float = 0.25
+    size: tuple[float, float] = (8.0, 8.0)
+    platform_width: float = 1.4
 
 
 # Procedural + OpenUSD Industrial Obstacle Arena Terrain Generator
@@ -266,14 +391,19 @@ ROSPUG_NAV_TERRAIN_CFG = TerrainGeneratorCfg(
     difficulty_range=(0.1, 0.9),
     sub_terrains={
         "industrial_usd_warehouse": IndustrialWarehouseTerrainCfg(
-            proportion=0.55,
+            proportion=0.45,
             size=(8.0, 8.0),
             platform_width=1.6,
             num_obstacles_start=4,
             num_obstacles_end=11,
         ),
-        "repeated_boxes": MeshRepeatedBoxesTerrainCfg(
+        "three_sided_trap_arena": ThreeSidedTrapTerrainCfg(
             proportion=0.25,
+            size=(8.0, 8.0),
+            platform_width=1.4,
+        ),
+        "repeated_boxes": MeshRepeatedBoxesTerrainCfg(
+            proportion=0.15,
             size=(8.0, 8.0),
             platform_width=1.6,
             platform_height=0.0,
@@ -292,7 +422,7 @@ ROSPUG_NAV_TERRAIN_CFG = TerrainGeneratorCfg(
             ),
         ),
         "repeated_pillars": MeshRepeatedCylindersTerrainCfg(
-            proportion=0.20,
+            proportion=0.15,
             size=(8.0, 8.0),
             platform_width=1.6,
             platform_height=0.0,
@@ -358,7 +488,7 @@ class RospugNavSceneCfg(InteractiveSceneCfg):
             horizontal_fov_range=(-100.0, 100.0),
             horizontal_res=200.0 / 179.0,  # Exactly 180 rays in [-100 deg, +100 deg]
         ),
-        max_distance=3.5,
+        max_distance=2.5,
         mesh_prim_paths=["/World/ground"],
         debug_vis=False,
     )
@@ -445,7 +575,7 @@ class RospugNavEnvCfg(DirectRLEnvCfg):
     cmd_ema_alpha: float = 0.65  # Smooth command filter across 4 Hz steps
 
     # ── 2D LiDAR Processing & Domain Randomization ────────────────────────────
-    lidar_max_dist: float = 3.5
+    lidar_max_dist: float = 2.5
     lidar_min_dist: float = 0.12
     lidar_num_rays: int = 180
     lidar_num_sectors: int = 36
@@ -458,14 +588,19 @@ class RospugNavEnvCfg(DirectRLEnvCfg):
     caution_dist_threshold: float = 0.60
     max_roll_pitch: float = 0.40
 
-    # ── Stage 2B 40-Second Obstacle-Avoidance Reward Scales (Option B: Active Locomotion) ────
+    # ── Stage 2B 40-Second Obstacle-Avoidance Reward Scales (Option B + Un-Hackable 3-Side Escape) ────
     rew_scale_forward_vel: float = 12.0     # Dominant reward for brisk forward walking (~0.18-0.22 m/s) when path is clear
     rew_scale_clearance: float = 0.30       # Mild incentive for safe margin (prevent farming reward by idling)
     rew_scale_obstacle_prox: float = -3.0   # Exponential penalty when any obstacle enters caution zone (<0.60m)
     rew_scale_forward_hazard: float = -3.5  # Penalize high forward vx when front cone (< ±22 deg) is blocked (<0.65m)
-    rew_scale_stall: float = -4.0           # Penalize stalling / slow vx (<0.14 m/s) when front is open (>0.65m)
+    rew_scale_trap_block: float = -1.2      # Urgency cost per step while inside a 3-sided block (eliminated upon escape)
+    rew_scale_trap_hesitation: float = -2.0 # Penalize hesitating (|cmd_wz| < 0.30) when blocked on 3 sides
+    rew_scale_front_hesitation: float = -1.2 # Penalize weak turning (|cmd_wz| < 0.25) when front wall is close (<0.62m)
+    rew_scale_trap_escape: float = 2.5      # Potential-based Δmin_front_clr progress when turning out of blockage (<0.80m)
+    rew_scale_stall: float = -4.0           # Penalize stalling / slow vx when front path is open (>0.65m)
     rew_scale_orientation: float = -2.0     # Penalize body roll & pitch (keeps chassis level and stable)
     rew_scale_straight_yaw: float = -1.5    # Penalize unnecessary yaw spinning when front path is wide open (>0.90m)
+    rew_scale_straight_vy: float = -0.50    # Penalize unnecessary lateral crab-walking in open space
     rew_scale_cmd_smooth: float = -0.50     # Penalize jerky command jumps ||c_t - c_{t-1}||^2
     rew_scale_collision: float = -20.0      # Terminal penalty for crashing into a wall/obstacle or falling
-    rew_scale_alive: float = 0.40           # Moderate survival bonus (only granted when actively moving forward)
+    rew_scale_alive: float = 0.40           # Survival bonus strictly for healthy open-corridor walking
