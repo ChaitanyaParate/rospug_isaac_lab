@@ -27,7 +27,7 @@ from rsl_rl.models.mlp_model import MLPModel
 from tensordict import TensorDict
 
 NAV_LOGS_DIR = "/home/chaitanya/rospug/logs/rsl_rl/rospug_nav_stage2b"
-HARDWARE_EXPORT_DIR = "/home/chaitanya/rospug-cpg-rl/src/pug_bringup/scripts/exported"
+HARDWARE_EXPORT_DIR = "/home/chaitanya/rospug-cpg-rl/src/pug_bringup/scripts/exported_high_level_control"
 
 
 def find_latest_checkpoint(run_filter: str | None = None) -> str:
@@ -127,18 +127,24 @@ def main():
     parser = argparse.ArgumentParser(description="Export Stage 2B High-Level Navigation Policy to ONNX")
     parser.add_argument("--checkpoint", type=str, default=None, help="Explicit path to model_*.pt")
     parser.add_argument("--run", type=str, default=None, help="Run name filter substring")
-    parser.add_argument("--deploy", action="store_true", help="Deploy exported ONNX to rospug-cpg-rl")
+    parser.add_argument("--output_dir", type=str, default=None, help="Explicit target directory for exported model files")
+    parser.add_argument("--deploy", action="store_true", help="Deploy exported ONNX to rospug-cpg-rl exported_high_level_control")
+    parser.add_argument("--deploy_dir", type=str, default=HARDWARE_EXPORT_DIR, help="ROS workspace target directory")
     args = parser.parse_args()
 
     ckpt_path = args.checkpoint if args.checkpoint else find_latest_checkpoint(args.run)
     run_dir = os.path.dirname(ckpt_path)
-    output_dir = os.path.join(run_dir, "exported")
+    output_dir = args.output_dir if args.output_dir else os.path.join(run_dir, "exported")
 
     print(f"Exporting checkpoint: {ckpt_path}")
     export_nav_policy(ckpt_path, output_dir)
 
-    if args.deploy:
-        deploy_to_hardware(output_dir)
+    if args.deploy or args.output_dir != args.deploy_dir:
+        target_dir = args.deploy_dir
+        if args.output_dir and os.path.abspath(args.output_dir) == os.path.abspath(target_dir):
+            pass  # Already exported directly to target_dir
+        elif args.deploy:
+            deploy_to_hardware(output_dir, target_dir)
 
 
 if __name__ == "__main__":

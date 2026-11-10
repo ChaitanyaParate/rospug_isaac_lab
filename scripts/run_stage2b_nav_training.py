@@ -39,6 +39,10 @@ def main():
     parser.add_argument("--learning_rate", type=float, default=3.0e-4, help="PPO learning rate")
     parser.add_argument("--entropy_coef", type=float, default=0.008, help="Entropy coefficient")
     parser.add_argument("--desired_kl", type=float, default=0.010, help="Adaptive KL target")
+    parser.add_argument("--resume", action="store_true", default=False, help="Resume/fine-tune from a saved run checkpoint")
+    parser.add_argument("--load_run", type=str, default=None, help="Run folder name under logs/rsl_rl/rospug_nav_stage2b")
+    parser.add_argument("--checkpoint", type=str, default=None, help="Checkpoint file name (e.g. model_500.pt)")
+    parser.add_argument("--std_cap", type=float, default=None, help="Optional cap on resumed actor std_param")
     parser.add_argument("--headless", action="store_true", default=False, help="Run headless")
     parser.add_argument("--viz", type=str, default=None, help="Visualizer backend (e.g. newton)")
     args = parser.parse_args()
@@ -70,6 +74,14 @@ def main():
         f"agent.algorithm.entropy_coef={args.entropy_coef}",
         f"agent.algorithm.desired_kl={args.desired_kl}",
     ]
+    if args.resume:
+        cmd.append("--resume")
+    if args.load_run:
+        cmd.append(f"--load_run={args.load_run}")
+    if args.checkpoint:
+        cmd.append(f"--checkpoint={args.checkpoint}")
+    if args.std_cap is not None:
+        cmd.append(f"--std_cap={args.std_cap}")
     if args.headless:
         cmd.append("--headless")
     elif args.viz:

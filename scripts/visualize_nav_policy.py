@@ -118,7 +118,10 @@ parser.add_argument("--no_lidar_vis", action="store_true", default=False, help="
 parser.add_argument("--task", type=str, default="Template-Rospug-Nav-Direct-v0", help="Task name")
 parser.add_argument("--agent", type=str, default="rsl_rl_cfg_entry_point", help="Agent cfg entry point")
 parser.add_argument("--seed", type=int, default=42, help="Seed")
-parser.add_argument("--real-time", action="store_true", default=True, help="Sync to wall-clock time")
+parser.add_argument("--episode_length_s", type=float, default=None, help="Episode length in seconds (default: unlimited / 100,000s for visualization)")
+parser.add_argument("--no_collision_reset", action="store_true", default=False, help="Disable collision termination resets")
+parser.add_argument("--no_reset", action="store_true", default=False, help="Disable all environment resets (timeout, collision, and tilt)")
+parser.add_argument("--no_real_time", action="store_true", default=False, help="Run as fast as possible instead of 1x real-time (4 Hz)")
 
 cli_args.add_rsl_rl_args(parser)
 add_launcher_args(parser)
@@ -150,6 +153,19 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         # Enable 3D visualization of the 180 2D LiDAR ray hits on Industrial obstacles
         env_cfg.scene.lidar.debug_vis = not args_cli.no_lidar_vis
 
+        # Remove the 40s training episode limit during visual evaluation:
+        # Default to continuous roaming (100,000s) so the robot moves indefinitely without resetting.
+        if args_cli.episode_length_s is not None:
+            env_cfg.episode_length_s = args_cli.episode_length_s
+        else:
+            env_cfg.episode_length_s = 100000.0  # Unlimited continuous movement
+
+        # Reset overrides for free-form evaluation
+        if args_cli.no_collision_reset or args_cli.no_reset:
+            env_cfg.collision_dist_threshold = -1.0  # Disable collision termination
+        if args_cli.no_reset:
+            env_cfg.max_roll_pitch = 100.0  # Disable tilt/fall resets
+
         agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, installed_version)
         env_cfg.seed = agent_cfg.seed
         env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
@@ -179,12 +195,19 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         obs = env.get_observations()
         step = 0
 
+        horizon_str = (
+            f"{env_cfg.episode_length_s:.0f}s"
+            if env_cfg.episode_length_s < 10000
+            else "Unlimited / Continuous (40s limit removed)"
+        )
+
         print("\n" + "=" * 78)
         print("     ROSpug STAGE 2B INDUSTRIAL OBSTACLE ENVIRONMENT 3D VISUALIZER")
         print("=" * 78)
         print(f"  Environments : {raw.num_envs} (Industrial OpenUSD Cardbox + MetalFencing + Pillars)")
         print(f"  Low-Level    : Stage 1 Omnidirectional CPG-RL (model_1200.pt @ 20 Hz, frozen)")
         print(f"  High-Level   : {nav_mode_str} (@ 4 Hz)")
+        print(f"  Horizon      : {horizon_str}")
         print(f"  3D Markers   : Green Spheres = Goal Waypoints | Red Dots = 2D LiDAR Hits")
         print("=" * 78 + "\n")
 
@@ -198,19 +221,34 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                         actions = compute_preview_reactive_actions(raw)
                     obs, _, dones, _ = env.step(actions)
 
+                dist_w = raw.episode_distance_walked[0].item()
+                clr = raw.raw_lidar_min[0].item()
+                f_clr = raw.min_front_clr[0].item()
+                cmd = raw.current_cmd_vel[0].cpu().numpy()
+
+                if dones[0]:
+                    reasons = []
+                    masks = getattr(raw, "_last_termination_masks", {})
+                    if masks.get("collision", torch.tensor([False]))[0]:
+                        reasons.append(f"collision (min_clr={clr:.2f}m < {raw.cfg.collision_dist_threshold:.2f}m)")
+                    if masks.get("collapsed", torch.tensor([False]))[0]:
+                        reasons.append("base collapsed (< 0.07m)")
+                    if masks.get("over_tilted", torch.tensor([False]))[0]:
+                        reasons.append("excessive tilt (> 0.40 rad)")
+                    if masks.get("timeout", torch.tensor([False]))[0]:
+                        reasons.append("timeout reached")
+                    reason_str = ", ".join(reasons) if reasons else "env reset"
+                    print(f"  [RESET] Env 0 reset after {dist_w:.2f}m walked | Reason: {reason_str}")
+
                 step += 1
                 if step % 4 == 0:
-                    dist_w = raw.episode_distance_walked[0].item()
-                    clr = raw.raw_lidar_min[0].item()
-                    f_clr = raw.min_front_clr[0].item()
-                    cmd = raw.current_cmd_vel[0].cpu().numpy()
                     print(
                         f"[NAV step={step:5d}] Env 0: dist_walked={dist_w:.2f}m | "
                         f"min_clr={clr:.2f}m (front={f_clr:.2f}m) | "
                         f"cmd=({cmd[0]:+.2f} m/s, {cmd[1]:+.2f} m/s, {cmd[2]:+.2f} rad/s)"
                     )
 
-                if args_cli.real_time:
+                if not args_cli.no_real_time:
                     elapsed = time.time() - start_time
                     remain = 0.25 - elapsed  # 4 Hz = 250 ms
                     if remain > 0:
