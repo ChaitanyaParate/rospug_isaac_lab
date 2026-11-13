@@ -49,16 +49,31 @@ BACK_THIGH_OFFSET = (
     0.00  # Rear legs: RL discovers correct stance geometry via foot_drag penalty.
 )
 
-# ── Gait definitions ────────────────────────────────────────────────
-# Match the active hardware launch defaults: 1.00 s trot = 20 policy steps/cycle
-# at 20 Hz. Keep the oscillator period and deployment ~trot_period_s synchronized.
+# ── Gait & CPG Waveform Parity Defaults ─────────────────────────────────────
+# Match active hardware & Isaac Lab training defaults: 1.25 s trot = 25 steps
+# per cycle at 20 Hz (500 ms swing window @ duty_factor=0.60, 50 ms 4-leg
+# support overlap, unwarped 90° intra-leg calf lead for obs[52:60] parity).
+CPG_TROT_DUTY_FACTOR = 0.60
+CPG_SWING_PHASE_WARP = 0.0
+CPG_CALF_EXTRA_LEAD_DEG = 0.0
+
+# Asymmetric calf envelope: raise rear swing amplitude/limit within verified
+# hardware safe bounds (lb<=0.5199, rb<=0.6100) while keeping front moderated.
+PMTG_CALF_AMP_MIN = 0.38
+PMTG_CALF_AMP_MAX_FRONT = 0.46
+PMTG_CALF_AMP_MAX_REAR = 0.75
+PMTG_CALF_STANCE_AMP_MAX = 0.35
+PMTG_CALF_STANCE_CTRL_LIMIT = 0.20
+PMTG_CALF_SWING_CTRL_LIMIT_FRONT = 0.30
+PMTG_CALF_SWING_CTRL_LIMIT_REAR = 0.50
+
 # duty_factor is computed dynamically in _cpg_to_joints() based on cmd velocity,
-# so it is NOT stored here.
+# so it is NOT stored in GAITS.
 GAITS = [
     {
         "name": "Trot",
         "gait_id": 1,
-        "period": 1.25,  # 1.25s period (0.80 Hz) matches hardware v137 (trot_period_s=1.0 with omega_scale=0.8); 500ms swing window.
+        "period": 1.25,  # 1.25s period (0.80 Hz, 25 steps @ 20 Hz); 500ms nominal swing window.
     },
     {
         "name": "Walk",

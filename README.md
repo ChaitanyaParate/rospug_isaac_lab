@@ -1,8 +1,8 @@
 # ROSpug — Isaac Lab Training Pipeline
 
-> **Current training definition (2026-11-10; Stage 2B High-Level Neural Navigation & Stage 1 Omnidirectional CPG-RL Locomotion):**
-> 1. **Stage 1 (Locomotion Primitive, 20 Hz):** Combines Phase 2 unconfounded observer routing (`observer_receives_delayed_target = False`) with an **Analytical Kinematic CPG Differential Steering & Lateral Crabbing Prior** ($k_{\text{yaw\_thigh}} = 0.11$, $k_{\text{yaw\_hip}} = 0.08$, $k_{\text{crab\_hip}} = 1.50$, $v_{x,\text{nom}} = 0.20\text{ m/s}$), resolving skid-steer friction lock and enabling true omnidirectional locomotion ($v_x \in [0.0, 0.28]\text{ m/s}$, $v_y \in [-0.08, 0.08]\text{ m/s}$, $\omega_z \in [-0.45, 0.45]\text{ rad/s}$) with 0 falls (100% survival) across 160 parallel test environments (`model_1200.pt`).
-> 2. **Stage 2B (Autonomous Navigation, 4 Hz, 2.5 m LiDAR + 3-Sided U-Trap Escape):** An end-to-end hierarchical PPO navigation policy trained in an **NVIDIA OpenUSD Industrial Assets Pack** warehouse + **3-Sided U-Trap Arena** environment (`rospug_nav`). Conditioned on `2.5 m`-clipped 36-sector 2D LiDAR ranges (matching Oradar MS200 hardware parity), regional front/lateral clearances, and IMU attitude, the policy outputs continuous velocity commands $[v_x, v_y, \omega_z]$ to cruise clear corridors and execute crisp in-place escape turns out of tight dead-ends over 40-second continuous horizons. Standalone ONNX artifacts (`highlevel_nav_policy.onnx`, `highlevel_nav_policy.pt`) deploy directly into `rospug-cpg-rl`.
+> **Current training definition (2026-11-13; Stage 1 Asymmetric Rear-Swing Omni CPG-RL + Stage 2B High-Level Neural Navigation):**
+> 1. **Stage 1 (Omnidirectional Locomotion Primitive, 20 Hz):** Combines Phase 2 unconfounded observer routing (`observer_receives_delayed_target = False`), the **Analytical Kinematic CPG Differential Steering & Lateral Crabbing Prior** ($k_{\text{yaw\_thigh}} = 0.11$, $k_{\text{yaw\_hip}} = 0.08$, $k_{\text{crab\_hip}} = 1.50$, $v_{x,\text{nom}} = 0.20\text{ m/s}$), and an **Asymmetric Calf Swing Envelope** (`pmtg_calf_amp_max_front = 0.46`, `pmtg_calf_amp_max_rear = 0.75`, `pmtg_calf_swing_ctrl_limit_front = 0.30`, `pmtg_calf_swing_ctrl_limit_rear = 0.50`, `pmtg_calf_stance_ctrl_limit = 0.20`, `trot = 1.25 s`, `CPG_TROT_DUTY_FACTOR = 0.60`, `CPG_SWING_PHASE_WARP = 0.0`, `CPG_CALF_EXTRA_LEAD_DEG = 0.0`). Active deployment checkpoint: **`arm1_omni_rear_swing_seed_2026` (`model_2000.pt`)** — achieves **Mean reward = 1932.00**, **0.0000** collapse/tilt/knee/spin terminations, and **30.0 s verified straight-line hardware trotting** (`roll -0.22° ± 2.75°`, `pitch -3.01° ± 2.38°`, `yaw +1.66° ± 1.68°`, end yaw `+1.36°` in `v192/trial108`). (Previous Stage 1 milestone: `arm1_omni_kinematic_scratch_seed_2026`, `model_1200.pt`, 160/160 zero-fall omni benchmark.)
+> 2. **Stage 2B (Autonomous Navigation, 4 Hz, 2.5 m LiDAR + 3-Sided U-Trap Escape):** An end-to-end hierarchical PPO navigation policy trained in an **NVIDIA OpenUSD Industrial Assets Pack** warehouse + **3-Sided U-Trap Arena** environment (`rospug_nav`). Conditioned on `2.5 m`-clipped 36-sector 2D LiDAR ranges (matching Oradar MS200 hardware parity), regional front/lateral clearances, and IMU attitude, the policy outputs continuous velocity commands $[v_x, v_y, \omega_z]$ to cruise clear corridors and execute crisp in-place escape turns out of tight dead-ends over 40-second continuous horizons. Standalone ONNX artifacts (`highlevel_nav_policy.onnx`, `highlevel_nav_policy.pt`) deploy directly into `rospug-cpg-rl` (`pug_highlevel_nav.launch`).
 
 Foot-tip position and velocity are estimated from calf-link pose and velocity using fixed local offsets; clearance further assumes a flat ground plane at world Z=0 and subtracts a 3.8 mm resting-height correction. The near-ground contact gate uses clearance and vertical speed, so it is a geometric estimate—not a measured force/contact signal. Validate each leg’s point offset and resting baseline before treating these diagnostics as ground truth. Isaac's `THIGH_SIGN` and `CALF_SIGN` are joint-local coordinates; deployment uses hardware-semantic commands, thigh PWM polarity, and per-leg calf cubic calibration. The narrower v130+ deployment PWM windows are separate interim hardware constraints, not the training policy's target range.
 
@@ -464,6 +464,26 @@ Following simulation convergence (`model_1200.pt`), the omnidirectional policy w
 | **`yaw_trim = -0.10`** | **530 steps ($26.5\text{ s}$)** | $\mathbf{-0.0089\text{ rad/s}}$ | $\mathbf{-0.51^\circ/\text{s}}$ | $\mathbf{-13.5^\circ}$ | **Laser-straight forward tracking (Optimal Ground Truth)** ⭐ |
 
    * Setting `yaw_trim:=-0.10` is now configured as the production default in `pug_rl_hw.launch` and `pug_rl_node.py`.
+
+---
+
+#### I. Asymmetric Rear-Swing Omni Retrain & Full Hardware Breakthrough (2026-11-13, `model_2000.pt`, Hardware `v183–v192`)
+
+To prevent front-nose bounce while increasing rear foot obstacle clearance, the Stage 1 omnidirectional environment (`cpg.py`, `rospug_env_cfg.py`, and Stage 2B parity `rospug_nav_env_cfg.py`) was re-parameterized with an **asymmetric calf envelope** and trained from scratch as **`2026-11-13_12-49-17_arm1_omni_rear_swing_seed_2026`**:
+
+1. **Simulated CPG & Asymmetric Calf Envelope (`cpg.py`, `rospug_env_cfg.py`, `rospug_nav_env_cfg.py`):**
+   - `CPG_TROT_DUTY_FACTOR = 0.60`, `CPG_SWING_PHASE_WARP = 0.0`, `CPG_CALF_EXTRA_LEAD_DEG = 0.0`, `GAITS[Trot].period = 1.25 s` (exact phase parity with `obs[52:60]`).
+   - `pmtg_calf_amp_min = 0.38 rad`, **`pmtg_calf_amp_max_front = 0.46 rad`** (moderated front, clipped at `pmtg_calf_swing_ctrl_limit_front = 0.30 rad`), **`pmtg_calf_amp_max_rear = 0.75 rad`** (raised rear stroke within hardware safe bounds, clipped at `pmtg_calf_swing_ctrl_limit_rear = 0.50 rad`), `pmtg_calf_stance_amp_max = 0.35 rad`, `pmtg_calf_stance_ctrl_limit = 0.20 rad`.
+2. **Isaac Lab Training & Playback Metrics (`model_2000.pt`, Iteration `2000/3500`):**
+   - **Total steps:** `196,706,304` | **Mean reward:** `1932.00` | **Mean episode length:** `391.06 / 400` | **Mean action std:** `0.03`
+   - **Velocity & stability terms:** `rew/lin_vel_x = 5.7284`, `rew/ang_vel_z = 1.0637`, `rew/yaw_drift = -0.4829`, `rew/base_height = 0.5578`, `rew/foot_drag = -1.0233`, `metrics/max_foot_height = 0.0837 m`, `metrics/straight_yaw_rate_abs_mean = 0.1910 rad/s`
+   - **Zero unsafe terminations:** `collapsed = 0.0000`, `over_tilted = 0.0000`, `knee_collision = 0.0000`, `spinning = 0.0000` (`timeout_fraction = 0.0026`).
+   - **Playback (`scripts/rsl_rl/play.py`, `num_envs=1`, `max_steps=400`, `cmd_vx=0.20`):** Alternating diagonal trotting with base height `0.105–0.108 m` and clean rear/front calf swing clearance (`0.9–1.4 cm`).
+   - **Exported (`cb35c235`):** `logs/rsl_rl/rospug_phase2/2026-11-13_12-49-17_arm1_omni_rear_swing_seed_2026/exported/{policy.onnx,policy.onnx.data,policy.pt}` deployed to `rospug-cpg-rl/src/pug_bringup/scripts/exported/`.
+3. **Physical Sim-to-Real Verification & Yaw Stabilization (`rospug-cpg-rl` `v183–v192`, `trial1` & `trial99–trial108`):**
+   - **IMU Frame Rotation Fix (`v183 -> v185`):** Initial deploy (`trial1`) exhibited a spurious `+12.56°` static roll lean and `515/517/485/482` hip bias due to a `+90° CCW` XY swap on `Board.get_imu()` (`raw +X = Left +Y_ros`, `raw +Y = Backward -X_ros`). Adding `_raw_imu_xy_to_ros(x, y) -> (-y, x)` and rotating `IMU_GYRO_BIAS` / `IMU_ACCEL_BIAS` in `pug_rl_node.py` eliminated the phantom roll bias (`-0.06°` mean roll, centered hips `~498–500`).
+   - **Rear-Squat & Gait Calibration (`v185 -> v189`):** Reducing servo command duration to `min(0.015, self._dt)` (`15 ms`) and setting `trot_duty_factor=0.66`, `calf_scale_rear=0.72`, `calf_swing_limit_front=0.30`, `calf_swing_limit_rear=0.28`, `calf_stance_pwm_margin=12.0` (`536 R / 464 L`), `thigh_offset_trim_front=-0.10`, and `thigh_offset_trim_rear=-0.16` reduced roll std from `8.07°` to `2.76°–2.80°` and fixed the `-13.52°` backward pitch squat to `-2.59° .. -3.01°` (`30.0 s` `trial106`).
+   - **Closed-Loop + Feedforward Yaw Control (`v190 -> v192`):** Startup calibration removes residual Z-gyro bias (`_imu_gyro_z_bias`), stand-up locks `_yaw_hold_target`, and `_compute_effective_yaw()` applies feedforward `yaw_trim=-0.07` + heading-hold (`k_yaw_heading=0.80`) + `0.45 s`-LPF rate damping (`k_yaw_rate=0.40`), leaving `obs[2] = cmd_yaw` clean. Over a **30.0 s continuous walk (`v192/trial108`, 600 steps)**, end heading error dropped from `+52.35°` (`trial106`) to **`+1.36°`** (`yaw +1.66° ± 1.68°`, `roll -0.22° ± 2.75°`, `pitch -3.01° ± 2.38°`, `50.00 ms` loop dt, `0.00%` action saturation, `0` recoveries).
 
 ---
 
@@ -1917,13 +1937,13 @@ The recent sequence of failures (Runs 29-32) exhibiting severe yaw spin and shuf
   
   Implemented 10 Hz reactive LiDAR navigator in ROS Melodic (`pug_highlevel_controller.py`) processing Oradar MS200 360° laser scans (`/scan` at 230400 baud) with 5 angular safety sectors and closed-loop IMU heading tracking PID ($K_p=1.5, K_d=0.15$). Launched with CPU core pinning in `pug_highlevel_nav.launch`.
 
-- **[ ] Stage 2B: Learned End-to-End High-Level RL Navigator in Isaac Lab** _(future research extension)_
+- **[x] Stage 2B: Learned End-to-End High-Level RL Navigator in Isaac Lab** 🟢 **COMPLETED (2026-11-10)**
 
-  While Stage 2A deploys a classical reactive navigator + closed-loop IMU heading PID in ROS (`pug_highlevel_controller.py`), Stage 2B will implement a hierarchical learned policy in Isaac Lab:
-  * **Architecture:** High-level network runs at 4 Hz ($\Delta t = 0.25\text{ s}$), stepping the frozen Stage 1 low-level omnidirectional policy (`arm1_omni_kinematic_scratch_seed_2026`) at 20 Hz.
-  * **Observation Space (42 dims):** 36-ray 2D simulated LiDAR ray-caster ($[-100^\circ, +100^\circ]$, max range 3.0 m with simulated chassis pitch/roll tilt noise) + goal distance/heading error vector + IMU gyro $z$.
-  * **Action Space (3 dims):** $[v_x, v_y, \omega_z]$ velocity setpoints bounded to $[0.0, 0.25] \times [-0.08, 0.08] \times [-0.45, 0.45]$.
-  * **Objective:** Autonomous navigation through complex dynamic mazes and cluttered obstacle environments without manual heuristics.
+  Implemented hierarchical 4 Hz PPO navigator in Isaac Lab (`rospug_nav`, OpenUSD warehouse + 3-sided U-trap arena, 2.5 m LiDAR parity with Oradar MS200), stepping the frozen Stage 1 low-level policy at 20 Hz:
+  * **Architecture:** High-level actor runs at 4 Hz (`decimation = 30`, $\Delta t = 0.25\text{ s}$), outputting `[vx, vy, wz]` velocity setpoints; Stage 1 policy steps every `6` physics steps (`20 Hz` @ `120 Hz` PhysX).
+  * **Observation Space (48D Actor / 57D Asymmetric Critic):** 36-sector `2.5 m`-clipped LiDAR clearances (`[-100°, +100°]`) + 3 regional clearances (Front/Left/Right) + 3D IMU attitude (`roll, pitch, wz`) + current/previous `[vx, vy, wz]` commands.
+  * **Action Space (3 dims):** $[v_x, v_y, \omega_z]$ with speed-turn coupling and front-obstacle braking gate (`0.65 m -> 0.42 m`).
+  * **Deployment:** Exported to `highlevel_nav_policy.onnx` in `rospug-cpg-rl` and integrated into `pug_highlevel_controller.py` / `pug_highlevel_nav.launch` (with clear-corridor deadband filter and `yaw_trim=-0.07`, `k_yaw_rate=0.30`).
 
 
 ---
