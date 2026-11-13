@@ -547,12 +547,12 @@ class RospugNavEnvCfg(DirectRLEnvCfg):
     pmtg_hip_command_limit: float = 0.15
     pmtg_roll_comp_gain: float = 0.35
     pmtg_calf_amp_min: float = 0.38
-    pmtg_calf_amp_max_front: float = 0.55
-    pmtg_calf_amp_max_rear: float = 0.45
+    pmtg_calf_amp_max_front: float = 0.46
+    pmtg_calf_amp_max_rear: float = 0.75
     pmtg_calf_stance_amp_max: float = 0.35
     pmtg_calf_stance_ctrl_limit: float = 0.20
-    pmtg_calf_swing_ctrl_limit_front: float = 0.38
-    pmtg_calf_swing_ctrl_limit_rear: float = 0.32
+    pmtg_calf_swing_ctrl_limit_front: float = 0.30
+    pmtg_calf_swing_ctrl_limit_rear: float = 0.50
     ctrl_delay_range_ms: tuple[float, float] = (16.5, 40.0)
     plant_delay_mode: str = "nominal_delay"
     observer_receives_delayed_target: bool = False

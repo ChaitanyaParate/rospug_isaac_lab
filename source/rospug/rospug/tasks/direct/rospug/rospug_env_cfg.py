@@ -134,17 +134,19 @@ class RospugEnvCfg(DirectRLEnvCfg):
     )
     # At 0.38 rad minimum, action=0.0 → 0.40 rad (1.5 cm), action=+0.77 → 0.49 rad (2.5 cm).
     # Policy now only needs a ~6σ jump (not 10σ) to reach the clearance target.
-    pmtg_calf_amp_max_front: float = 0.55  # rad — provides clean ground clearance
+    # Raise rear swing stroke & limit within CALF_CTRL_SAFE_LIMITS (lb<=0.5199,
+    # rb<=0.6100) while moderating front so nose stays level and rear feet clear bumps.
+    pmtg_calf_amp_max_front: float = 0.46  # rad — moderated front clearance (peak swing <= 0.30 rad)
     pmtg_calf_amp_max_rear: float = (
-        0.45  # rad — stroke to clear floor without knee collision
+        0.75  # rad — raised rear stroke (at duty=0.60, 0.75*0.691=0.518 -> clipped at 0.50 rad)
     )
-    # Open waveform clamps so they don't choke the CPG peak before CALF_CTRL_SAFE_LIMITS:
+    # Asymmetric swing waveform clamps within CALF_CTRL_SAFE_LIMITS:
     pmtg_calf_stance_amp_max: float = 0.35
     pmtg_calf_stance_ctrl_limit: float = (
         0.20  # rad — matches hardware ground extension clamp
     )
-    pmtg_calf_swing_ctrl_limit_front: float = 0.38  # rad (safe limit is 0.45-0.60)
-    pmtg_calf_swing_ctrl_limit_rear: float = 0.32  # rad (safe limit is 0.51-0.61)
+    pmtg_calf_swing_ctrl_limit_front: float = 0.30  # rad (safe limit is 0.45-0.60; moderated front)
+    pmtg_calf_swing_ctrl_limit_rear: float = 0.50  # rad (safe limit is 0.5199 lb / 0.6100 rb)
     ctrl_delay_range_ms = (
         25.0,
         50.0,
