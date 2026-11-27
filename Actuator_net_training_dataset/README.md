@@ -24,7 +24,7 @@ Measured directly on the 1.65 kg Hiwonder ROSpug (Jetson Nano + STM32 `/dev/rrc`
 | **Stall Torque & Speed** | `2.94 N·m` @ 12 V, `10.47 rad/s` no-load | Clamps `effort_limit` and `velocity_limit` in `ROSPUG_CONFIG` |
 | **Closed-Loop Bandwidth** | `5.5 Hz` (`-3 dB` Bode); `~58°` lag @ 2 Hz | Constrains CPG step frequency and thigh swing amplitude |
 | **STM32 Single-Servo Poll RTT** | `20.00 ± 0.95 ms/joint` (`~241 ms` per 12-servo sweep) | Prevents 20 Hz closed-loop readback; motivates open-loop software observers |
-| **Step 0 Latency Law (`N=480`)** | $t_{50\%}(D) = 58.95\text{ ms} + 0.350\,D$ (`±1.2 ms` across calves, thighs, hips) | Grounds discrete `50 ms` (1-step @ 20 Hz) plant transport delay |
+| **Step 0 Latency Law (`N=480`)** | 50% rise time $t_{50}(D) = 58.95\text{ ms} + 0.350 D$ (`±1.2 ms` across calves, thighs, hips) | Grounds discrete `50 ms` (1-step @ 20 Hz) plant transport delay |
 | **Standing Load Effect** | Unchanged onset ($p=0.892$), `+27.7 ms` 50% rise time ($p=0.015$, excl. 9 stalls) | Explains slower stance/lift completion under chassis weight |
 | **Four-Bar Linkage Play** | `3°–5°` upward vs. downward sweep separation (`0.087 rad` max) | Dominates sub-degree differences among calibrated observer models |
 | **Standing Sweep Telemetry** | `7,200` steps across 12 joints (loaded/sagged voltage) | Empirical data source for torque-proxy supervised ActuatorNet training |
