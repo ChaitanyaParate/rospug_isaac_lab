@@ -63,7 +63,7 @@ To explain why substantial benchtop observer improvements failed to translate in
   * **Arm 4 (Treatment):** Fixed 50 ms discrete delay + Bilinear/Tustin 2nd-order observer ($\omega_n = 22.492\text{ rad/s}, \zeta = 0.889$).
   * **Arm 5 (Broad DR):** $\mathcal{U}[20.0, 80.0]\text{ ms}$ interpolated multi-step circular delay buffer + Nominal observer.
 * **Key Findings Across Sim, Bench, and Floor:**
-  1. **Uniform Hardware Dead Time:** 480 direct-SDK step trials give $t_{50\%}(D) = 58.95\text{ ms} + 0.350 D$ (`±1.2 ms` across calves, thighs, and hips).
+  1. **Uniform Hardware Dead Time:** 480 direct-SDK step trials give 50% rise time $t_{50}(D) = 58.95\text{ ms} + 0.350 D$ (`±1.2 ms` across calves, thighs, and hips).
   2. **All 16 Policies Converged:** Arm 4 achieved the lowest simulated straight-line yaw rate (`0.2083` vs. `0.2299 rad/s`, `-9.4%`) while broad 20–80 ms randomization (Arm 5) lowered total reward (`846.42` vs. `907.94`).
   3. **Why Bench Gains Vanished on Hardware:** On immediate post-write bench polls (`+14 ms`), the Tustin 2nd-order observer cut MAE by `50.6%–62.1%`, but at the actual 20 Hz deployment instant (`+50 ms`) it double-counts the 50 ms control tick — trailing the 40 ms 1st-order filter in air on three of four calves — while `84%–86%` rear knee clamp pinning, `3°–5°` four-bar linkage play, and `1.4–3.0×` between-seed variance masked physical differences (`p = 0.083–0.846`).
 

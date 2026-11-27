@@ -31,7 +31,7 @@ Designed to match the physical **Oradar MS200 2D LiDAR + IMU** pipeline in the c
 Both simulation (`rospug_nav_env.py`) and hardware deployment enforce shared kinematic envelopes:
 1. **Cruising Floor:** When front clearance $d_\text{front} \ge 0.50\text{ m}$, $v_x$ maps into `[0.12, 0.22] m/s`. Below `0.50 m`, the floor drops to `0.0 m/s` to permit pure in-place pivoting.
 2. **Speed-Turn Coupling Cap:**
-   $$v_{x,\text{cap}} = v_{x,\text{max}} \cdot \left(1.0 - 0.45 \cdot \frac{|\omega_z|}{\omega_{z,\text{max}}}\right), \quad v_{x,\text{max}} = 0.22\text{ m/s}, \; \omega_{z,\text{max}} = 0.35\text{ rad/s}$$
+   $$v_{x,\text{cap}} = v_{x,\text{max}} \cdot \left(1.0 - 0.45 \cdot \frac{|\omega_z|}{\omega_{z,\text{max}}}\right), \quad v_{x,\text{max}} = 0.22\text{ m/s}, \quad \omega_{z,\text{max}} = 0.35\text{ rad/s}$$
 3. **Front-Obstacle Braking Gate:** Linearly scales `front_vx_cap` from `0.22 m/s` down to `0.0 m/s` as $d_\text{front}$ shrinks from `0.65 m` to `0.42 m`, preventing nose-first wall impacts.
 
 ---

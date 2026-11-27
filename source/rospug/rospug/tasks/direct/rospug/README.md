@@ -31,8 +31,8 @@ Privileged **Critic state (`state_space = 20`)**: `true_lin_vel (3) + true_heigh
 Each leg `i` maintains a 2D limit-cycle oscillator (`cpg.py`) with $\theta_i = \text{atan2}(y_i, x_i)$, `period = 1.25 s`, `CPG_TROT_DUTY_FACTOR = 0.60`, and zero phase warp/extra lead:
 
 $$q^{\ast}_{\text{thigh},i} = \sigma_i^t \cdot \left(s_{\text{thigh},i} \cdot A^t_i \sin(\theta_i) + \Delta_{\text{thigh},i}\right)$$
-$$q^{\ast}_{\text{hip},i} = \sigma_i^h \cdot A^h_i \cdot \theta_{\text{hip},i} + q^{\ast}_{\text{hip\_yaw},i} + q^{\ast}_{\text{hip\_crab},i} + \text{roll}_{\text{comp}}$$
-$$q^{\ast}_{\text{calf},i} = \sigma_i^c \cdot \max\!\left(-L_{\text{stance}},\ A^c_i \cdot \theta_i - c_{\text{offset}}\right)$$
+$$q^{\ast}_{\text{hip},i} = \sigma_i^h \cdot A^h_i \cdot \theta_{\text{hip},i} + q^{\ast}_{\text{hip-yaw},i} + q^{\ast}_{\text{hip-crab},i} + \text{roll}_{\text{comp}}$$
+$$q^{\ast}_{\text{calf},i} = \sigma_i^c \cdot \max\left(-L_{\text{stance}},\ A^c_i \cdot \theta_i - c_{\text{offset}}\right)$$
 
 - **Asymmetric Calf Envelope:** Front calves (`pmtg_calf_amp_max_front = 0.46`, swing clip `0.30 rad`) avoid nose bounce while rear calves (`pmtg_calf_amp_max_rear = 0.75`, swing clip `0.50 rad`, stance clip `0.20 rad`) increase rear foot clearance within hardware-safe servo limits.
 - **Alphabetical Joint Indexing:** Isaac Lab sorts matching joint regexes alphabetically (`lb_calf`, `lb_joint`, ...). `rospug_env.py` builds a dynamic lookup dictionary from `joint_names.index()` at init so CPG indices never mismatch physics joints.
@@ -40,10 +40,10 @@ $$q^{\ast}_{\text{calf},i} = \sigma_i^c \cdot \max\!\left(-L_{\text{stance}},\ A
 ### Analytical Kinematic Steering & Lateral Crabbing Prior
 To overcome lateral rubber foot friction without collapsing PPO entropy, turning and crabbing kinematics are injected directly into `_cpg_to_joints()` while maintaining **100% action symmetry regularization** on the RL policy:
 
-- **Differential Thigh Stride:** $v_{\text{turn}} = k_{\text{yaw\_thigh}} \cdot \omega_z^{\text{cmd}} \cdot (v_{x,\text{cmd}} / v_{x,\text{nom}})$, with $\mathbf{s}_{\text{thigh}} = [1 - v_{\text{turn}}, 1 - v_{\text{turn}}, 1 + v_{\text{turn}}, 1 + v_{\text{turn}}]$ for `[LF, LB, RF, RB]`.
-- **Oncilla Hip Yaw Sweep:** $\mathbf{q}^{\ast}_{\text{hip\_yaw},i} = -k_{\text{yaw\_hip}} \cdot \omega_z^{\text{cmd}} \cdot \theta_{\text{thigh},i}$.
-- **Lateral Crabbing Prior:** $\mathbf{q}^{\ast}_{\text{hip\_crab},i} = +k_{\text{crab\_hip}} \cdot v_y^{\text{cmd}} \cdot \theta_{\text{thigh},i}$.
-- **Calibrated Gains:** $k_{\text{yaw\_thigh}} = 0.11$, $k_{\text{yaw\_hip}} = 0.08$, $k_{\text{crab\_hip}} = 1.50$, $v_{x,\text{nom}} = 0.20\text{ m/s}$.
+- **Differential Thigh Stride:** $v_{\text{turn}} = k_{\text{yaw-thigh}} \cdot \omega_z^{\text{cmd}} \cdot (v_{x,\text{cmd}} / v_{x,\text{nom}})$, with $\mathbf{s}_{\text{thigh}} = [1 - v_{\text{turn}}, 1 - v_{\text{turn}}, 1 + v_{\text{turn}}, 1 + v_{\text{turn}}]$ for `[LF, LB, RF, RB]`.
+- **Oncilla Hip Yaw Sweep:** $\mathbf{q}^{\ast}_{\text{hip-yaw},i} = -k_{\text{yaw-hip}} \cdot \omega_z^{\text{cmd}} \cdot \theta_{\text{thigh},i}$.
+- **Lateral Crabbing Prior:** $\mathbf{q}^{\ast}_{\text{hip-crab},i} = +k_{\text{crab-hip}} \cdot v_y^{\text{cmd}} \cdot \theta_{\text{thigh},i}$.
+- **Calibrated Gains:** $k_{\text{yaw-thigh}} = 0.11$, $k_{\text{yaw-hip}} = 0.08$, $k_{\text{crab-hip}} = 1.50$, $v_{x,\text{nom}} = 0.20\text{ m/s}$.
 - **Symmetry Contract:** Full `thigh_lateral_asym`, `hip_lateral_asym`, and `action_diag_asym` penalties remain active across all commands so the residual RL policy learns posture leveling and stabilization cleanly.
 
 ---
@@ -52,7 +52,7 @@ To overcome lateral rubber foot friction without collapsing PPO entropy, turning
 
 - **Observer Routing Invariant:** `observer_receives_delayed_target = False` — observers always consume the immediate command $u_k$ (matching hardware `pug_rl_node.py`).
 - **Circular Multi-Step Delay Buffer:** Supports fractional continuous delays across steps ($s = \lfloor d \rfloor$, $f = d - s \in [0, 1)$):
-  $$\text{delayed\_target} = (1 - f)\,\mathbf{u}[k - s] + f\,\mathbf{u}[k - s - 1]$$
+  $$\text{delayed-target} = (1 - f)\mathbf{u}[k - s] + f\mathbf{u}[k - s - 1]$$
   Used across `nominal` ($\mathcal{U}[16.5, 40.0]\text{ ms}$), `matched_50ms` (`50 ms` fixed 1-step delay), and `broad_randomized` ($\mathcal{U}[20.0, 80.0]\text{ ms}$).
 - **Nominal 1st-Order Observer:** Exponential filter with $\tau = 40\text{ ms}$.
 - **Tustin 2nd-Order Observer (`Arm 4`):** Exact bilinear discretization of $H(s) = \frac{\omega_n^2}{s^2 + 2\zeta\omega_n s + \omega_n^2}$ at $20\text{ Hz}$ ($\omega_n = 22.492\text{ rad/s}, \zeta = 0.889$):
