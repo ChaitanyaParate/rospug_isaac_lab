@@ -7,7 +7,7 @@ This repository contains the simulation environments, GPU training pipelines, ac
 2. **Sim-to-Real Latency & Observer Study (Research Codebase):** Multi-seed factorial study (`Arm 1`–`Arm 5` × `N = 4` seeds) diagnosing STM32 polling bottlenecks, zero-order-hold (ZOH) identifiability, bench-to-deploy phase mismatch, and downstream clamp/linkage masking.
 3. **Stage 2B — Hierarchical 2D LiDAR Navigation (4 Hz):** A 4 Hz PPO high-level navigator (`rospug_nav`) commanding continuous $[v_x, v_y, \omega_z]$ velocity setpoints to the frozen 20 Hz Stage 1 policy across OpenUSD warehouse clutter and 3-sided U-trap arenas.
 
-> **Companion Hardware / ROS Deployment Repo:** [`ChaitanyaParate/rospug-cpg-rl`](https://github.com/ChaitanyaParate/rospug-cpg-rl)
+> **Companion Repositories:** **Sim-to-Real Hardware Deployment & Paper Benchmarks** (Jetson Nano ROS + Wi-Fi SLAM offload) → [`ChaitanyaParate/rospug-cpg-rl`](https://github.com/ChaitanyaParate/rospug-cpg-rl) | **Isaac Sim 6.0 Deployment** (ROS 2 Jazzy + SLAM / AMCL / live 2D A\*) → [`ChaitanyaParate/rospug-isaac-sim-deployment`](https://github.com/ChaitanyaParate/rospug-isaac-sim-deployment)
 
 ---
 
@@ -227,6 +227,18 @@ rospug/
 
 ---
 
+## Companion Repositories
+
+| Repository | Platform | Role in ROSpug Stack |
+| :--- | :--- | :--- |
+| [**`ChaitanyaParate/rospug_isaac_lab`**](https://github.com/ChaitanyaParate/rospug_isaac_lab) *(this repo)* | Isaac Lab (PhysX 5, GPU) | Massively-parallel Stage 1 CPG-RL & Stage 2B LiDAR RL training, `ActuatorNetMLP`, & ONNX export |
+| [**`ChaitanyaParate/rospug-isaac-sim-deployment`**](https://github.com/ChaitanyaParate/rospug-isaac-sim-deployment) | Isaac Sim 6.0 + ROS 2 Jazzy | Closed-loop simulation deployment, `slam_toolbox` mapping, `AMCL`, & live dynamic 2D A\* navigation |
+| [**`ChaitanyaParate/rospug-cpg-rl`**](https://github.com/ChaitanyaParate/rospug-cpg-rl) | Jetson Nano + ROS Melodic / Jazzy | Physical robot deployment, empirical actuator/observer latency benchmarks, paper datasets, & `laptop_nav/` Wi-Fi SLAM offload |
+
+Hardware platform built upon **[Hiwonder/ROSpug](https://github.com/Hiwonder/ROSpug)**.
+
+---
+
 ## References
 
 1. N. Rudin et al. / M. Mittal et al., **Isaac Lab**, [isaac-sim.github.io/IsaacLab](https://isaac-sim.github.io/IsaacLab/).
@@ -235,4 +247,4 @@ rospug/
 4. C. C.-Y. Hsu, C. Mendler-Dünner, and M. Hardt, *"Revisiting Design Choices in Proximal Policy Optimization,"* arXiv:2009.10897, 2020.
 5. Z. Fu et al., *"Visual CPG-RL: Learning Locomotion with CPG-Based Action Space,"* arXiv:2212.14400, 2022.
 6. SYNLOCO, *"CPG + RL Hybrid Locomotion,"* arXiv:2310.06606.
-7. [Hiwonder ROSpug Documentation](https://wiki.hiwonder.com/projects/ROSPug/en/latest/) & [ROSPug Hardware ROS Repo (`rospug-cpg-rl`)](https://github.com/ChaitanyaParate/rospug-cpg-rl).
+7. [Hiwonder ROSpug Documentation](https://wiki.hiwonder.com/projects/ROSPug/en/latest/), [ROSpug Hardware ROS Repo (`rospug-cpg-rl`)](https://github.com/ChaitanyaParate/rospug-cpg-rl), & [ROSpug Isaac Sim Deployment (`rospug-isaac-sim-deployment`)](https://github.com/ChaitanyaParate/rospug-isaac-sim-deployment).
