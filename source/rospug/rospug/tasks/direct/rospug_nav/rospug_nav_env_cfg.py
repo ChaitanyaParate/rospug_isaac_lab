@@ -354,12 +354,93 @@ def three_sided_trap_terrain(
     return meshes_list, origin
 
 
+def narrow_hallway_terrain(
+    difficulty: float, cfg: "NarrowHallwayTerrainCfg"
+) -> tuple[list["trimesh.Trimesh"], np.ndarray]:
+    """Dedicated sub-terrain with long straight narrow hallways (~0.77m to 1.01m wide,
+    ~30cm nominal clearance on each side of the 0.24m wide robot), a 90-deg corner,
+    and a parallel secondary narrow corridor inside the outer arena."""
+    import trimesh
+    from isaaclab.terrains.trimesh.utils import make_plane
+
+    meshes_list: list[trimesh.Trimesh] = []
+    sx, sy = cfg.size
+    cx_tile, cy_tile = 0.5 * sx, 0.5 * sy
+
+    ground_plane = make_plane(cfg.size, height=0.0, center_zero=False)
+    meshes_list.append(ground_plane)
+
+    # Perimeter walls
+    wall_h = 0.60
+    wall_t = 0.12
+    for ex, ey, tx, ty in [
+        (sx, wall_t, 0.5 * sx, sy - 0.5 * wall_t),
+        (sx, wall_t, 0.5 * sx, 0.5 * wall_t),
+        (wall_t, sy, sx - 0.5 * wall_t, 0.5 * sy),
+        (wall_t, sy, 0.5 * wall_t, 0.5 * sy),
+    ]:
+        meshes_list.append(
+            trimesh.creation.box(
+                extents=(ex, ey, wall_h),
+                transform=trimesh.transformations.translation_matrix([tx, ty, 0.5 * wall_h]),
+            )
+        )
+
+    # Hallway width narrows with curriculum: 1.01m (diff=0.1) -> 0.84m (diff=0.67, ~30cm/side) -> 0.77m (diff=0.9)
+    w = float(1.04 - 0.30 * difficulty)
+    wt = 0.14
+    wh = 0.58
+    y1 = -1.10
+    turn_sign = 1.0 if np.random.rand() < 0.5 else -1.0
+    hall_yaw = float(np.random.uniform(-np.pi, np.pi))
+
+    # Build L-shaped main hallway (4.8m leg-1 + 3.2m leg-2) and secondary narrow corridor in local coords
+    local_boxes: list[tuple[float, float, float, float]] = [
+        # Leg 1 outer (bottom) wall
+        (4.8 + wt, wt, 0.5 * wt, y1 - 0.5 * w - 0.5 * wt),
+        # Leg 1 inner (top) wall stopping cleanly at inner corner x = 2.4 - w
+        (4.8 - w, wt, -0.5 * w, y1 + 0.5 * w + 0.5 * wt),
+        # Leg 2 outer (right) wall running 3.2m
+        (wt, 3.2, 2.4 + 0.5 * wt, (y1 - 0.5 * w) + 1.6),
+        # Leg 2 inner (left) wall starting cleanly at inner corner y = y1 + 0.5 * w
+        (wt, 3.2 - w, 2.4 - w - 0.5 * wt, y1 + 1.6),
+    ]
+
+    # Secondary parallel narrow corridor (2.3m long, width w + 0.04m) in the opposite quadrant
+    w2 = w + 0.04
+    y2 = 1.30
+    x2 = -1.15
+    local_boxes.extend([
+        (2.30, wt, x2, y2 - 0.5 * w2 - 0.5 * wt),
+        (2.30, wt, x2, y2 + 0.5 * w2 + 0.5 * wt),
+    ])
+
+    rot_m = trimesh.transformations.rotation_matrix(hall_yaw, [0.0, 0.0, 1.0])
+    trans_m = trimesh.transformations.translation_matrix([cx_tile, cy_tile, 0.0])
+    full_tf = trans_m @ rot_m
+
+    for lx, ly, bx, by in local_boxes:
+        box_mesh = trimesh.creation.box(
+            extents=(lx, ly, wh),
+            transform=trimesh.transformations.translation_matrix([bx, by * turn_sign, 0.5 * wh]),
+        )
+        box_mesh.apply_transform(full_tf)
+        meshes_list.append(box_mesh)
+
+    # Spawn centered cleanly inside Leg 1 at local (-0.80, y1 * turn_sign), >= 0.385m from either wall
+    spawn_local = np.array([-0.80, y1 * turn_sign, 0.0, 1.0], dtype=np.float64)
+    spawn_world = full_tf @ spawn_local
+    origin = np.array([spawn_world[0], spawn_world[1], 0.0], dtype=np.float64)
+
+    return meshes_list, origin
+
+
 @configclass
 class IndustrialWarehouseTerrainCfg(SubTerrainBaseCfg):
     """Sub-terrain configuration that embeds NVIDIA OpenUSD Industrial Pack obstacles."""
 
     function = industrial_warehouse_terrain
-    proportion: float = 0.45
+    proportion: float = 0.30
     size: tuple[float, float] = (8.0, 8.0)
     platform_width: float = 1.6
     num_obstacles_start: int = 4
@@ -367,11 +448,21 @@ class IndustrialWarehouseTerrainCfg(SubTerrainBaseCfg):
 
 
 @configclass
+class NarrowHallwayTerrainCfg(SubTerrainBaseCfg):
+    """Dedicated sub-terrain configuration with narrow straight corridors & L-turns (~30cm side clearance)."""
+
+    function = narrow_hallway_terrain
+    proportion: float = 0.25
+    size: tuple[float, float] = (8.0, 8.0)
+    platform_width: float = 1.0
+
+
+@configclass
 class ThreeSidedTrapTerrainCfg(SubTerrainBaseCfg):
     """Dedicated sub-terrain configuration with 3-sided U-shaped dead-end blocks."""
 
     function = three_sided_trap_terrain
-    proportion: float = 0.25
+    proportion: float = 0.20
     size: tuple[float, float] = (8.0, 8.0)
     platform_width: float = 1.4
 
@@ -391,19 +482,24 @@ ROSPUG_NAV_TERRAIN_CFG = TerrainGeneratorCfg(
     difficulty_range=(0.1, 0.9),
     sub_terrains={
         "industrial_usd_warehouse": IndustrialWarehouseTerrainCfg(
-            proportion=0.45,
+            proportion=0.30,
             size=(8.0, 8.0),
             platform_width=1.6,
             num_obstacles_start=4,
             num_obstacles_end=11,
         ),
-        "three_sided_trap_arena": ThreeSidedTrapTerrainCfg(
+        "narrow_hallway_arena": NarrowHallwayTerrainCfg(
             proportion=0.25,
+            size=(8.0, 8.0),
+            platform_width=1.0,
+        ),
+        "three_sided_trap_arena": ThreeSidedTrapTerrainCfg(
+            proportion=0.20,
             size=(8.0, 8.0),
             platform_width=1.4,
         ),
         "repeated_boxes": MeshRepeatedBoxesTerrainCfg(
-            proportion=0.15,
+            proportion=0.125,
             size=(8.0, 8.0),
             platform_width=1.6,
             platform_height=0.0,
@@ -422,7 +518,7 @@ ROSPUG_NAV_TERRAIN_CFG = TerrainGeneratorCfg(
             ),
         ),
         "repeated_pillars": MeshRepeatedCylindersTerrainCfg(
-            proportion=0.15,
+            proportion=0.125,
             size=(8.0, 8.0),
             platform_width=1.6,
             platform_height=0.0,
@@ -488,7 +584,7 @@ class RospugNavSceneCfg(InteractiveSceneCfg):
             horizontal_fov_range=(-100.0, 100.0),
             horizontal_res=200.0 / 179.0,  # Exactly 180 rays in [-100 deg, +100 deg]
         ),
-        max_distance=2.5,
+        max_distance=3.5,
         mesh_prim_paths=["/World/ground"],
         debug_vis=False,
     )
@@ -505,7 +601,7 @@ class RospugNavEnvCfg(DirectRLEnvCfg):
     low_level_decimation: int = 6
     high_level_decimation: int = 5
     decimation: int = 30  # 6 * 5 = 30 physics substeps per high-level step (4 Hz)
-    episode_length_s: float = 40.0  # Walk 40 seconds continuously; terminate if crashed into wall/obstacle
+    episode_length_s: float = 120.0  # Walk 120 seconds continuously; terminate if crashed into wall/obstacle
 
     # ── Spaces ────────────────────────────────────────────────────────────────
     # High-level action space = 3: [a_vx, a_vy, a_wz] mapped to [cmd_vx, cmd_vy, cmd_wz]
@@ -568,14 +664,19 @@ class RospugNavEnvCfg(DirectRLEnvCfg):
     stationary_cmd_thresh: tuple[float, float, float] = (0.02, 0.015, 0.05)
 
     # ── High-Level Action Bounds (Safe Hardware Envelope) ─────────────────────
-    min_cruise_vx: float = 0.12  # Minimum forward walking speed when front is clear (>= 0.50m)
+    # Full smooth envelope: vx in [0.0, 0.22], vy in [-0.08, +0.08], wz in [-0.35, +0.35].
+    # Soft-shrinkage deadbands allow exact zeros on unused axes (e.g. (0.20,0,0), (0,0,0.30), (0,-0.08,0))
+    # while preserving smooth continuous multi-axis combinations whenever needed.
     max_cmd_vx: float = 0.22
-    max_cmd_vy: float = 0.06
+    max_cmd_vy: float = 0.08
     max_cmd_wz: float = 0.35
-    cmd_ema_alpha: float = 0.65  # Smooth command filter across 4 Hz steps
+    cmd_ema_alpha: float = 0.78  # Responsive command filter across 4 Hz steps
+    vx_deadband_u: float = 0.10  # Maps u_vx <= 0.10 cleanly to 0.0; smooth ramp to 1.0 above
+    vy_deadband_u: float = 0.18  # Maps |u_vy| <= 0.18 cleanly to 0.0; smooth ramp to ±1.0 above
+    wz_deadband_u: float = 0.15  # Maps |u_wz| <= 0.15 cleanly to 0.0; smooth ramp to ±1.0 above
 
     # ── 2D LiDAR Processing & Domain Randomization ────────────────────────────
-    lidar_max_dist: float = 2.5
+    lidar_max_dist: float = 3.5
     lidar_min_dist: float = 0.12
     lidar_num_rays: int = 180
     lidar_num_sectors: int = 36
@@ -586,21 +687,26 @@ class RospugNavEnvCfg(DirectRLEnvCfg):
     # ── Crash & Stability Thresholds ──────────────────────────────────────────
     collision_dist_threshold: float = 0.22  # Terminate if LiDAR clearance < 0.22m (crashed into wall/obstacle)
     caution_dist_threshold: float = 0.60
+    front_caution_dist: float = 0.60        # Front cone caution zone (< 0.60m)
+    side_caution_dist: float = 0.32         # Side caution zone (< 0.32m; safe inside 0.84m hallway!)
     max_roll_pitch: float = 0.40
 
-    # ── Stage 2B 40-Second Obstacle-Avoidance Reward Scales (Option B + Un-Hackable 3-Side Escape) ────
-    rew_scale_forward_vel: float = 12.0     # Dominant reward for brisk forward walking (~0.18-0.22 m/s) when path is clear
-    rew_scale_clearance: float = 0.30       # Mild incentive for safe margin (prevent farming reward by idling)
-    rew_scale_obstacle_prox: float = -3.0   # Exponential penalty when any obstacle enters caution zone (<0.60m)
-    rew_scale_forward_hazard: float = -3.5  # Penalize high forward vx when front cone (< ±22 deg) is blocked (<0.65m)
-    rew_scale_trap_block: float = -1.2      # Urgency cost per step while inside a 3-sided block (eliminated upon escape)
-    rew_scale_trap_hesitation: float = -2.0 # Penalize hesitating (|cmd_wz| < 0.30) when blocked on 3 sides
+    # ── Stage 2B Obstacle-Avoidance, Narrow-Hallway & Decisive Command Rewards ──
+    rew_scale_forward_vel: float = 12.0      # Dominant reward for brisk forward walking (~0.18-0.22 m/s) when front is open
+    rew_scale_clearance: float = 0.30        # Corridor-safe clearance bonus weighted toward front/open path
+    rew_scale_obstacle_prox: float = -3.0    # Penalty when front (<0.60m) or side (<0.32m) enters tight caution zone
+    rew_scale_forward_hazard: float = -3.5   # Penalize high forward vx when front cone (< ±22 deg) is blocked (<0.65m)
+    rew_scale_trap_block: float = -1.2       # Urgency cost per step while inside a 3-sided block (eliminated upon escape)
+    rew_scale_trap_hesitation: float = -2.0  # Penalize hesitating (|cmd_wz| < 0.30) when blocked on 3 sides
     rew_scale_front_hesitation: float = -1.2 # Penalize weak turning (|cmd_wz| < 0.25) when front wall is close (<0.62m)
-    rew_scale_trap_escape: float = 2.5      # Potential-based Δmin_front_clr progress when turning out of blockage (<0.80m)
-    rew_scale_stall: float = -4.0           # Penalize stalling / slow vx when front path is open (>0.65m)
-    rew_scale_orientation: float = -2.0     # Penalize body roll & pitch (keeps chassis level and stable)
-    rew_scale_straight_yaw: float = -1.5    # Penalize unnecessary yaw spinning when front path is wide open (>0.90m)
-    rew_scale_straight_vy: float = -0.50    # Penalize unnecessary lateral crab-walking in open space
-    rew_scale_cmd_smooth: float = -0.50     # Penalize jerky command jumps ||c_t - c_{t-1}||^2
-    rew_scale_collision: float = -20.0      # Terminal penalty for crashing into a wall/obstacle or falling
-    rew_scale_alive: float = 0.40           # Survival bonus strictly for healthy open-corridor walking
+    rew_scale_trap_escape: float = 2.5       # Potential-based Δmin_front_clr progress when turning out of blockage (<0.80m)
+    rew_scale_stall: float = -4.0            # Penalize stalling when path is open and aligned (>0.65m)
+    rew_scale_corridor_center: float = 1.2   # Reward lateral centering & straight alignment inside narrow hallways
+    rew_scale_orientation: float = -2.0      # Penalize body roll & pitch (keeps chassis level and stable)
+    rew_scale_straight_yaw: float = -1.5     # Penalize unnecessary yaw spinning when front path & corridor are aligned
+    rew_scale_straight_vy: float = -0.60     # Penalize unnecessary lateral crab-walking in open/aligned space
+    rew_scale_sign_flip: float = -0.80       # Penalize rapid left-right / lateral dithering (sign reversals)
+    rew_scale_axis_parsimony: float = -0.35  # Mild penalty on tiny residual command leakage across inactive axes
+    rew_scale_cmd_smooth: float = -0.40      # Penalize jerky command jumps ||c_t - c_{t-1}||^2 (lets decisive pivots start cleanly)
+    rew_scale_collision: float = -20.0       # Terminal penalty for crashing into a wall/obstacle or falling
+    rew_scale_alive: float = 0.40            # Survival bonus strictly for healthy open/corridor walking
