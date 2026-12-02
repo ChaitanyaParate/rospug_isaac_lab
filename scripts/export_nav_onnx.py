@@ -57,7 +57,7 @@ def export_nav_policy(checkpoint_path: str, output_dir: str, verbose: bool = Fal
     # High-level actor architecture: 48 obs -> [256, 128, 64] -> 3 actions
     obs = TensorDict({"policy": torch.zeros(1, 48)}, batch_size=[1])
     obs_groups = {"actor": ["policy"]}
-    dist_cfg = {"class_name": "GaussianDistribution", "init_std": 0.8}
+    dist_cfg = {"class_name": "GaussianDistribution", "init_std": 0.7}
 
     actor = MLPModel(
         obs=obs,

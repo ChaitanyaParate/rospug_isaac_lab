@@ -61,6 +61,7 @@ class RospugNavEnv(DirectRLEnv):
         self.prev_actions_hl = torch.zeros_like(self.actions_hl)
         self.current_cmd_vel = torch.zeros(self.num_envs, 3, device=self.device)
         self.prev_cmd_vel = torch.zeros(self.num_envs, 3, device=self.device)
+        self.last_s_cmd = torch.zeros(self.num_envs, 3, device=self.device)
 
         # Cumulative distance walked per episode (for telemetry & evaluation)
         self.prev_root_pos_xy = torch.zeros(self.num_envs, 2, device=self.device)
@@ -191,17 +192,27 @@ class RospugNavEnv(DirectRLEnv):
         self.actions_hl = actions.clone()
         self.prev_cmd_vel = self.current_cmd_vel.clone()
 
-        # Action mapping:
-        # When front path is open (min_front_clr >= 0.50m), enforce min_cruise_vx (0.12 m/s)
-        # so the policy cannot stall at vx=0.0; only allow stopping/pivoting when blocked (<0.50m).
-        min_vx = torch.where(
-            self.min_front_clr >= 0.50,
-            torch.full_like(self.min_front_clr, self.cfg.min_cruise_vx),
-            torch.zeros_like(self.min_front_clr),
-        )
-        raw_vx = min_vx + 0.5 * (torch.tanh(self.actions_hl[:, 0]) + 1.0) * (self.cfg.max_cmd_vx - min_vx)
-        target_vy = torch.tanh(self.actions_hl[:, 1]) * self.cfg.max_cmd_vy
-        target_wz = torch.tanh(self.actions_hl[:, 2]) * self.cfg.max_cmd_wz
+        # Continuous soft-shrinkage action mapping across the full hardware envelope:
+        #   vx in [0.0, max_cmd_vx], vy in [-max_cmd_vy, +max_cmd_vy], wz in [-max_cmd_wz, +max_cmd_wz]
+        # Deadbands map small residual tanh outputs cleanly to exact 0.0 while keeping
+        # smooth monotonic multi-axis blending above the deadband thresholds.
+        u_vx = 0.5 * (torch.tanh(self.actions_hl[:, 0]) + 1.0)
+        d_vx = self.cfg.vx_deadband_u
+        s_vx = torch.clamp((u_vx - d_vx) / (1.0 - d_vx), 0.0, 1.0)
+
+        u_vy = torch.tanh(self.actions_hl[:, 1])
+        d_vy = self.cfg.vy_deadband_u
+        s_vy = torch.sign(u_vy) * torch.clamp((torch.abs(u_vy) - d_vy) / (1.0 - d_vy), 0.0, 1.0)
+
+        u_wz = torch.tanh(self.actions_hl[:, 2])
+        d_wz = self.cfg.wz_deadband_u
+        s_wz = torch.sign(u_wz) * torch.clamp((torch.abs(u_wz) - d_wz) / (1.0 - d_wz), 0.0, 1.0)
+
+        self.last_s_cmd = torch.stack([s_vx, s_vy, s_wz], dim=-1)
+
+        raw_vx = s_vx * self.cfg.max_cmd_vx
+        target_vy = s_vy * self.cfg.max_cmd_vy
+        target_wz = s_wz * self.cfg.max_cmd_wz
 
         # Kinematic speed-turn coupling: smoothly reduce forward speed during sharp turns
         # so the robot does not roll or skid when executing high yaw rates
@@ -562,42 +573,51 @@ class RospugNavEnv(DirectRLEnv):
     # ── Rewards & Terminations ────────────────────────────────────────────────
 
     def _get_rewards(self) -> torch.Tensor:
+        # Pure LiDAR narrow-hallway detection (±20 deg center open while ±70..120 deg sides flank close walls)
+        center_front_clr = torch.min(self.lidar_sectors[:, 16:20], dim=-1)[0]
+        lat_left = torch.min(self.lidar_sectors[:, 25:30], dim=-1)[0]
+        lat_right = torch.min(self.lidar_sectors[:, 6:11], dim=-1)[0]
+        in_hallway = (lat_left < 0.75) & (lat_right < 0.75) & (center_front_clr > 0.75)
+        in_hallway_f = in_hallway.float()
+        eff_front_clr = torch.where(in_hallway, center_front_clr, self.min_front_clr)
+
         # 1. Forward velocity reward: reward mean forward progress across the 250ms step when front is clear
         lin_vel_x = self.mean_lin_vel_x
-        front_safety_weight = torch.clamp((self.min_front_clr - 0.45) / 1.0, 0.0, 1.0)
+        front_safety_weight = torch.clamp((eff_front_clr - 0.45) / 1.0, 0.0, 1.0)
         rew_forward_vel = self.cfg.rew_scale_forward_vel * lin_vel_x * front_safety_weight
 
-        # 2. Clearance reward: encourage maintaining safe margin from obstacles/walls
-        norm_clr = torch.clamp(self.raw_lidar_min / 1.5, 0.0, 1.0)
+        # 2. Corridor-safe clearance reward: weights front openness plus bounded lateral margin (0.42m target)
+        front_clr_norm = torch.clamp(eff_front_clr / 1.5, 0.0, 1.0)
+        min_side_clr = torch.minimum(self.min_left_clr, self.min_right_clr)
+        side_clr_norm = torch.clamp(min_side_clr / 0.42, 0.0, 1.0)
+        norm_clr = 0.65 * front_clr_norm + 0.35 * side_clr_norm
         rew_clearance = self.cfg.rew_scale_clearance * norm_clr
 
-        # 3. Obstacle Proximity Penalty: exponential barrier inside caution threshold (0.60m)
-        prox_dist = torch.clamp(self.raw_lidar_min, min=0.0, max=self.cfg.caution_dist_threshold)
-        prox_penalty = torch.exp(-prox_dist / 0.18) * (self.raw_lidar_min < self.cfg.caution_dist_threshold).float()
-        rew_obstacle_prox = self.cfg.rew_scale_obstacle_prox * prox_penalty
+        # 3. Directional Obstacle Proximity Penalty:
+        # Front caution (< 0.60m) + tight side caution (< 0.32m), safe inside ~0.84m hallways when centered
+        front_prox_dist = torch.clamp(eff_front_clr, min=0.0, max=self.cfg.front_caution_dist)
+        front_prox_pen = torch.exp(-front_prox_dist / 0.18) * (eff_front_clr < self.cfg.front_caution_dist).float()
+        side_prox_dist = torch.clamp(min_side_clr, min=0.0, max=self.cfg.side_caution_dist)
+        side_prox_pen = torch.exp(-side_prox_dist / 0.12) * (min_side_clr < self.cfg.side_caution_dist).float()
+        rew_obstacle_prox = self.cfg.rew_scale_obstacle_prox * torch.maximum(front_prox_pen, side_prox_pen)
 
-        # 4. Forward Hazard Penalty: penalize commanding high forward vx when front sector (< ±22 deg) is blocked
-        hazard = (self.min_front_clr < 0.65).float() * (self.current_cmd_vel[:, 0] / max(self.cfg.max_cmd_vx, 1e-4))
+        # 4. Forward Hazard Penalty: penalize commanding high forward vx when front path is blocked
+        hazard = (eff_front_clr < 0.65).float() * (self.current_cmd_vel[:, 0] / max(self.cfg.max_cmd_vx, 1e-4))
         rew_forward_hazard = self.cfg.rew_scale_forward_hazard * hazard
 
         # 4b. 3-Sided Trap Escape Shaping (Un-hackable Potential + Urgency):
-        # - Being inside a 3-sided dead-end (Front < 0.70m, Left < 0.85m, Right < 0.85m) carries a
-        #   negative urgency cost (rew_scale_trap_block < 0) so the robot never seeks traps.
-        # - Failing to pivot decisively (|cmd_wz| < 0.30 rad/s) while trapped incurs an extra
-        #   hesitation penalty (rew_scale_trap_hesitation < 0).
-        # - Potential-based progress: expanding front clearance (delta min_front_clr > 0) while
-        #   facing an obstacle (prev_min_front_clr < 0.80m) is rewarded proportionally.
         three_side_blocked = (
             (self.min_front_clr < 0.70)
             & (self.min_left_clr < 0.85)
             & (self.min_right_clr < 0.85)
+            & (~in_hallway)
         ).float()
         yaw_deficit = torch.clamp(0.30 - torch.abs(self.current_cmd_vel[:, 2]), min=0.0) / 0.30
         rew_trap_block = self.cfg.rew_scale_trap_block * three_side_blocked
         rew_trap_hesitation = self.cfg.rew_scale_trap_hesitation * three_side_blocked * yaw_deficit
 
-        # Also encourage decisive turning when any front obstacle enters braking zone (< 0.62m)
-        front_only_blocked = ((self.min_front_clr < 0.62).float()) * (1.0 - three_side_blocked)
+        # Encourage decisive turning when any front obstacle enters braking zone (< 0.62m)
+        front_only_blocked = ((eff_front_clr < 0.62).float()) * (1.0 - three_side_blocked)
         front_yaw_deficit = torch.clamp(0.25 - torch.abs(self.current_cmd_vel[:, 2]), min=0.0) / 0.25
         rew_front_hesitation = self.cfg.rew_scale_front_hesitation * front_only_blocked * front_yaw_deficit
 
@@ -607,21 +627,53 @@ class RospugNavEnv(DirectRLEnv):
         rew_trap_opening = self.cfg.rew_scale_trap_escape * front_clr_delta * was_blocked_front
         rew_trap_escape = rew_trap_block + rew_trap_hesitation + rew_front_hesitation + rew_trap_opening
 
-        # 5. Anti-Stall Penalty: penalize slow walking or low vx command when front path is open (>0.65m)
-        open_corridor = (self.min_front_clr > 0.65).float()
+        # 5. Anti-Stall Penalty: penalize stalling when path ahead is open (>0.65m and aligned in hallways)
+        open_corridor = (eff_front_clr > 0.65).float() * torch.maximum(
+            (self.min_front_clr >= 0.50).float(), in_hallway_f
+        )
         stall_deficit = torch.clamp(0.06 - lin_vel_x, min=0.0) + torch.clamp(0.16 - self.current_cmd_vel[:, 0], min=0.0)
         rew_stall = self.cfg.rew_scale_stall * stall_deficit * open_corridor
+
+        # 5b. Narrow-Hallway Centering & Straight-Line Alignment Bonus
+        center_err = torch.abs(lat_left - lat_right)
+        center_score = torch.clamp(1.0 - center_err / 0.25, 0.0, 1.0)
+        straight_score = torch.exp(-torch.square(self.current_cmd_vel[:, 2] / 0.12))
+        forward_score = torch.clamp(lin_vel_x / 0.15, 0.0, 1.0)
+        rew_corridor_center = (
+            self.cfg.rew_scale_corridor_center * in_hallway_f * center_score * straight_score * forward_score
+        )
 
         # 6. Orientation Stability Penalty: penalize roll and pitch tilts to keep chassis flat & stable
         grav = to_tensor(self.robot.data.projected_gravity_b)
         rew_orientation = self.cfg.rew_scale_orientation * torch.sum(torch.square(grav[:, :2]), dim=-1)
 
-        # 7. Straight Path Yaw & Lateral Velocity Penalties: walk straight without crab-walking when open
-        open_front = (self.min_front_clr > 0.90).float()
+        # 7. Straight Path Yaw & Lateral Velocity Penalties: commit cleanly to vx=(0.20, 0, 0) when aligned
+        hallway_centered = in_hallway & (center_err < 0.10)
+        open_front = ((self.min_front_clr > 0.90) | hallway_centered).float()
         rew_straight_yaw = self.cfg.rew_scale_straight_yaw * torch.square(self.current_cmd_vel[:, 2]) * open_front
-        clear_sides = ((self.min_front_clr > 0.85) & (self.min_left_clr > 0.65) & (self.min_right_clr > 0.65)).float()
+        clear_sides = (
+            ((self.min_front_clr > 0.85) & (self.min_left_clr > 0.65) & (self.min_right_clr > 0.65))
+            | hallway_centered
+        ).float()
         vy_norm_sq = torch.square(self.current_cmd_vel[:, 1] / max(self.cfg.max_cmd_vy, 1e-4))
         rew_straight_vy = self.cfg.rew_scale_straight_vy * vy_norm_sq * (0.15 + 0.85 * clear_sides)
+
+        # 7b. Decisive Direction Consistency & Axis Parsimony
+        vy_flip = ((self.current_cmd_vel[:, 1] * self.prev_cmd_vel[:, 1]) < -1e-4).float() * (
+            torch.minimum(torch.abs(self.current_cmd_vel[:, 1]), torch.abs(self.prev_cmd_vel[:, 1]))
+            / max(self.cfg.max_cmd_vy, 1e-4)
+        )
+        wz_flip = ((self.current_cmd_vel[:, 2] * self.prev_cmd_vel[:, 2]) < -1e-4).float() * (
+            torch.minimum(torch.abs(self.current_cmd_vel[:, 2]), torch.abs(self.prev_cmd_vel[:, 2]))
+            / max(self.cfg.max_cmd_wz, 1e-4)
+        )
+        rew_sign_flip = self.cfg.rew_scale_sign_flip * (vy_flip + wz_flip) * valid_step
+
+        # Bounded micro-leakage bump: zero at exact deadband (0.0) and zero when committed (|s| >= 0.35),
+        # peaking on wishy-washy sub-threshold drift so unused axes drop into deadband cleanly.
+        t_micro = torch.clamp(torch.abs(self.last_s_cmd) / 0.35, 0.0, 1.0)
+        micro_leak = 4.0 * t_micro * (1.0 - t_micro)
+        rew_axis_parsimony = self.cfg.rew_scale_axis_parsimony * torch.sum(micro_leak, dim=-1)
 
         # 8. Command Smoothness Penalty
         cmd_diff = torch.norm(self.current_cmd_vel - self.prev_cmd_vel, dim=-1)
@@ -631,9 +683,8 @@ class RospugNavEnv(DirectRLEnv):
         collision = self._last_termination_masks["collision"].float()
         rew_collision = self.cfg.rew_scale_collision * collision
 
-        # 10. Active 40-Second Survival Bonus: strictly awarded when actively walking in open space
-        # (never awarded for parking/spinning in front of a wall)
-        active_mask = ((lin_vel_x > 0.04) & (self.current_cmd_vel[:, 0] > 0.14) & (self.min_front_clr >= 0.65)).float()
+        # 10. Active 40-Second Survival Bonus: strictly awarded when actively walking in open/corridor space
+        active_mask = ((lin_vel_x > 0.04) & (self.current_cmd_vel[:, 0] > 0.14) & (eff_front_clr >= 0.65)).float()
         alive = (1.0 - self.reset_terminated.float()) * active_mask
         rew_alive = self.cfg.rew_scale_alive * alive
 
@@ -644,15 +695,34 @@ class RospugNavEnv(DirectRLEnv):
             + rew_forward_hazard
             + rew_trap_escape
             + rew_stall
+            + rew_corridor_center
             + rew_orientation
             + rew_straight_yaw
             + rew_straight_vy
+            + rew_sign_flip
+            + rew_axis_parsimony
             + rew_cmd_smooth
             + rew_collision
             + rew_alive
         )
 
         # Extras logging for TensorBoard
+        pure_straight = (
+            (self.current_cmd_vel[:, 0] > 0.12)
+            & (self.current_cmd_vel[:, 1].abs() < 1e-4)
+            & (self.current_cmd_vel[:, 2].abs() < 1e-4)
+        ).float()
+        pure_turn = (
+            (self.current_cmd_vel[:, 0] < 1e-4)
+            & (self.current_cmd_vel[:, 1].abs() < 1e-4)
+            & (self.current_cmd_vel[:, 2].abs() > 0.10)
+        ).float()
+        pure_strafe = (
+            (self.current_cmd_vel[:, 0] < 1e-4)
+            & (self.current_cmd_vel[:, 1].abs() > 0.02)
+            & (self.current_cmd_vel[:, 2].abs() < 1e-4)
+        ).float()
+
         self.extras["log"] = {
             "nav/rew_forward_vel": rew_forward_vel.mean().item(),
             "nav/rew_clearance": rew_clearance.mean().item(),
@@ -660,9 +730,12 @@ class RospugNavEnv(DirectRLEnv):
             "nav/rew_forward_hazard": rew_forward_hazard.mean().item(),
             "nav/rew_trap_escape": rew_trap_escape.mean().item(),
             "nav/rew_stall": rew_stall.mean().item(),
+            "nav/rew_corridor_center": rew_corridor_center.mean().item(),
             "nav/rew_orientation": rew_orientation.mean().item(),
             "nav/rew_straight_yaw": rew_straight_yaw.mean().item(),
             "nav/rew_straight_vy": rew_straight_vy.mean().item(),
+            "nav/rew_sign_flip": rew_sign_flip.mean().item(),
+            "nav/rew_axis_parsimony": rew_axis_parsimony.mean().item(),
             "nav/rew_cmd_smooth": rew_cmd_smooth.mean().item(),
             "nav/rew_collision": rew_collision.mean().item(),
             "nav/rew_alive": rew_alive.mean().item(),
@@ -671,6 +744,10 @@ class RospugNavEnv(DirectRLEnv):
             "nav/cmd_vx_mean": self.current_cmd_vel[:, 0].mean().item(),
             "nav/cmd_vy_mean": self.current_cmd_vel[:, 1].mean().item(),
             "nav/cmd_wz_mean": self.current_cmd_vel[:, 2].abs().mean().item(),
+            "nav/in_hallway_frac": in_hallway_f.mean().item(),
+            "nav/pure_straight_frac": pure_straight.mean().item(),
+            "nav/pure_turn_frac": pure_turn.mean().item(),
+            "nav/pure_strafe_frac": pure_strafe.mean().item(),
             "nav/distance_walked_mean": self.episode_distance_walked.mean().item(),
         }
 
@@ -727,8 +804,9 @@ class RospugNavEnv(DirectRLEnv):
         self.actions_hl[env_ids] = 0.0
         self.prev_actions_hl[env_ids] = 0.0
         self.current_cmd_vel[env_ids] = 0.0
-        self.current_cmd_vel[env_ids, 0] = self.cfg.min_cruise_vx
+        self.current_cmd_vel[env_ids, 0] = 0.15
         self.prev_cmd_vel[env_ids] = self.current_cmd_vel[env_ids].clone()
+        self.last_s_cmd[env_ids] = 0.0
         self.low_level_actions[env_ids] = 0.0
         self.cpg_swing_mask[env_ids] = False
 
